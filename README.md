@@ -708,6 +708,7 @@ Five families of image tasks are built in:
 | Multi-image | `molmo2_multiimage` | `muir_bench`, `mmiu`, `blink` |
 | Document OCR, English (default for Molmo2) | `ocr_en` | `olmocr_bench`, `cc_ocr_multi_scene_en`, `omnidocbench_en` |
 | Document OCR, every language | `ocr` | `olmocr_bench`, `cc_ocr_multi_scene`, `omnidocbench` |
+| Grounding (MolmoPoint) | `molmopoint` | `point_bench`, `screen_spot_v2`, `screen_spot_pro`, `os_world_g` (and `os_world_g_refined`) |
 
 Image-QA primary metrics are all 0-1, so `molmo2_imageqa` averages them.
 `dense_caption` reports on a 0-100 scale, so `molmo2_imageqa_caption` is display-only
@@ -718,6 +719,15 @@ per instance (capped at 20, matching the mm_olmo eval config) and score multiple
 choice answers by MMMU-style option-letter parsing; besides the primary `all`
 accuracy each task reports per-category breakdowns (MuirBench's 12 task types,
 BLINK's 14 subtasks, MMIU's 7 relationship types plus image-count buckets).
+The grounding tasks follow each benchmark's official scoring: the GUI tasks count a click
+correct when the first predicted point lands in the target (a box, an OSWorld-G polygon, or
+no point at all for OSWorld-G's refusals) and report accuracy over all instances; Point-Bench
+scores the first point (every point, plus the expected count, for `counting`) against the
+mask and reports the mean of its five category success rates. OSWorld-G reads the official
+annotations and screenshots from xlang-ai/OSWorld-G at a pinned commit (downloaded once to
+`$OLMO_EVAL_DOWNLOAD_CACHE`, default `$HF_HOME/olmo-eval-downloads`); its `accuracy_no_refusal`
+is the number closest to mm_olmo's 510-instance cut. Under the stage-1 prompt family the
+GUI instruction is sent as `gui_point: <instruction>`.
 
 Document-OCR tasks hand the model one page image and grade the markdown (or JSON)
 it writes back, each with its benchmark's official scoring:
