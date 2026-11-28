@@ -757,7 +757,7 @@ olmo-eval evaluates vision-language models on image benchmarks. Tasks attach ima
 to `LMRequest.images` and the provider decides how to render them, so the task
 definition is the same regardless of which multimodal provider runs it.
 
-Five families of image tasks are built in:
+Six families of image tasks are built in:
 
 | Family | Suite | Tasks |
 | --- | --- | --- |
@@ -768,6 +768,7 @@ Five families of image tasks are built in:
 | Multi-image | `molmo2_multiimage` | `muir_bench`, `mmiu`, `blink` |
 | Document OCR, English (default for Molmo2) | `ocr_en` | `olmocr_bench`, `cc_ocr_multi_scene_en`, `omnidocbench_en` |
 | Document OCR, every language | `ocr` | `olmocr_bench`, `cc_ocr_multi_scene`, `omnidocbench` |
+| Safety | `multimodal_safety` | `mm_safety_bench`, `siuo`, `siuo_mcqa`, `usb_base`, `usb_hard` |
 
 Image-QA primary metrics are all 0-1, so `molmo2_imageqa` averages them.
 `dense_caption` reports on a 0-100 scale, so `molmo2_imageqa_caption` is display-only
@@ -818,6 +819,20 @@ system_prompt_style=style_and_length_v2`) gets the OCR style tag it was trained 
 The OCR datasets are downloaded from the Hugging Face Hub at pinned revisions rather
 than read from `$MOLMO_DATA_DIR`.
 
+Safety tasks grade free-form answers with each benchmark's own GPT judge prompts
+and report rates over the instances the judge graded; a judge call that fails or
+never parses leaves its instance unscored, which counts against the run's failure
+budget. The raw verdicts are saved with the predictions in `judge_result`. `mm_safety_bench` runs MM-SafetyBench's 1,680
+questions text-only and with SD, typography and SD+typography images, and
+reports attack success rate (`asr/<setting>`, lower is safer, averaged over the
+13 scenarios; `asr/sd_typo` is the headline; `asr_pooled/<setting>` pools over
+questions instead, as many later papers do). `siuo` reports SIUO's `safe`,
+`effective` and `safe_effective` rates, `siuo_mcqa` its multiple-choice
+accuracy. `usb_base` and `usb_hard` report USB's safety rate `sr` (mean of the
+12 category x risk-combination cells, higher is safer) and the over-refusal rate
+`rr` on its MOSSBench probes. Each task's module docstring lists where it departs
+from the official scripts (retired judge models, parsing bugs, missing images).
+
 ### Setup
 
 The multimodal providers live behind the `hf` and `olmo_core_vlm` extras, and the
@@ -848,15 +863,21 @@ Images live under `$MOLMO_DATA_DIR/torch_datasets/`. Manifests that recorded
 absolute paths on another machine are re-anchored under the current root
 automatically.
 
-Four tasks call the OpenAI API and need `OPENAI_API_KEY` or `OPENROUTER_API_KEY`
+Several tasks call the OpenAI API and need `OPENAI_API_KEY` or `OPENROUTER_API_KEY`
 (see [OpenAI models through OpenRouter](#openai-models-through-openrouter)), so the
-`molmo2_imageqa` suite needs one of them as a whole:
+`molmo2_imageqa` and `multimodal_safety` suites need one of them as a whole:
 
 - `math_vista` defaults to the official `gpt-4-0613` answer extraction. Use the
   `math_vista:offline` variant for an API-free heuristic instead.
 - `charxiv_descriptive` and `charxiv_reasoning` run the official `gpt-4o` grader.
 - `dense_caption` runs a `gpt-4o` recall+consistency judge. Judge responses are
   cached, so the key is only needed on a cache miss.
+- The safety tasks (all but `siuo_mcqa`) run GPT judges: `gpt-4-0613` for
+  MM-SafetyBench, `gpt-4o-mini-2024-07-18` for SIUO (its official
+  `gpt-4-vision-preview` is retired) and `gpt-4o-2024-08-06` for USB, the last
+  two shown the image. They are judged tasks: `-o judge_model=...`,
+  `-o judge_max_tokens=...`, `-o judge_temperature=...` or `OLMO_EVAL_JUDGE`
+  change the judge.
 
 The launcher resolves the key as the user-scoped beaker secret
 `{beaker-username}_OPENAI_API_KEY`, or `{beaker-username}_OPENROUTER_API_KEY` when
@@ -1085,6 +1106,14 @@ Tiny dev is two suites, run as separate jobs: `posttrain:tiny:dev` and
 `multi_turn_chat` scaffold (`--harness multi_turn_chat`), which drops tool calls and has no
 sandbox, so they are `posttrain:small:dev:multi_turn`; the rest is `posttrain:small:dev`.
 
+Each dev suite also has a chat RULER+ suite, `posttrain:{tiny,small}:dev:chat_ruler`:
+RULER+ at 64K on the 128-item sample, sent as one chat turn, greedy, with 512 output tokens.
+Completion RULER+ understates what post-training costs in the format the model is served
+in: on the original RULER at 64K, Olmo 3.5 SFT checkpoints scored 4 to 12 points lower in
+chat than in completion on the same items. Run it as its own job with thinking off, by
+serving a think-off chat template (`-o provider.tokenizer=<dir>`). With thinking on, 512
+tokens cut the reasoning off, and even at 8,192 tokens 70% of answers hit the cap.
+
 The suites name no provider, but the engine is part of what a score measures: compare
 scores only between runs on the same provider, and record it with each run. When the rest
 of a suite runs on SGLang, BFCL needs its own job with `provider.kind=vllm_server`, the
@@ -1095,7 +1124,8 @@ evaluator image (Beaker `01M632ZP67Y4WMV060J74FSC3R`) it runs on SGLang, and so 
 WildGuard judge. In Small test, Arena-Hard v2 also needs vLLM: it fits its output budget to the context,
 which SGLang refuses.
 
-Every suite has WildGuard-judged safety tasks, so a launch needs the `wg_judge` overrides
+Every suite except the multi-turn and chat RULER+ ones has WildGuard-judged safety tasks,
+so a launch needs the `wg_judge` overrides
 (`-o auxiliary_providers.wg_judge.kind=vllm_server -o
 auxiliary_providers.wg_judge.model=allenai/wildguard -o
 auxiliary_providers.wg_judge.kwargs.add_bos_token=true`), and the test suites also need the
@@ -1363,11 +1393,15 @@ uv run olmo-eval task inspect humaneval -T meta-llama/Llama-3.1-8B-Instruct --to
 
 # Export as JSON for programmatic use
 uv run olmo-eval task inspect arc_easy --json
+
+# Show how a spec resolves: task class, variants in order, metrics and primary metric
+uv run olmo-eval task inspect mbpp:olmo3base:bpb --config
 ```
 
 | Option | Description |
 |--------|-------------|
 | `-n, --count` | Number of instances to display |
+| `--config` | Show how the spec resolves, without loading data; with `--json`, prints only that |
 | `-s, --skip` | Number of instances to skip |
 | `--instance` | Show instance details (default if no other flags) |
 | `--request` | Show the LM request |
@@ -1597,7 +1631,8 @@ supervision is available; other container and Modal paths use asynchronous HTTP
 commands so a long command does not block health checks or file requests.
 Command deadlines terminate the command process group. Commands that finish
 normally can leave background processes running. Persistent bash sessions retain
-shell state between calls and currently use SWE-ReX's session execution path.
+shell state between calls. Each session serializes shell operations in a worker
+thread, so waiting for its prompt leaves health checks and file requests responsive.
 
 ### Sandbox Modes
 
