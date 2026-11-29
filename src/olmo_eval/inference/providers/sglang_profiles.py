@@ -74,6 +74,8 @@ def _olmo35_profile_gpu(
     model: dict[str, Any],
     options: dict[str, Any],
     devices: list[tuple[str, float, float]],
+    *,
+    max_context: int = 34816,
 ) -> tuple[str | None, str]:
     """Validate runtime constraints shared by the BF16 Olmo profiles."""
 
@@ -88,9 +90,9 @@ def _olmo35_profile_gpu(
     if options.get("enable_multimodal") or model.get("vision_config"):
         return None, ("Vision profiles are not qualified")
     context = options.get("context_length", model.get("max_position_embeddings", 0))
-    if not isinstance(context, int) or not 0 < context <= 34816:
+    if not isinstance(context, int) or not 0 < context <= max_context:
         return None, (
-            "Profiles cover context limits up to 34,816 tokens; set max_model_len explicitly"
+            f"This profile covers context limits up to {max_context:,} tokens; set context_length"
         )
     if len(devices) != 1:
         return None, ("Could not identify the engine GPU")
@@ -151,28 +153,38 @@ def _olmo35_small_defaults(
     options: dict[str, Any],
     devices: list[tuple[str, float, float]],
 ) -> dict[str, Any]:
-    gpu, reason = _olmo35_profile_gpu(model, options, devices)
+    gpu, reason = _olmo35_profile_gpu(model, options, devices, max_context=294912)
     if gpu != "b300":
         return {
             "selected": "generic",
             "defaults": {},
             "reason": reason if gpu is None else "Small requires a B300",
         }
-    running = 160
+    context = options.get("context_length", model.get("max_position_embeddings"))
+    if context <= 34816:
+        selected, running, decode_graph, recurrent = "olmo3.5-small-sglang-b300-v1", 160, 160, 192
+    elif context <= 65536:
+        selected, running, decode_graph, recurrent = "olmo3.5-small-sglang-b300-64k-v1", 96, 96, 128
+    else:
+        selected, running, decode_graph, recurrent = (
+            "olmo3.5-small-sglang-b300-long-v1",
+            16,
+            96,
+            128,
+        )
     defaults = {
         "disable_radix_cache": True,
         "max_running_requests": running,
         "cuda_graph_backend_decode": "full",
-        "cuda_graph_max_bs_decode": running,
+        "cuda_graph_max_bs_decode": decode_graph,
         "cuda_graph_backend_prefill": "disabled",
         "max_total_tokens": 3342336,
-        "max_mamba_cache_size": 192,
+        "max_mamba_cache_size": recurrent,
         "mem_fraction_static": 0.88,
         "chunked_prefill_size": 8192,
         "attention_backend": "trtllm_mha",
         "sampling_backend": "flashinfer",
     }
-    selected = "olmo3.5-small-sglang-b300-v1"
     _check_profile_conflicts(selected, defaults, options)
     return {
         "selected": selected,
@@ -230,6 +242,12 @@ def resolve_profile(
     if len(matches) != 1:
         raise ValueError(f"Multiple SGLang profiles match {matches}; select one by name")
     name = matches[0]
+    if selector == "auto" and name == "olmo3.5-small":
+        context = options.get("context_length", model.get("max_position_embeddings"))
+        if isinstance(context, int) and context > 34816:
+            return _fallback(
+                selector, "Extended Small context requires the explicit olmo3.5-small profile"
+            )
     report = ENGINE_PROFILES[name].resolve(model, options, devices)
     if report["selected"] == "generic":
         report = _fallback(selector, report["reason"])
