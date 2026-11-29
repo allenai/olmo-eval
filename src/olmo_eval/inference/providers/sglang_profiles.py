@@ -153,7 +153,7 @@ def _olmo35_small_defaults(
     options: dict[str, Any],
     devices: list[tuple[str, float, float]],
 ) -> dict[str, Any]:
-    gpu, reason = _olmo35_profile_gpu(model, options, devices, max_context=294912)
+    gpu, reason = _olmo35_profile_gpu(model, options, devices, max_context=65536)
     if gpu != "b300":
         return {
             "selected": "generic",
@@ -162,11 +162,11 @@ def _olmo35_small_defaults(
         }
     context = options.get("context_length", model.get("max_position_embeddings"))
     if context <= 34816:
-        selected, running, decode_graph, recurrent = "olmo3.5-small-sglang-b300-v1", 160, 160, 192
+        selected, running, recurrent = "olmo3.5-small-sglang-b300-v1", 160, 192
     elif context <= 65536:
-        selected, running, decode_graph, recurrent = "olmo3.5-small-sglang-b300-64k-v1", 96, 96, 128
+        selected, running, recurrent = "olmo3.5-small-sglang-b300-64k-v1", 96, 128
     else:
-        selected, running, decode_graph, recurrent = (
+        selected, running, recurrent = (
             "olmo3.5-small-sglang-b300-long-v1",
             16,
             96,
@@ -176,7 +176,7 @@ def _olmo35_small_defaults(
         "disable_radix_cache": True,
         "max_running_requests": running,
         "cuda_graph_backend_decode": "full",
-        "cuda_graph_max_bs_decode": decode_graph,
+        "cuda_graph_max_bs_decode": running,
         "cuda_graph_backend_prefill": "disabled",
         "max_total_tokens": 3342336,
         "max_mamba_cache_size": recurrent,

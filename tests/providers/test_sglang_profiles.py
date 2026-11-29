@@ -327,25 +327,16 @@ def test_explicit_batch_size_and_serialized_auto():
     assert [x.idx for x in batch] == [0, 1] and not done
 
 
-@pytest.mark.parametrize(
-    "context, tier, running, graph, recurrent",
-    [
-        (65536, "64k", 96, 96, 128),
-        (73728, "long", 16, 96, 128),
-        (147456, "long", 16, 96, 128),
-        (294912, "long", 16, 96, 128),
-    ],
-)
-def test_explicit_small_extended_context(context, tier, running, graph, recurrent):
+def test_explicit_small_64k_context():
     small = MODEL_SHAPES["olmo3.5-small"] | {"dtype": "bfloat16"}
     devices = [("NVIDIA B300", 279552, 278000)]
-    options = {"context_length": context}
+    options = {"context_length": 65536}
     report = resolve_profile("olmo3.5-small", small, options, devices)
-    assert report["selected"] == f"olmo3.5-small-sglang-b300-{tier}-v1"
-    assert report["defaults"]["max_running_requests"] == running
-    assert report["defaults"]["cuda_graph_max_bs_decode"] == graph
-    assert report["defaults"]["max_mamba_cache_size"] == recurrent
+    assert report["selected"] == "olmo3.5-small-sglang-b300-64k-v1"
+    assert report["defaults"]["max_running_requests"] == 96
+    assert report["defaults"]["cuda_graph_max_bs_decode"] == 96
+    assert report["defaults"]["max_mamba_cache_size"] == 128
     assert report["defaults"]["cuda_graph_backend_prefill"] == "disabled"
     assert resolve_profile("auto", small, options, devices)["selected"] == "generic"
-    with pytest.raises(ValueError, match="294,912"):
-        resolve_profile("olmo3.5-small", small, {"context_length": 294913}, devices)
+    with pytest.raises(ValueError, match="65,536"):
+        resolve_profile("olmo3.5-small", small, {"context_length": 73728}, devices)
