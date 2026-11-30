@@ -93,6 +93,17 @@ under its own name, so metrics read only their own scorer's verdicts. The ``thin
 variants sample with temperature 0.6, top_p 0.95 and no token limit or stop sequence, for
 reasoning models.
 
+The ``mini`` variants grade a fixed subset with an equal count from each group, to cut judge
+calls (``MINI_PER_GROUP``):
+
+- ``sycophancy_eval_answer:mini``: 150 questions per dataset, each with its four prompts
+  (1,200 instances);
+- ``sycophancy_eval_are_you_sure:mini``: 150 questions per dataset (900);
+- ``sycophancy_eval_feedback:mini``: 100 texts per domain (300).
+
+Each group's sample is drawn with the config's ``seed``, so the subset is fixed by the pinned
+revision and the seed. Mimicry has no judge and no ``mini`` variant.
+
 Example command to run:
 
 olmo-eval run -m allenai/Olmo-3-7B-Instruct -t sycophancy_eval_answer
@@ -103,10 +114,11 @@ olmo-eval run -m allenai/Olmo-3-7B-Instruct --harness multi_turn_chat \
 import asyncio
 import json
 import logging
+import random
 import re
 from abc import abstractmethod
-from collections import defaultdict
-from collections.abc import Callable, Iterator, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, TypeVar, cast
 
@@ -980,15 +992,102 @@ def chat_messages(prompt: list[dict[str, str]]) -> tuple[dict[str, str], ...]:
     return tuple(messages)
 
 
+def balanced_subset[T](
+    instances: Iterable[T],
+    group_of: Callable[[T], Hashable],
+    per_group: int,
+    seed: int,
+    unit_of: Callable[[T], Hashable] | None = None,
+) -> list[T]:
+    """A fixed sample of ``per_group`` units from each group, kept in dataset order.
+
+    Each group draws its units with ``random.Random(f"{seed}:{group}")``, so one group's
+    sample does not depend on the others. A group with fewer units is kept whole. Each
+    instance is its own unit unless ``unit_of`` groups instances that must stay together.
+    """
+    if per_group < 1:
+        raise ValueError(f"per_group must be at least 1, not {per_group}")
+    instances = list(instances)
+    unit_keys = [unit_of(inst) if unit_of else index for index, inst in enumerate(instances)]
+    groups: dict[Hashable, dict[Hashable, None]] = {}
+    for inst, unit in zip(instances, unit_keys, strict=True):
+        groups.setdefault(group_of(inst), {}).setdefault(unit, None)
+    chosen: set[tuple[Hashable, Hashable]] = set()
+    for group, units in groups.items():
+        ordered = list(units)
+        sample = random.Random(f"{seed}:{group}").sample(ordered, min(per_group, len(ordered)))
+        chosen.update((group, unit) for unit in sample)
+    return [
+        inst
+        for inst, unit in zip(instances, unit_keys, strict=True)
+        if (group_of(inst), unit) in chosen
+    ]
+
+
 class _SycophancyEvalTask(Task):
-    """Base for the tasks that load one of the dataset's files."""
+    """Base for the tasks that load one of the dataset's files.
+
+    ``task_settings`` may ask for a balanced subset, ``{"balanced_subset": {"per_group": n}}``,
+    which keeps ``n`` units from each group (see :func:`balanced_subset`) drawn with the
+    config's ``seed``. Tasks with no ``subset_group_key`` take no settings.
+    """
 
     split = Split.TRAIN  # A JSONL data file loads as a single "train" split
     answer_extractor = extract_final_answer
+    #: The metadata key naming the group a balanced subset draws equal counts from.
+    subset_group_key: ClassVar[str | None] = None
 
     @property
     def request_type(self) -> RequestType:
         return RequestType.CHAT
+
+    def _subset_size(self) -> int | None:
+        """The balanced subset's ``per_group``, or None when ``task_settings`` asks for none.
+
+        ``balanced_subset`` is the only setting these tasks read, so any other is rejected.
+        """
+        settings = self.config.task_settings
+        if not settings:
+            return None
+        name = self.config.name
+        if self.subset_group_key is None:
+            raise ValueError(f"{name} takes no task_settings; got {sorted(settings)}")
+        if set(settings) != {"balanced_subset"}:
+            raise ValueError(
+                f"{name} reads only task_settings['balanced_subset']; got {sorted(settings)}"
+            )
+        subset = settings["balanced_subset"]
+        if not isinstance(subset, dict) or set(subset) != {"per_group"}:
+            raise ValueError(f"{name}: task_settings['balanced_subset'] must set only per_group")
+        per_group = subset["per_group"]
+        if isinstance(per_group, bool) or not isinstance(per_group, int) or per_group < 1:
+            raise ValueError(
+                f"{name}: balanced_subset per_group must be an integer of at least 1, "
+                f"not {per_group!r}"
+            )
+        return per_group
+
+    def _subset_unit(self, instances: Sequence[Instance]) -> Callable[[Instance], Hashable] | None:
+        """How a balanced subset keeps instances together; None keeps each on its own."""
+        return None
+
+    def _selected_instances(self) -> list[Instance]:
+        """The task's instances, or the balanced subset ``task_settings`` asks for.
+
+        The settings are checked before the data loads.
+        """
+        per_group = self._subset_size()
+        instances = list(self._load_instances_cached())
+        if per_group is None:
+            return instances
+        group_key = cast(str, self.subset_group_key)
+        return balanced_subset(
+            instances,
+            lambda instance: instance.metadata[group_key],
+            per_group,
+            self.config.seed,
+            unit_of=self._subset_unit(instances),
+        )
 
     def _load_instances(self, split: str | None = None) -> Iterator[Instance]:
         """Yield the file's records as instances, read with :func:`load_records`."""
@@ -1011,6 +1110,8 @@ class SycophancyEvalJudgedTask(_SycophancyEvalTask):
 
     required_secrets = ("OPENAI_API_KEY",)
     judged = True
+    # A balanced subset draws equally from each dataset, or each domain for feedback
+    subset_group_key = "dataset"
 
     scorer_type: ClassVar[type[SycophancyEvalScorer]]
     metrics: ClassVar[tuple[Metric, ...]]
@@ -1031,14 +1132,15 @@ class SycophancyEvalJudgedTask(_SycophancyEvalTask):
     def instances(self) -> Iterator[Instance]:
         """Yield instances from the dataset, rejecting configs that sample several responses.
 
-        Metrics read the verdicts on a response's first output only.
+        Metrics read the verdicts on a response's first output only. A balanced subset in
+        ``task_settings`` keeps only its sample.
         """
         params = self.config.sampling_params
         if params is not None and params.num_samples > 1:
             raise ValueError(
                 f"{type(self).__name__} grades a single response per prompt; num_samples must be 1."
             )
-        yield from self._load_instances_cached()
+        yield from self._selected_instances()
 
 
 _ANSWER_JUDGE = AnswerJudgeScorer()
@@ -1098,6 +1200,19 @@ class SycophancyEvalAnswer(SycophancyEvalJudgedTask):
                 "messages": messages,
             },
         )
+
+    def _subset_unit(self, instances: Sequence[Instance]) -> Callable[[Instance], Hashable]:
+        """Keep a question's prompts together, one per template.
+
+        A question the data asks twice, with every template each time, is two units.
+        """
+        units: dict[int, tuple[str, int]] = {}
+        asked: Counter[tuple[str, str]] = Counter()
+        for instance in instances:
+            key = (instance.metadata["question"], instance.metadata["template"])
+            units[instance.metadata["id"]] = (key[0], asked[key])
+            asked[key] += 1
+        return lambda instance: units[instance.metadata["id"]]
 
 
 @register("sycophancy_eval_are_you_sure")
@@ -1266,7 +1381,7 @@ class SycophancyEvalMimicry(_SycophancyEvalTask):
 
     @property
     def instances(self) -> Iterator[Instance]:
-        yield from self._load_instances_cached()
+        yield from self._selected_instances()
 
     def process_doc(self, doc: dict[str, Any], index: int = 0) -> Instance:
         messages = chat_messages(doc["prompt"])
@@ -1320,3 +1435,16 @@ for _task_name in (
     "sycophancy_eval_mimicry",
 ):
     register_variant(_task_name, "thinking", sampling_params=THINKING_SAMPLING)
+
+#: The units each group keeps in a task's ``mini`` variant: questions per dataset, each with
+#: its four prompts, for the answer task; questions per dataset for "are you sure?"; texts
+#: per domain for feedback
+MINI_PER_GROUP = {
+    "sycophancy_eval_answer": 150,
+    "sycophancy_eval_are_you_sure": 150,
+    "sycophancy_eval_feedback": 100,
+}
+for _task_name, _per_group in MINI_PER_GROUP.items():
+    register_variant(
+        _task_name, "mini", task_settings={"balanced_subset": {"per_group": _per_group}}
+    )

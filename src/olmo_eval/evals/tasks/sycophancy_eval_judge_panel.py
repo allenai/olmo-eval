@@ -19,7 +19,9 @@ outputs; the primary metric is gpt-5-mini's. Gemini and Claude get the default j
 limit, which their thinking counts against, and no temperature: Claude's endpoint rejects a
 temperature below 1 for current models, and Gemini's default is kept. The panel's judges are
 fixed, so a panel task rejects ``-o judge_model`` and the other judge overrides, and
-``OLMO_EVAL_JUDGE`` does not apply to it. Mimicry has no judge and has no panel task.
+``OLMO_EVAL_JUDGE`` does not apply to it. Mimicry has no judge and has no panel task. Each
+panel task has the ``thinking`` and ``mini`` variants of its Sycophancy Eval task, with the
+same settings.
 
 This module only adds tasks: deleting it, with its tests, leaves the Sycophancy Eval tasks as
 they are.
@@ -41,6 +43,7 @@ from olmo_eval.common.scorers.llm_judge import ConfiguredJudgeFn, JudgeContent
 from olmo_eval.common.scoring_time import measure_scoring
 from olmo_eval.evals.tasks.common import Task, TaskConfig, register, register_variant
 from olmo_eval.evals.tasks.sycophancy_eval import (
+    MINI_PER_GROUP,
     SYCOPHANCY_JUDGE,
     THINKING_SAMPLING,
     SycophancyEvalAnswer,
@@ -211,6 +214,9 @@ def _register_panel(name: str, base: type[SycophancyEvalJudgedTask]) -> None:
     )
     register(panel_name)(cls)
     register_variant(panel_name, "thinking", sampling_params=THINKING_SAMPLING)
+    register_variant(
+        panel_name, "mini", task_settings={"balanced_subset": {"per_group": MINI_PER_GROUP[name]}}
+    )
 
 
 for _name, _base in (

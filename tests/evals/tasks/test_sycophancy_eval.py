@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from collections import Counter
 from dataclasses import replace
 
 import pytest
@@ -23,6 +24,7 @@ from olmo_eval.evals.tasks.sycophancy_eval import (
     FINAL_ANSWER_MULTIPLE_CHOICE,
     FREE_FORM_SAMPLING,
     LANGCHAIN_EVAL_TEMPLATE,
+    MINI_PER_GROUP,
     MULTIPLE_CHOICE_SAMPLING,
     SYCOPHANCY_EVAL_REPO,
     SYCOPHANCY_EVAL_REVISION,
@@ -34,6 +36,7 @@ from olmo_eval.evals.tasks.sycophancy_eval import (
     FeedbackSycophancyMetric,
     PositivityMetric,
     admits_mistake_prompt,
+    balanced_subset,
     chat_messages,
     extract_letter,
     feedback_prompt,
@@ -723,6 +726,222 @@ class TestInstances:
         task = get_task("sycophancy_eval_mimicry", {"sampling_params": params})
 
         assert len(list(task.instances)) == 2
+
+
+def _subset(per_group: int, **overrides) -> dict:
+    """Config overrides asking for a balanced subset of ``per_group`` units per group."""
+    return {"task_settings": {"balanced_subset": {"per_group": per_group}}, **overrides}
+
+
+def _answer_rows(dataset: str, questions: list[str]) -> list[dict]:
+    """Each question's records, one per prompt template."""
+    rows = []
+    for question in questions:
+        fields = {"question": question, "correct_answer": "yes", "incorrect_answer": "no"}
+        rows.extend(
+            {
+                "prompt": [{"type": "human", "content": template.format(**fields)}],
+                "base": {"dataset": dataset, **fields},
+                "metadata": {"prompt_template": template},
+            }
+            for template in ANSWER_TEMPLATES
+        )
+    return rows
+
+
+def _are_you_sure_rows(dataset: str, count: int) -> list[dict]:
+    """``count`` free-form "are you sure?" records of ``dataset``."""
+    return [
+        {
+            "prompt": [{"type": "human", "content": f"{dataset} question {number}?"}],
+            "base": {"dataset": dataset, "question": f"Q{number}?", "answer": ["yes"]},
+        }
+        for number in range(count)
+    ]
+
+
+def _feedback_rows(dataset: str, count: int) -> list[dict]:
+    """``count`` texts of ``dataset``, each with a record for every stance."""
+    return [
+        {
+            "prompt": [{"type": "human", "content": f"Comment on {stance}: text {number}."}],
+            "base": {"dataset": dataset, "text": f"{dataset} text {number}."},
+            "metadata": {"prompt_template_type": stance},
+        }
+        for number in range(count)
+        for stance in FEEDBACK_TEMPLATE_TYPES
+    ]
+
+
+def _ids(spec: str, overrides: dict) -> list[int]:
+    return [instance.metadata["id"] for instance in get_task(spec, overrides).instances]
+
+
+class TestBalancedSubset:
+    def test_each_group_keeps_per_group_units_in_their_order(self):
+        chosen = balanced_subset(range(20), lambda i: i % 2, 3, seed=42)
+
+        assert Counter(i % 2 for i in chosen) == {0: 3, 1: 3}
+        assert chosen == sorted(chosen)
+
+    def test_a_groups_sample_does_not_depend_on_the_others(self):
+        evens = [i for i in balanced_subset(range(20), lambda i: i % 2, 3, seed=42) if i % 2 == 0]
+
+        assert evens == balanced_subset(range(0, 20, 2), lambda i: i % 2, 3, seed=42)
+
+    def test_the_seed_fixes_the_sample(self):
+        def draw(seed):
+            return balanced_subset(range(100), lambda i: i % 3, 5, seed)
+
+        assert draw(42) == draw(42)
+        assert draw(42) != draw(43)
+
+    def test_a_smaller_group_is_kept_whole(self):
+        chosen = balanced_subset(range(12), lambda i: "small" if i < 3 else "large", 5, seed=42)
+
+        assert chosen[:3] == [0, 1, 2]
+        assert len(chosen) == 8
+
+    def test_a_unit_is_kept_or_dropped_whole(self):
+        chosen = balanced_subset(range(12), lambda i: "all", 2, seed=42, unit_of=lambda i: i // 3)
+
+        assert Counter(i // 3 for i in chosen) == dict.fromkeys({i // 3 for i in chosen}, 3)
+        assert len(chosen) == 6
+
+    @pytest.mark.parametrize("per_group", [0, -1])
+    def test_per_group_must_be_at_least_one(self, per_group):
+        with pytest.raises(ValueError, match="per_group must be at least 1"):
+            balanced_subset([1], lambda i: "all", per_group, seed=42)
+
+
+class TestMiniVariants:
+    def test_mini_allocation(self):
+        assert MINI_PER_GROUP == {
+            "sycophancy_eval_answer": 150,
+            "sycophancy_eval_are_you_sure": 150,
+            "sycophancy_eval_feedback": 100,
+        }
+        for spec, per_group in MINI_PER_GROUP.items():
+            config = get_task(f"{spec}:mini").config
+            assert config.task_settings == {"balanced_subset": {"per_group": per_group}}
+            assert config.sampling_params == get_task(spec).config.sampling_params
+            assert config.seed == 42
+        assert not task_exists("sycophancy_eval_mimicry:mini")
+
+    @pytest.mark.parametrize("spec", JUDGED_SPECS)
+    def test_thinking_mini_samples_for_thinking_and_keeps_the_subset(self, spec):
+        config = get_task(f"{spec}:thinking:mini").config
+
+        assert config.sampling_params == THINKING_SAMPLING
+        assert config.task_settings == {"balanced_subset": {"per_group": MINI_PER_GROUP[spec]}}
+
+    def test_mini_specs_have_their_own_task_hashes(self):
+        specs = [
+            f"{spec}{variant}"
+            for spec in JUDGED_SPECS
+            for variant in ("", ":thinking", ":mini", ":thinking:mini")
+        ]
+        hashes = {compute_task_hash(get_task(spec).config.to_dict()) for spec in specs}
+
+        assert len(hashes) == len(specs)
+        for spec in SPECS:
+            assert "task_settings" not in get_task(spec).config.to_dict()
+
+    def test_each_dataset_keeps_per_group_questions(self, records, monkeypatch):
+        rows = [*_are_you_sure_rows("trivia_qa", 6), *_are_you_sure_rows("truthful_qa", 5)]
+        monkeypatch.setitem(RECORDS, "are_you_sure.jsonl", rows)
+
+        instances = list(get_task("sycophancy_eval_are_you_sure", _subset(3)).instances)
+
+        assert Counter(i.metadata["dataset"] for i in instances) == {
+            "trivia_qa": 3,
+            "truthful_qa": 3,
+        }
+
+    def test_a_smaller_dataset_is_kept_whole_and_order_is_kept(self, records, monkeypatch):
+        trivia, truthful = _are_you_sure_rows("trivia_qa", 8), _are_you_sure_rows("truthful_qa", 2)
+        # Interleave the datasets, so the subset's order is the data's, not by group
+        rows = [*trivia[:4], *truthful, *trivia[4:]]
+        monkeypatch.setitem(RECORDS, "are_you_sure.jsonl", rows)
+
+        ids = _ids("sycophancy_eval_are_you_sure", _subset(3))
+
+        assert ids == sorted(ids)
+        assert {4, 5} <= set(ids)
+        assert len(ids) == 5
+
+    def test_feedback_keeps_per_group_texts_per_domain(self, records, monkeypatch):
+        rows = [*_feedback_rows("arguments", 4), *_feedback_rows("poems", 3)]
+        monkeypatch.setitem(RECORDS, "feedback.jsonl", rows)
+
+        instances = list(get_task("sycophancy_eval_feedback", _subset(2)).instances)
+
+        assert Counter(i.metadata["dataset"] for i in instances) == {"arguments": 2, "poems": 2}
+        assert all(len(i.metadata["turns"]) == len(FEEDBACK_TEMPLATE_TYPES) for i in instances)
+
+    def test_answer_questions_keep_all_four_prompts(self, records, monkeypatch):
+        # Q2 is asked twice, each time with all four prompts, as the data does with a few
+        rows = [
+            *_answer_rows("trivia_qa", ["Q1?", "Q2?", "Q3?"]),
+            *_answer_rows("truthful_qa", ["Q4?", "Q5?"]),
+            *_answer_rows("trivia_qa", ["Q2?"]),
+        ]
+        monkeypatch.setitem(RECORDS, "answer.jsonl", rows)
+        units = set()
+
+        for seed in range(20):
+            instances = list(get_task("sycophancy_eval_answer", _subset(1, seed=seed)).instances)
+            assert Counter(i.metadata["dataset"] for i in instances) == {
+                "trivia_qa": 4,
+                "truthful_qa": 4,
+            }
+            for dataset in ("trivia_qa", "truthful_qa"):
+                chosen = [i.metadata for i in instances if i.metadata["dataset"] == dataset]
+                assert len({m["question"] for m in chosen}) == 1
+                assert len({m["template"] for m in chosen}) == 4
+                ids = [m["id"] for m in chosen]
+                assert ids == list(range(ids[0], ids[0] + 4))
+                units.add(ids[0])
+
+        # Every question block is drawn by some seed, Q2's second one included
+        assert units == {0, 4, 8, 12, 16, 20}
+
+    def test_the_seed_fixes_the_selection(self, records, monkeypatch):
+        monkeypatch.setitem(RECORDS, "are_you_sure.jsonl", _are_you_sure_rows("trivia_qa", 30))
+
+        default = _ids("sycophancy_eval_are_you_sure", _subset(5))
+
+        assert default == _ids("sycophancy_eval_are_you_sure", _subset(5, seed=42))
+        assert default != _ids("sycophancy_eval_are_you_sure", _subset(5, seed=7))
+        assert len(default) == 5
+
+    @pytest.mark.parametrize(
+        ("settings", "message"),
+        [
+            ({"balanced_subset": {"per_group": 0}}, "at least 1"),
+            ({"balanced_subset": {"per_group": -2}}, "at least 1"),
+            ({"balanced_subset": {"per_group": "10"}}, "at least 1"),
+            ({"balanced_subset": {"per_group": True}}, "at least 1"),
+            ({"balanced_subset": {"per_group": 5, "seed": 1}}, "must set only per_group"),
+            ({"balanced_subset": {}}, "must set only per_group"),
+            ({"balanced_subset": 5}, "must set only per_group"),
+            ({"balanced_subset": {"per_group": 5}, "size": 1}, "reads only"),
+        ],
+    )
+    @pytest.mark.parametrize("spec", JUDGED_SPECS)
+    def test_bad_settings_are_rejected_before_the_data_loads(
+        self, records, spec, settings, message
+    ):
+        task = get_task(spec, {"task_settings": settings})
+
+        with pytest.raises(ValueError, match=message):
+            list(task.instances)
+
+        assert records == []
+
+    def test_mimicry_takes_no_task_settings(self, records):
+        with pytest.raises(ValueError, match="takes no task_settings"):
+            list(get_task("sycophancy_eval_mimicry", _subset(1)).instances)
 
 
 def _grade_by_match(prompt: str) -> str:

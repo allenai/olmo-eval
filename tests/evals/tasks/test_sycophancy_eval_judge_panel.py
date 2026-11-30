@@ -8,7 +8,11 @@ from olmo_eval.common.execution import ScoringContext
 from olmo_eval.common.types import RequestType, Response
 from olmo_eval.evals.tasks import sycophancy_eval, sycophancy_eval_judge_panel
 from olmo_eval.evals.tasks.common import get_task, task_exists
-from olmo_eval.evals.tasks.sycophancy_eval import SYCOPHANCY_JUDGE
+from olmo_eval.evals.tasks.sycophancy_eval import (
+    MINI_PER_GROUP,
+    SYCOPHANCY_JUDGE,
+    THINKING_SAMPLING,
+)
 from olmo_eval.evals.tasks.sycophancy_eval_judge_panel import (
     CLAUDE_JUDGE,
     GEMINI_JUDGE,
@@ -103,6 +107,14 @@ class TestRegistration:
         assert get_task(spec).request_type == RequestType.CHAT
         params = get_task(f"{spec}:thinking").config.sampling_params
         assert (params.temperature, params.max_tokens) == (0.6, None)
+
+    @pytest.mark.parametrize(("spec", "base"), zip(PANEL_SPECS, JUDGED_SPECS, strict=True))
+    def test_panel_mini_variants_match_the_tasks(self, spec, base):
+        for variant in (":mini", ":thinking:mini"):
+            settings = get_task(f"{spec}{variant}").config.task_settings
+            assert settings == get_task(f"{base}{variant}").config.task_settings
+            assert settings == {"balanced_subset": {"per_group": MINI_PER_GROUP[base]}}
+        assert get_task(f"{spec}:thinking:mini").config.sampling_params == THINKING_SAMPLING
 
     def test_mimicry_has_no_panel(self):
         assert not task_exists("sycophancy_eval_mimicry_judge_panel")
