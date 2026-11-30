@@ -102,6 +102,12 @@ async def _run_with_progress(
     return task.result()
 
 
+def _env_modal_sandbox_kwargs() -> dict[str, Any] | None:
+    """Modal sandbox kwargs (cpu, memory, ...) from OLMO_MODAL_SANDBOX_KWARGS, as JSON."""
+    raw = os.environ.get("OLMO_MODAL_SANDBOX_KWARGS")
+    return json.loads(raw) if raw else None
+
+
 def _get_modal_app_name() -> str:
     """Generate unique Modal app name to avoid conflicts between concurrent runs."""
     return f"swerex-{uuid.uuid4().hex[:12]}"
@@ -258,6 +264,18 @@ class SandboxExecutor:
 
                 # Get image, optionally building a derived image with swe-rex
                 image = self.config.image
+                from .image import MODAL_SPEC_PREFIX, modal_native_image
+
+                if self.config.image.startswith(MODAL_SPEC_PREFIX):
+                    return ManagedModalDeployment(
+                        image=modal_native_image(self.config.image),
+                        startup_timeout=self.config.startup_timeout,
+                        runtime_timeout=self.config.runtime_timeout,
+                        deployment_timeout=self.config.deployment_timeout,
+                        modal_sandbox_kwargs=self.config.modal_sandbox_kwargs
+                        or _env_modal_sandbox_kwargs(),
+                    )
+
                 if self.config.inject_swerex:
                     from .image import get_swerex_image
 
