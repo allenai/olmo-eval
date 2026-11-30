@@ -2357,7 +2357,13 @@ The example harness runs one check at a time with a 10 GiB container memory limi
 It permits the nested namespaces bubblewrap requires through its Docker security
 options; comparator's own sandbox remains enabled. Linux with unprivileged user
 namespaces is required. WSL can host Linux checks; installing Lean on Windows alone
-does not provide this execution environment. A mock run exercises plumbing, not
+does not provide this execution environment. On Ubuntu 24.04 and later, the host's
+AppArmor policy must also permit unprivileged user namespaces; Docker's
+`apparmor=unconfined` option alone does not grant this. See Ubuntu's
+[user namespace restrictions](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions)
+for host configuration options.
+
+A mock run exercises plumbing, not
 proof quality. For published runs, use the built image's immutable digest in the
 harness configuration. For a real model, explicitly configure its provider in
 the harness and choose its output-token budget and sampling parameters; the task
