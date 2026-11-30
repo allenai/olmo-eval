@@ -264,18 +264,6 @@ class SandboxExecutor:
 
                 # Get image, optionally building a derived image with swe-rex
                 image = self.config.image
-                from .image import MODAL_SPEC_PREFIX, modal_native_image
-
-                if self.config.image.startswith(MODAL_SPEC_PREFIX):
-                    return ManagedModalDeployment(
-                        image=modal_native_image(self.config.image),
-                        startup_timeout=self.config.startup_timeout,
-                        runtime_timeout=self.config.runtime_timeout,
-                        deployment_timeout=self.config.deployment_timeout,
-                        modal_sandbox_kwargs=self.config.modal_sandbox_kwargs
-                        or _env_modal_sandbox_kwargs(),
-                    )
-
                 if self.config.inject_swerex:
                     from .image import get_swerex_image
 
@@ -362,6 +350,18 @@ class SandboxExecutor:
                     ) from e
 
                 import modal
+
+                from .image import MODAL_SPEC_PREFIX, modal_native_image
+
+                if self.config.image.startswith(MODAL_SPEC_PREFIX):
+                    return ManagedModalDeployment(
+                        image=modal_native_image(self.config.image),
+                        startup_timeout=self.config.startup_timeout,
+                        runtime_timeout=self.config.runtime_timeout,
+                        deployment_timeout=self.config.deployment_timeout,
+                        modal_sandbox_kwargs=self.config.modal_sandbox_kwargs
+                        or _env_modal_sandbox_kwargs(),
+                    )
 
                 # Build image locally and push to registry (same as Docker/Podman mode)
                 # Modal will pull the pre-built image from the registry

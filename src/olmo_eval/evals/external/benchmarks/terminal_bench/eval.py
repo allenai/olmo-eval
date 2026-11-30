@@ -494,6 +494,13 @@ class TerminalBenchExternalEval(ExternalEval):
             command_timeout=tb_args.command_timeout,
             docker_args=docker_args,
             pristine_image=True,
+            # Modal applies the task's own limits when resource_limits is on, as
+            # podman does; otherwise the executor's default (OLMO_MODAL_SANDBOX_KWARGS).
+            modal_sandbox_kwargs=(
+                {"cpu": float(task.cpus), "memory": int(task.memory_mb)}
+                if mode == SandboxMode.MODAL and tb_args.resource_limits
+                else None
+            ),
         )
 
     async def _execute_task(
