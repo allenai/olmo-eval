@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import os
 import shlex
 import shutil
 import subprocess
@@ -22,6 +24,57 @@ UV_IMAGE = "ghcr.io/astral-sh/uv:0.11.7"
 
 # Version bump this when changing the Dockerfile to invalidate cached images
 SWEREX_IMAGE_VERSION = "20261008.1"
+
+#: With OLMO_MODAL_NATIVE_IMAGES=1 nothing here runs a container runtime: image
+#: resolution returns a spec that the Modal executor turns into an image Modal builds
+#: itself (from the base's registry, or from a task's Dockerfile), from the same
+#: Dockerfile text. For hosts that must not run podman (Holmes, reconfig#20251).
+MODAL_NATIVE_ENV = "OLMO_MODAL_NATIVE_IMAGES"
+MODAL_SPEC_PREFIX = "modal-native:"
+MODAL_CONTEXT_PREFIX = "modal-context:"
+
+
+def modal_native_images() -> bool:
+    """Whether images are built by Modal rather than by a local container runtime."""
+    return os.environ.get(MODAL_NATIVE_ENV) == "1"
+
+
+def _dockerfile_user(dockerfile: Path) -> str | None:
+    """The last USER a Dockerfile sets, which a pristine build hands control back to."""
+    user = None
+    for line in dockerfile.read_text().splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].upper() == "USER":
+            user = parts[1].strip()
+    return user
+
+
+def modal_native_image(spec: str) -> Any:
+    """Build the ``modal.Image`` for a spec returned under OLMO_MODAL_NATIVE_IMAGES.
+
+    The swe-rex layer is ``build_swerex_dockerfile``'s text without its FROM line. A
+    registry base gets it as setup commands (before anything Modal adds); a task
+    Dockerfile gets it appended. Use Modal image builder 2025.06 or later
+    (MODAL_IMAGE_BUILDER_VERSION), which installs nothing into the image.
+    """
+    import modal
+
+    d = json.loads(spec[len(MODAL_SPEC_PREFIX) :])
+    base, extra, pristine = d["base"], tuple(d["extra"]), d["pristine"]
+    if base.startswith(MODAL_CONTEXT_PREFIX):
+        context = Path(base[len(MODAL_CONTEXT_PREFIX) :])
+        task_dockerfile = context / "Dockerfile"
+        user = _dockerfile_user(task_dockerfile) if pristine else None
+        layer = build_swerex_dockerfile("scratch", extra, pristine, user=user)
+        body = "\n".join(l for l in layer.splitlines() if not l.startswith("FROM "))
+        combined = Path(context.parent / f".modal-{context.name}.Dockerfile")
+        combined.write_text(task_dockerfile.read_text().rstrip("\n") + "\n" + body + "\n")
+        return modal.Image.from_dockerfile(str(combined), context_dir=str(context))
+    if pristine:
+        raise RuntimeError("modal-native pristine images need a Dockerfile context")
+    layer = build_swerex_dockerfile(base, extra, pristine)
+    setup = [l for l in layer.splitlines() if l.strip() and not l.startswith("FROM ")]
+    return modal.Image.from_registry(base, setup_dockerfile_commands=setup)
 
 
 def _remote_image_exists(container_runtime: str, image: str) -> bool:
@@ -143,6 +196,8 @@ def build_task_image(
     context_dir = Path(context_dir)
     if not (context_dir / "Dockerfile").is_file():
         raise RuntimeError(f"No Dockerfile in build context {context_dir}")
+    if modal_native_images():
+        return f"{MODAL_CONTEXT_PREFIX}{context_dir.resolve()}"
     image = f"{name}:{build_context_hash(context_dir)}"
     if _image_exists(container_runtime, image):
         logger.debug(f"Using cached task image: {image}")
@@ -196,6 +251,10 @@ def get_swerex_image(
         ValueError: If require_registry=True but SWEREX_REGISTRY is not set.
         RuntimeError: If image build or push fails.
     """
+    if modal_native_images():
+        spec = {"base": base_image, "extra": list(dockerfile_extra), "pristine": pristine}
+        return MODAL_SPEC_PREFIX + json.dumps(spec, sort_keys=True)
+
     # Deterministic tag from content inputs
     extra_hash = ":".join(dockerfile_extra) if dockerfile_extra else ""
     hash_input = f"{base_image}:{UV_IMAGE}:{SWEREX_IMAGE_VERSION}:{extra_hash}"
