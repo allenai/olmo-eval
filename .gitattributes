@@ -1,0 +1,2 @@
+# Lean environment pins hash these files byte-for-byte, including line endings.
+/scripts/lean/* text eol=lf

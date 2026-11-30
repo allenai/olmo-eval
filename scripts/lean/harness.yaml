@@ -1,0 +1,20 @@
+name: lean_comparator
+scoring_concurrency: 1
+sandboxes:
+  - image: olmo-eval-lean:4.36.0
+    mode: docker
+    container_runtime: docker
+    capabilities: ["sandbox:lean-4.36.0"]
+    instances: 1
+    max_concurrency: 1
+    startup_timeout: 300
+    command_timeout: 2760
+    working_dir: /tmp
+    inject_swerex: true
+    pristine_image: true
+    docker_args:
+      - --security-opt=seccomp=unconfined
+      - --security-opt=apparmor=unconfined
+      - --cap-drop=ALL
+      - --memory=10g
+      - --pids-limit=512

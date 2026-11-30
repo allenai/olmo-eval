@@ -424,7 +424,7 @@ class PassAtKMetric(Metric):
 
     name: str = field(init=False)
     k: int = 1
-    scorer: type[Scorer] = field(kw_only=True)
+    scorer: type[Scorer] | Scorer = field(kw_only=True)
 
     def __post_init__(self) -> None:
         # Use unique name per k value so metrics don't overwrite each other

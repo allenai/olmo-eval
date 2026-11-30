@@ -5,7 +5,7 @@ from .answer_format import (
     ExtractedAnswer,
     extract_answer_with_format,
 )
-from .code import extract_code, extract_code_before_fence, indent_code
+from .code import extract_code, extract_code_before_fence, extract_lean_code, indent_code
 from .math import MathExtractor, extract_math_answer, is_equiv, normalize_final_answer
 from .mcq import ANSWER_LINE_PATTERN, extract_mcq_answer
 from .reasoning import extract_think_answer, extract_think_answer_only
@@ -18,6 +18,7 @@ __all__ = [
     "extract_answer_with_format",
     "extract_code",
     "extract_code_before_fence",
+    "extract_lean_code",
     "extract_math_answer",
     "extract_mcq_answer",
     "indent_code",
