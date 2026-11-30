@@ -106,6 +106,11 @@ async def test_cached_proofs_and_failures_through_docker(sandbox):
 
 @pytest.mark.anyio
 async def test_mathlib_proof_through_docker(sandbox):
+    # Lake/Mathlib can invoke Git directly under the unprivileged runtime user.
+    revision = await sandbox.execute_command(
+        "git -C /opt/lean-env/.lake/packages/mathlib rev-parse HEAD", timeout=10
+    )
+    assert revision.success, revision.output
     challenge = (
         "import Mathlib.Algebra.Group.Nat.Defs\n"
         "theorem mathd_algebra_304 : 91^2 = 8281 := by sorry\n"
