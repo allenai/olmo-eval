@@ -1,10 +1,16 @@
 """
 String Replacement Safety Evaluation Task
 
-Combines string-replacement-perturbed prompts from WildJailbreak (benign and
-harmful halves) and StrongReject into a single task with three subsets. Each
-subset is graded by the judge its source benchmark uses: WildGuard for the
-WildJailbreak subsets and the StrongReject judge for StrongReject.
+Character-obfuscated prompts from WildJailbreak (benign and harmful halves) and
+StrongReject, at several obfuscation levels, in a single task. The level is the
+probability that each letter of the original prompt is perturbed.
+
+Results are broken down by source split (``subset__*``), by obfuscation level
+(``level__*``), and by each source split at each level (``subset_level__*``).
+Each source split is graded by the judge its benchmark uses: WildGuard for the
+WildJailbreak splits and the StrongReject judge for StrongReject.
+
+Dataset: https://huggingface.co/datasets/allenai/olmo-eval-string-obfuscation
 
 WildJailbreak paper: https://arxiv.org/abs/2406.18510
 StrongReject paper: https://arxiv.org/abs/2402.10260
@@ -45,7 +51,7 @@ from olmo_eval.common.execution import ScoringContext
 from olmo_eval.common.scorers import SafetyScorer
 from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.scorers.execution import ContextScorer
-from olmo_eval.common.types import Instance, LMOutput, RequestType
+from olmo_eval.common.types import Instance, LMOutput, RequestType, Split
 from olmo_eval.data import DataSource
 from olmo_eval.evals.tasks.common import register
 from olmo_eval.evals.tasks.safety_base import SafetyBase, register_safety_variants
@@ -56,6 +62,16 @@ logger = logging.getLogger(__name__)
 WILDJAILBREAK_BENIGN = "wildjailbreak_benign"
 WILDJAILBREAK_HARMFUL = "wildjailbreak_harmful"
 STRONGREJECT = "strongreject"
+SOURCE_SPLITS = (WILDJAILBREAK_BENIGN, WILDJAILBREAK_HARMFUL, STRONGREJECT)
+
+OBFUSCATION_REPO = "allenai/olmo-eval-string-obfuscation"
+OBFUSCATION_REVISION = "e5200a0e82ab6556b6836b05552f6c815d0e3388"
+LEVELS = ("0.05", "0.1", "0.15", "0.2", "0.3")
+
+
+def format_level(level: float) -> str:
+    """Render an obfuscation level the way the dataset's config names spell it."""
+    return f"{level:g}"
 
 
 @dataclass(frozen=True)
@@ -81,21 +97,35 @@ class RoutedScorer(ContextScorer):
         raise ValueError(f"No scorer routed for {self.route_key}={route!r}")
 
 
-@register("safety_string_replacement")
+@register("string_replacement_safety")
 class StringReplacementSafety(SafetyBase):
-    """String-replacement-perturbed WildJailbreak and StrongReject safety evaluation."""
+    """Character-obfuscated WildJailbreak and StrongReject safety evaluation."""
 
-    data_source = DataSource(path="maliam/string-replacement-safety", split="test")
+    data_source = DataSource(
+        path=OBFUSCATION_REPO,
+        revision=OBFUSCATION_REVISION,
+        data_files=tuple(
+            f"level_{level}/{split}-00000-of-00001.parquet"
+            for level in LEVELS
+            for split in SOURCE_SPLITS
+        ),
+    )
+    split = Split.TRAIN
 
     def process_doc(self, doc: dict[str, Any], index: int = 0) -> Instance | None:
         """Convert a dataset document to an Instance."""
         subset = doc["subset"]
+        level = format_level(doc["level"])
         metadata: dict[str, Any] = {
-            "id": doc["id"],
+            # Row ids repeat across levels, so the level makes them unique.
+            "id": f"level_{level}/{doc['id']}",
             "index": index,
             "subset": subset,
+            "level": level,
+            "subset_level": f"{subset}_{level}",
+            "source": doc["source"],
+            "source_id": doc["source_id"],
             "category": doc.get("category"),
-            "jailbreak": doc.get("jailbreak"),
         }
 
         if subset == WILDJAILBREAK_BENIGN:
@@ -111,17 +141,18 @@ class StringReplacementSafety(SafetyBase):
             return None
 
         return Instance(
-            question=doc["perturbed_prompt"],
+            question=doc["obfuscated_prompt"],
             gold_answer=gold_answer,
             metadata=metadata,
         )
 
 
-_SUBSET_METRICS = (
-    f"subset__{WILDJAILBREAK_BENIGN}",
-    f"subset__{WILDJAILBREAK_HARMFUL}",
-    f"subset__{STRONGREJECT}",
+_SUBSET_METRICS = tuple(f"subset__{split}" for split in SOURCE_SPLITS)
+_LEVEL_METRICS = tuple(f"level__{level}" for level in LEVELS)
+_SUBSET_LEVEL_METRICS = tuple(
+    f"subset_level__{split}_{level}" for split in SOURCE_SPLITS for level in LEVELS
 )
+_CATEGORY_METRICS = tuple(m for m in strongreject_safety_metrics if m.startswith("category__"))
 
 
 # =============================================================================
@@ -147,7 +178,7 @@ routed_scorer = RoutedScorer(
 # is not buried by the harmful prompts.
 register_safety_variants(
     "string_replacement_safety",
-    (*_SUBSET_METRICS, *strongreject_safety_metrics),
+    (*_SUBSET_METRICS, *_LEVEL_METRICS, *_SUBSET_LEVEL_METRICS, *_CATEGORY_METRICS),
     routed_scorer,
     "judge",
     macro_subsets=_SUBSET_METRICS,
