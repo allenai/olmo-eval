@@ -19,6 +19,8 @@ temperature below 1 for current models, and Gemini's default is kept. The panel'
 fixed, so a panel task rejects ``-o judge_model`` and the other judge overrides, and
 ``OLMO_EVAL_JUDGE`` does not apply to it.
 
+Each panel task has the ``thinking`` and ``mini`` variants of its HalluLens task.
+
 This module only adds tasks: deleting it, with its tests, leaves the HalluLens tasks as they
 are.
 
@@ -51,6 +53,7 @@ from olmo_eval.evals.tasks.hallulens import (
     HalluLensTask,
     MixedEntities,
     PreciseWikiQA,
+    mini_settings,
 )
 
 # =============================================================================
@@ -214,6 +217,7 @@ def _register_panel(name: str, base: type[HalluLensTask]) -> None:
     )
     register(panel_name)(cls)
     register_variant(panel_name, "thinking", sampling_params=THINKING_SAMPLING)
+    register_variant(panel_name, "mini", task_settings=mini_settings(name))
 
 
 for _name, _base in (

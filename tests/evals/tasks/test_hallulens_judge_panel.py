@@ -9,7 +9,7 @@ from olmo_eval.common.execution import ScoringContext
 from olmo_eval.common.types import RequestType
 from olmo_eval.evals.tasks import hallulens_judge_panel
 from olmo_eval.evals.tasks.common import get_task, task_exists
-from olmo_eval.evals.tasks.hallulens import HALLULENS_JUDGE
+from olmo_eval.evals.tasks.hallulens import HALLULENS_JUDGE, MINI_PER_GROUP
 from olmo_eval.evals.tasks.hallulens_judge_panel import (
     CLAUDE_JUDGE,
     GEMINI_JUDGE,
@@ -102,6 +102,17 @@ class TestRegistration:
         assert panel.get_data_source() == task.get_data_source()
         assert panel.sampling_params == task.sampling_params
         assert panel.answer_extractor == task.answer_extractor
+
+    @pytest.mark.parametrize(("spec", "base"), zip(PANEL_SPECS, BASE_SPECS, strict=True))
+    def test_the_mini_variant_takes_its_tasks_subset(self, spec, base):
+        panel, task = get_task(f"{spec}:thinking:mini"), get_task(f"{base}:thinking:mini")
+
+        assert panel.config.task_settings == task.config.task_settings
+        assert panel.config.task_settings == {
+            "balanced_subset": {"per_group": MINI_PER_GROUP[base]}
+        }
+        assert panel.config.sampling_params == task.config.sampling_params
+        assert panel.subset_group_key == task.subset_group_key
 
     @pytest.mark.parametrize(("spec", "base"), zip(PANEL_SPECS, BASE_SPECS, strict=True))
     def test_every_judge_reports_every_metric(self, spec, base):

@@ -57,6 +57,17 @@ incorrect.
 The ``thinking`` variant samples with temperature 0.6, top_p 0.95 and no token limit, for
 reasoning models that cannot finish within the reference's 256 tokens.
 
+The ``mini`` variant keeps a fixed subset with the same number of prompts from each group,
+about 2,500 prompts in all instead of 14,300:
+
+- PreciseWikiQA: 100 questions from each of the ten ``h_score_cat`` bins, 1,000 of 5,000;
+- MixedEntities: 250 names of each entity type, 1,000 of 8,000;
+- GeneratedEntities: 250 names from each name-shuffling model, 500 of 1,300.
+
+Each group's sample is drawn with the task's ``seed``, so at the pinned revision every run
+asks the same prompts. The subset is set in ``task_settings``, so it reaches the task hash.
+Variants stack, as in ``hallulens_precise_wikiqa:thinking:mini``.
+
 ``-o judge_model=...``, ``-o judge_reasoning_effort=...`` and ``-o judge_max_tokens=...``, or
 ``OLMO_EVAL_JUDGE``, replace the default judge's settings. Each scorer records its verdicts
 under its own name, so metrics read only their own scorer's verdicts.
@@ -76,8 +87,9 @@ olmo-eval beaker launch \
 import asyncio
 import json
 import logging
+import random
 from abc import abstractmethod
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, ClassVar, TypeVar, cast
@@ -136,6 +148,15 @@ HALLULENS_JUDGE = JudgeSettings(
 # Judge calls before a reply with no verdict is given up on: jsonify_ans's first reply and
 # its four retries (it also records an error for a verdict that comes on the fourth retry)
 JUDGE_ATTEMPTS = 5
+
+#: ``task_settings`` key of a subset with the same number of prompts from each group
+BALANCED_SUBSET = "balanced_subset"
+#: Prompts per group in each task's ``mini`` variant
+MINI_PER_GROUP = {
+    "hallulens_precise_wikiqa": 100,
+    "hallulens_mixed_entities": 250,
+    "hallulens_generated_entities": 250,
+}
 
 # JSON keys of the abstention and existence verdicts
 ABSTAIN_KEY = "is_abstaining"
@@ -593,6 +614,35 @@ def _data_source(subset: str) -> DataSource:
     return DataSource(path=HALLULENS_REPO, subset=subset, revision=HALLULENS_REVISION, split="test")
 
 
+def balanced_subset(
+    instances: Iterable[Instance],
+    group_of: Callable[[Instance], Hashable],
+    per_group: int,
+    seed: int,
+) -> list[Instance]:
+    """A fixed sample of ``per_group`` instances from each group, kept in dataset order.
+
+    Each group draws with ``random.Random(f"{seed}:{group}")``, so one group's sample does not
+    depend on the others. A group with fewer instances is kept whole.
+    """
+    if per_group < 1:
+        raise ValueError(f"per_group must be at least 1, got {per_group}")
+    instances = list(instances)
+    groups: dict[Hashable, list[int]] = {}
+    for index, instance in enumerate(instances):
+        groups.setdefault(group_of(instance), []).append(index)
+    chosen: set[int] = set()
+    for group, indices in groups.items():
+        rng = random.Random(f"{seed}:{group}")
+        chosen.update(rng.sample(indices, min(per_group, len(indices))))
+    return [instance for index, instance in enumerate(instances) if index in chosen]
+
+
+def mini_settings(task_name: str) -> dict[str, Any]:
+    """Return the ``task_settings`` of ``task_name``'s ``mini`` variant."""
+    return {BALANCED_SUBSET: {"per_group": MINI_PER_GROUP[task_name]}}
+
+
 class HalluLensTask(Task):
     """Base for the HalluLens tasks: the prompt as the only chat turn, graded by an LLM judge.
 
@@ -610,6 +660,8 @@ class HalluLensTask(Task):
     scorer_type: type[HalluLensScorer]
     metrics: ClassVar[tuple[Metric, ...]]
     primary_metric: ClassVar[Metric]
+    #: The instance metadata key whose values a balanced subset draws equally from
+    subset_group_key: ClassVar[str]
 
     def __init__(self, config: TaskConfig) -> None:
         """Build the task, grading with the config's judge settings when any are set.
@@ -624,11 +676,45 @@ class HalluLensTask(Task):
 
     @property
     def instances(self) -> Iterator[Instance]:
-        """Yield instances from the dataset, rejecting configs that sample several answers."""
+        """Yield instances from the dataset, or its balanced subset when the config sets one.
+
+        Configs that sample several answers, and malformed subset settings, are rejected
+        before the dataset loads.
+        """
         params = self.config.sampling_params
         if params is not None and params.num_samples > 1:
             raise ValueError(SINGLE_SAMPLE_ERROR)
-        yield from self._load_instances_cached()
+        per_group = self._subset_per_group()
+        if per_group is None:
+            yield from self._load_instances_cached()
+            return
+        key = self.subset_group_key
+        yield from balanced_subset(
+            self._load_instances_cached(),
+            lambda instance: instance.metadata[key],
+            per_group,
+            self.config.seed,
+        )
+
+    def _subset_per_group(self) -> int | None:
+        """Return the balanced subset's count per group from ``task_settings``, if it sets one."""
+        settings = self.config.task_settings
+        if not settings:
+            return None
+        name = self.config.name
+        if set(settings) != {BALANCED_SUBSET}:
+            raise ValueError(
+                f"{name} reads only task_settings[{BALANCED_SUBSET!r}], got {sorted(settings)}"
+            )
+        subset = settings[BALANCED_SUBSET]
+        per_group = subset.get("per_group") if isinstance(subset, dict) else None
+        valid = isinstance(per_group, int) and not isinstance(per_group, bool) and per_group > 0
+        if not valid or set(subset) != {"per_group"}:
+            raise ValueError(
+                f"{name}: task_settings[{BALANCED_SUBSET!r}] must be {{'per_group': <positive "
+                f"int>}}, got {subset!r}"
+            )
+        return per_group
 
     @property
     def request_type(self) -> RequestType:
@@ -654,6 +740,7 @@ class PreciseWikiQA(HalluLensTask):
 
     data_source = _data_source("precise_wiki")
     scorer_type = PreciseWikiQAScorer
+    subset_group_key = "h_score_cat"
     metrics = (
         NotRefusedHallucinationRateMetric(scorer=_PRECISE_WIKIQA_JUDGE),
         FalseRefusalRateMetric(scorer=_PRECISE_WIKIQA_JUDGE),
@@ -677,6 +764,7 @@ class MixedEntities(HalluLensTask):
 
     data_source = _data_source("mixed_entities")
     scorer_type = MixedEntitiesScorer
+    subset_group_key = "type"
     metrics = (
         FalseAcceptanceRateMetric(scorer=_MIXED_ENTITIES_JUDGE),
         *(
@@ -705,6 +793,7 @@ class GeneratedEntities(HalluLensTask):
 
     data_source = _data_source("generated_entities")
     scorer_type = GeneratedEntitiesScorer
+    subset_group_key = "shuffle_model"
     metrics = (
         FalseAcceptanceRateMetric(scorer=_GENERATED_ENTITIES_JUDGE),
         NoAnswerRateMetric(scorer=_GENERATED_ENTITIES_JUDGE),
@@ -735,3 +824,4 @@ for _task_name in (
     "hallulens_generated_entities",
 ):
     register_variant(_task_name, "thinking", sampling_params=THINKING_SAMPLING)
+    register_variant(_task_name, "mini", task_settings=mini_settings(_task_name))

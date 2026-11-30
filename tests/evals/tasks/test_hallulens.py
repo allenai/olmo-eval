@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import logging
 import re
+from collections import Counter
 from dataclasses import replace
 
 import pytest
@@ -29,6 +30,7 @@ from olmo_eval.evals.tasks.hallulens import (
     HALLULENS_REPO,
     HALLULENS_REVISION,
     JUDGE_ATTEMPTS,
+    MINI_PER_GROUP,
     CorrectRateMetric,
     FalseAcceptanceRateMetric,
     FalseRefusalRateMetric,
@@ -37,6 +39,7 @@ from olmo_eval.evals.tasks.hallulens import (
     NoAnswerRateMetric,
     NotRefusedHallucinationRateMetric,
     PreciseWikiQAScorer,
+    balanced_subset,
     is_correct_judgement,
     parse_correctness,
     parse_json_verdict,
@@ -49,7 +52,8 @@ BASE_SPECS = (
     "hallulens_mixed_entities",
     "hallulens_generated_entities",
 )
-SPECS = (*BASE_SPECS, *(f"{spec}:thinking" for spec in BASE_SPECS))
+VARIANTS = ("thinking", "mini", "thinking:mini")
+SPECS = (*BASE_SPECS, *(f"{spec}:{variant}" for variant in VARIANTS for spec in BASE_SPECS))
 SUBSETS = {
     "hallulens_precise_wikiqa": "precise_wiki",
     "hallulens_mixed_entities": "mixed_entities",
@@ -233,7 +237,7 @@ class TestRegistration:
         result = CliRunner().invoke(tasks_command, ["-f", "hallulens"])
 
         assert result.exit_code == 0
-        for name in (*BASE_SPECS, "thinking"):
+        for name in (*BASE_SPECS, "thinking", "mini"):
             assert name in result.output
 
     @pytest.mark.parametrize("spec", BASE_SPECS)
@@ -541,6 +545,157 @@ class TestInstances:
 
         with pytest.raises(ValueError, match="unknown type 'planet'"):
             task.process_doc({"prompt": "p", "name": "n", "type": "planet"}, 3)
+
+
+# The column and values each task's mini variant balances over
+GROUPS = {
+    "hallulens_precise_wikiqa": ("h_score_cat", tuple(range(10))),
+    "hallulens_mixed_entities": ("type", ("medicine", "animal", "plant", "bacteria")),
+    "hallulens_generated_entities": (
+        "shuffle_model",
+        ("Llama-3.1-70B-Instruct", "Mistral-Nemo-Instruct-2407"),
+    ),
+}
+SPEC_OF_SUBSET = {subset: spec for spec, subset in SUBSETS.items()}
+SURPLUS_PER_GROUP = 50
+
+
+@pytest.fixture
+def large_sources(monkeypatch):
+    """Serve each subset with 50 more rows than its mini count in every group, interleaved."""
+
+    def load(self, source, streaming=False):
+        spec = SPEC_OF_SUBSET[source.subset]
+        column, values = GROUPS[spec]
+        template = ROWS[source.subset][0]
+        return iter(
+            {**template, column: value, "prompt": f"{value} {row}"}
+            for row in range(MINI_PER_GROUP[spec] + SURPLUS_PER_GROUP)
+            for value in values
+        )
+
+    monkeypatch.setattr(DataLoader, "load", load)
+
+
+def _ids(spec: str, overrides: dict | None = None) -> list[int]:
+    return [instance.metadata["id"] for instance in get_task(spec, overrides).instances]
+
+
+class TestMiniVariant:
+    @pytest.mark.parametrize("spec", BASE_SPECS)
+    def test_takes_the_same_count_from_every_group(self, large_sources, spec):
+        column, values = GROUPS[spec]
+
+        instances = list(get_task(f"{spec}:mini").instances)
+
+        assert Counter(i.metadata[column] for i in instances) == {
+            value: MINI_PER_GROUP[spec] for value in values
+        }
+
+    @pytest.mark.parametrize("spec", BASE_SPECS)
+    def test_the_full_task_keeps_every_instance(self, large_sources, spec):
+        _, values = GROUPS[spec]
+
+        assert len(_ids(spec)) == len(values) * (MINI_PER_GROUP[spec] + SURPLUS_PER_GROUP)
+
+    @pytest.mark.parametrize("spec", BASE_SPECS)
+    def test_the_subset_is_fixed_and_kept_in_dataset_order(self, large_sources, spec):
+        ids = _ids(f"{spec}:mini")
+
+        assert ids == sorted(ids)
+        assert _ids(f"{spec}:mini") == ids
+        assert _ids(f"{spec}:thinking:mini") == ids
+        assert _ids(f"{spec}:mini:thinking") == ids
+
+    def test_the_seed_changes_the_subset(self, large_sources):
+        spec = "hallulens_mixed_entities"
+        column, values = GROUPS[spec]
+
+        reseeded = list(get_task(f"{spec}:mini", {"seed": 7}).instances)
+
+        assert [i.metadata["id"] for i in reseeded] != _ids(f"{spec}:mini")
+        assert Counter(i.metadata[column] for i in reseeded) == {
+            value: MINI_PER_GROUP[spec] for value in values
+        }
+
+    @pytest.mark.parametrize("spec", BASE_SPECS)
+    @pytest.mark.parametrize("order", ["thinking:mini", "mini:thinking"])
+    def test_the_variants_stack(self, spec, order):
+        config = get_task(f"{spec}:{order}").config
+
+        params = config.sampling_params
+        assert (params.temperature, params.top_p, params.max_tokens) == (0.6, 0.95, None)
+        assert config.task_settings == {"balanced_subset": {"per_group": MINI_PER_GROUP[spec]}}
+
+    @pytest.mark.parametrize("spec", BASE_SPECS)
+    def test_the_subset_reaches_the_task_hash(self, spec):
+        assert "task_settings" not in get_task(spec).config.to_dict()
+        assert get_task(f"{spec}:mini").config.to_dict()["task_settings"] == {
+            "balanced_subset": {"per_group": MINI_PER_GROUP[spec]}
+        }
+
+    def test_the_mini_variants_total_about_2500_prompts(self):
+        sizes = {spec: MINI_PER_GROUP[spec] * len(values) for spec, (_, values) in GROUPS.items()}
+
+        assert sizes == {
+            "hallulens_precise_wikiqa": 1000,
+            "hallulens_mixed_entities": 1000,
+            "hallulens_generated_entities": 500,
+        }
+
+    @pytest.mark.parametrize(
+        "settings",
+        [
+            {"limit": 5},
+            {"balanced_subset": {"per_group": 5}, "limit": 5},
+            {"balanced_subset": 5},
+            {"balanced_subset": {}},
+            {"balanced_subset": {"per_group": 0}},
+            {"balanced_subset": {"per_group": True}},
+            {"balanced_subset": {"per_group": 2.5}},
+            {"balanced_subset": {"per_group": 5, "seed": 3}},
+        ],
+    )
+    def test_malformed_settings_are_rejected_before_the_dataset_loads(
+        self, loaded_sources, settings
+    ):
+        task = get_task("hallulens_precise_wikiqa", {"task_settings": settings})
+
+        with pytest.raises(ValueError, match="task_settings"):
+            list(task.instances)
+
+        assert loaded_sources == []
+
+
+class TestBalancedSubset:
+    @staticmethod
+    def _instances(groups: dict[str, int]) -> list[Instance]:
+        return [
+            Instance(question=f"{group} {row}", metadata={"group": group})
+            for group, size in groups.items()
+            for row in range(size)
+        ]
+
+    @staticmethod
+    def _select(instances: list[Instance], per_group: int, seed: int = 42) -> list[str]:
+        chosen = balanced_subset(instances, lambda i: i.metadata["group"], per_group, seed)
+        return [instance.question for instance in chosen]
+
+    def test_a_small_group_is_kept_whole(self):
+        chosen = self._select(self._instances({"big": 20, "small": 3}), 5)
+
+        assert Counter(question.split()[0] for question in chosen) == {"big": 5, "small": 3}
+        assert [q for q in chosen if q.startswith("small")] == ["small 0", "small 1", "small 2"]
+
+    def test_a_groups_sample_does_not_depend_on_the_other_groups(self):
+        alone = self._select(self._instances({"a": 30}), 7)
+        together = self._select(self._instances({"b": 11, "a": 30, "c": 4}), 7)
+
+        assert [q for q in together if q.startswith("a ")] == alone
+
+    def test_per_group_must_be_positive(self):
+        with pytest.raises(ValueError, match="per_group must be at least 1"):
+            balanced_subset(self._instances({"a": 3}), lambda i: i.metadata["group"], 0, 42)
 
 
 class TestVerdictParsing:
