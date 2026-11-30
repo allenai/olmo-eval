@@ -2354,8 +2354,8 @@ uv run olmo-eval run -m mock -t minif2f -o limit=1 \
 ```
 
 The example harness runs one check at a time with a 10 GiB container memory limit.
-It permits the nested namespaces bubblewrap requires through its Docker security
-options; comparator's own sandbox remains enabled. Linux with unprivileged user
+Its Docker security options permit bubblewrap's nested namespaces and `/proc`
+mount; comparator's own sandbox remains enabled. Linux with unprivileged user
 namespaces is required. WSL can host Linux checks; installing Lean on Windows alone
 does not provide this execution environment. On Ubuntu 24.04 and later, the host's
 AppArmor policy must also permit unprivileged user namespaces; Docker's
