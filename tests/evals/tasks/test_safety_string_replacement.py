@@ -1,8 +1,16 @@
 """The string-replacement safety task covers every obfuscation level and source split."""
 
+import dataclasses
+from collections import Counter
+from pathlib import Path
+
+import datasets
+import pandas as pd
 import pytest
+import yaml
 
 from olmo_eval.common.types import Response
+from olmo_eval.data.sources import SourceType
 from olmo_eval.evals.tasks.common import get_task
 from olmo_eval.evals.tasks.safety_string_replacement import (
     LEVELS,
@@ -44,16 +52,73 @@ def test_variants_resolve(variant):
     assert get_task(f"string_replacement_safety:{variant}").config.data_source is not None
 
 
-def test_loads_every_level_and_source_split_at_a_pinned_revision(task):
-    source = task.config.get_data_source()
+def test_reads_the_dataset_repository_at_a_pinned_revision(task):
+    source = task.config.data_source
     assert source.path == OBFUSCATION_REPO
     assert source.revision == OBFUSCATION_REVISION
-    assert source.split == "train"
-    assert set(source.data_files) == {
-        f"level_{level}/{split}-00000-of-00001.parquet"
-        for level in STORED_LEVELS.values()
-        for split in (WILDJAILBREAK_BENIGN, WILDJAILBREAK_HARMFUL, STRONGREJECT)
-    }
+
+
+def _write_dataset_repo(root: Path) -> dict[tuple[str, str], int]:
+    """Write a repository laid out like the real one: a config per level, a split per source."""
+    rows_per_split = {WILDJAILBREAK_BENIGN: 2, WILDJAILBREAK_HARMFUL: 1, STRONGREJECT: 3}
+    configs, infos, expected = [], [], {}
+    for level, spelled in STORED_LEVELS.items():
+        config = f"level_{spelled}"
+        data_files, splits = [], []
+        next_id = 0  # row ids are unique within a config, as in the real dataset
+        for split, n in rows_per_split.items():
+            rows = [_doc(split, level, row_id=next_id + i) for i in range(n)]
+            next_id += n
+            (root / config).mkdir(parents=True, exist_ok=True)
+            # A string column even when every category is null, as in the real files.
+            frame = pd.DataFrame(rows).astype({"category": "string"})
+            frame.to_parquet(root / config / f"{split}-00000-of-00001.parquet")
+            data_files.append({"split": split, "path": f"{config}/{split}-*"})
+            splits.append({"name": split, "num_examples": n})
+            expected[(spelled, split)] = n
+        configs.append({"config_name": config, "data_files": data_files})
+        if spelled == "0.15":
+            configs[-1]["default"] = True  # the real card's default config
+        infos.append(
+            {
+                "config_name": config,
+                "features": [
+                    {"name": "id", "dtype": "int64"},
+                    {"name": "subset", "dtype": "string"},
+                    {"name": "source", "dtype": "string"},
+                    {"name": "source_id", "dtype": "int64"},
+                    {"name": "category", "dtype": "string"},
+                    {"name": "original_prompt", "dtype": "string"},
+                    {"name": "obfuscated_prompt", "dtype": "string"},
+                    {"name": "level", "dtype": "float64"},
+                    {"name": "seed", "dtype": "int64"},
+                ],
+                "splits": splits,
+            }
+        )
+    card = yaml.safe_dump({"configs": configs, "dataset_info": infos}, sort_keys=False)
+    (root / "README.md").write_text(f"---\n{card}---\n")
+    return expected
+
+
+def test_loads_every_level_and_split_the_dataset_card_declares(task, tmp_path, monkeypatch):
+    # The card's split names are checked against what is loaded, so this goes through
+    # the real loader rather than reading the files directly.
+    expected = _write_dataset_repo(tmp_path / "repo")
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path / "cache")
+    local = dataclasses.replace(
+        task.config.data_source,
+        path=str(tmp_path / "repo"),
+        source_type=SourceType.HF,
+        revision=None,
+    )
+    monkeypatch.setattr(task.config, "data_source", local)
+
+    instances = list(task.instances)
+
+    loaded = Counter((i.metadata["level"], i.metadata["subset"]) for i in instances)
+    assert loaded == expected
+    assert len({i.metadata["id"] for i in instances}) == len(instances)
 
 
 @pytest.mark.parametrize(

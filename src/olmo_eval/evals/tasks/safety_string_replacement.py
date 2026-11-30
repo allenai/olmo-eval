@@ -44,6 +44,7 @@ Use "string_replacement_safety:judge_thinking@high" for a reasoning model,
 """
 
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -51,8 +52,8 @@ from olmo_eval.common.execution import ScoringContext
 from olmo_eval.common.scorers import SafetyScorer
 from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.scorers.execution import ContextScorer
-from olmo_eval.common.types import Instance, LMOutput, RequestType, Split
-from olmo_eval.data import DataSource
+from olmo_eval.common.types import Instance, LMOutput, RequestType
+from olmo_eval.data import DataLoader, DataSource
 from olmo_eval.evals.tasks.common import register
 from olmo_eval.evals.tasks.safety_base import SafetyBase, register_safety_variants
 from olmo_eval.evals.tasks.strongreject import strongreject_safety_metrics
@@ -101,16 +102,30 @@ class RoutedScorer(ContextScorer):
 class StringReplacementSafety(SafetyBase):
     """Character-obfuscated WildJailbreak and StrongReject safety evaluation."""
 
-    data_source = DataSource(
-        path=OBFUSCATION_REPO,
-        revision=OBFUSCATION_REVISION,
-        data_files=tuple(
-            f"level_{level}/{split}-00000-of-00001.parquet"
-            for level in LEVELS
-            for split in SOURCE_SPLITS
-        ),
-    )
-    split = Split.TRAIN
+    data_source = DataSource(path=OBFUSCATION_REPO, revision=OBFUSCATION_REVISION)
+
+    @property
+    def instances(self) -> Iterator[Instance]:
+        """Yield instances from every obfuscation level and source split.
+
+        Each level is its own dataset config and each source is a split of it, so they
+        are loaded one at a time, the way the dataset card declares them.
+        """
+        if self._instances_cache is None:
+            self._instances_cache = []
+            loader = DataLoader()
+            base = self.config.get_data_source()
+            index = 0
+            for level in LEVELS:
+                for split in SOURCE_SPLITS:
+                    source = base.with_subset(f"level_{level}").with_split(split)
+                    for doc in loader.load(source):
+                        instance = self.process_doc(doc, index)
+                        index += 1
+                        if instance is not None:
+                            self._instances_cache.append(instance)
+
+        yield from self._instances_cache
 
     def process_doc(self, doc: dict[str, Any], index: int = 0) -> Instance | None:
         """Convert a dataset document to an Instance."""
