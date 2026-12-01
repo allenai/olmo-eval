@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import json
 import logging
 import math
@@ -257,6 +258,19 @@ def compute_metrics(results: list[TaskResult], n_attempts: int) -> dict[str, flo
     return metrics
 
 
+_INFRA_ERROR_MARKERS = (
+    "transport attempt",
+    "Server disconnected",
+    "Connection reset by peer",
+    "required instances started",
+)
+
+
+def _is_infra_error(error: str | None) -> bool:
+    """Whether a trial error is a sandbox transport or startup failure, not a task outcome."""
+    return bool(error) and any(m in str(error) for m in _INFRA_ERROR_MARKERS)
+
+
 def resource_docker_args(task: TerminalBenchTask) -> tuple[str, ...]:
     """Container flags that apply a task's CPU and memory limits."""
     return (f"--cpus={task.cpus}", f"--memory={task.memory_mb}m")
@@ -361,15 +375,27 @@ class TerminalBenchExternalEval(ExternalEval):
         image_locks = {task.task_id: asyncio.Lock() for task in tasks}
 
         async def run_trial(task: TerminalBenchTask, attempt: int) -> TaskResult:
-            async with semaphore:
-                return await self._execute_task(
-                    task=task,
-                    attempt=attempt,
-                    provider=provider,
-                    container_runtime=container_runtime,
-                    tb_args=tb_args,
-                    image_lock=image_locks[task.task_id],
+            # A trial lost to the sandbox transport (the swe-rex server connection dropping,
+            # or a sandbox that never started) says nothing about the model: rerun it in a
+            # fresh sandbox, at most OLMO_TRIAL_INFRA_RETRIES times (default 0).
+            retries = int(os.environ.get("OLMO_TRIAL_INFRA_RETRIES", "0"))
+            for n in range(retries + 1):
+                async with semaphore:
+                    result = await self._execute_task(
+                        task=task,
+                        attempt=attempt,
+                        provider=provider,
+                        container_runtime=container_runtime,
+                        tb_args=tb_args,
+                        image_lock=image_locks[task.task_id],
+                    )
+                if n == retries or not _is_infra_error(result.error):
+                    return result
+                logger.warning(
+                    f"TRIAL-INFRA-RETRY task={task.task_id} attempt={attempt} try={n + 1}: "
+                    f"{str(result.error)[:200]}"
                 )
+            return result
 
         results = await asyncio.gather(
             *[run_trial(task, attempt) for task, attempt in trials], return_exceptions=True
