@@ -1336,23 +1336,24 @@ await manager.stop()
 
 ### OpenSandbox
 
-Install with `uv sync --frozen --extra opensandbox --extra swebench` for SWE-bench
-Verified, or omit `--extra swebench` for Terminal-Bench and OpenThoughts-TBLite.
+OpenSandbox supports SWE-bench Verified. Install with
+`uv sync --frozen --extra opensandbox --extra swebench`.
 Set `-a sandbox_mode=opensandbox` on `olmo-eval run-external` or
 `-A sandbox_mode=opensandbox` on `olmo-eval beaker launch`. For Beaker, map the
-API key with `--secret-env YOUR_SECRET:OPEN_SANDBOX_API_KEY`. The result records
-the mode and app tag. Each trial uses a persistent SWE-ReX bash session in its own pod.
+API key with `--secret-env YOUR_SECRET:OPEN_SANDBOX_API_KEY`. The task configuration
+records the effective resources, domain, app tag and pod lifetime. Each trial uses a
+persistent SWE-ReX bash session in its own pod.
 
 | Setting | Default |
 |---------|---------|
 | `OPEN_SANDBOX_API_KEY` | Required |
 | `OLMO_OPENSANDBOX_DOMAIN` | `https://sandbox-standard.oe-rl-sandbox.apps.allenai.org` |
-| `OLMO_OPENSANDBOX_APP_NAME` | Unique `olmo-eval-…` tag for the process. Set a distinct name per run to simplify cleanup. |
+| `OLMO_OPENSANDBOX_APP_NAME` | `olmo-eval-…` using the Beaker job or experiment ID when available, otherwise a random process tag. |
 | `OLMO_OPENSANDBOX_CREATE_CONCURRENCY` | 8 concurrent creates per process |
 | `OLMO_OPENSANDBOX_MAX_LIVE` | 64 live sandboxes per process. Creates wait for a slot. |
+| `OLMO_OPENSANDBOX_RESERVE_TIMEOUT_S` | 600 seconds to wait for a slot |
 | `OLMO_OPENSANDBOX_READY_TIMEOUT_S` | 600 seconds |
 | `OLMO_OPENSANDBOX_IMAGE_PREFIX` | Ai2's Docker Hub pull-through mirror. An empty value disables rewriting. |
-| `OLMO_OPENSANDBOX_TASK_REGISTRY` | Required for tasks with Dockerfiles |
 | `OLMO_MODAL_SANDBOX_KWARGS` | OpenSandbox uses `cpu` and `memory` (MiB) from this JSON object or from `SandboxConfig.modal_sandbox_kwargs`. Defaults to 4 CPUs and 16 GiB. |
 | `OLMO_TRIAL_INFRA_RETRIES` | 1 retry per OpenSandbox trial |
 
@@ -1360,12 +1361,12 @@ The hard pod lifetime comes from `SandboxConfig.deployment_timeout`. If retries 
 exhausted, the run is incomplete and the affected trials have no score.
 
 Registry base images install the default SWE-ReX layer during startup using apt and
-the pinned uv installer. For tasks that ship a Dockerfile, build and push images with the
-pristine SWE-ReX layer from Linux, using the same dataset revision and registry as the eval.
-The script skips images already present in the registry.
+the pinned uv installer. Run the live smoke check with a SWE-bench Verified instance ID
+to time startup, check the session environment, and verify a 150-second gateway request
+and pod cleanup.
 
 ```bash
-uv run scripts/opensandbox/build_push_task_images.py --dataset openthoughts_tblite TASK_ID_1 TASK_ID_2
+uv run --extra opensandbox --extra swebench scripts/opensandbox/smoke.py INSTANCE_ID
 ```
 
 After stopping a run, reclaim remaining pods by passing the exact app tag from its logs or results.

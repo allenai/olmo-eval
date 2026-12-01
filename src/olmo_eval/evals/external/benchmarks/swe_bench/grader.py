@@ -19,7 +19,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from olmo_eval.harness.sandbox.config import SandboxMode
-from olmo_eval.harness.sandbox.errors import SandboxInfrastructureError
+from olmo_eval.harness.sandbox.errors import (
+    SandboxInfrastructureError,
+    SandboxRuntimeError,
+    SandboxTransportError,
+)
 
 from .task import SWEBenchInstance
 
@@ -221,8 +225,10 @@ async def run_eval_script(executor: SandboxExecutor, script: str, timeout: float
         try:
             check = await executor.execute_command(f"cat {EVAL_EXIT_PATH}", timeout=30.0)
         except Exception as e:
-            if isinstance(e, SandboxInfrastructureError) and (
-                executor.config.mode == SandboxMode.OPENSANDBOX
+            if (
+                isinstance(e, (SandboxInfrastructureError, SandboxRuntimeError))
+                and executor.config.mode == SandboxMode.OPENSANDBOX
+                and not (isinstance(e, SandboxTransportError) and executor.is_running)
             ):
                 raise
             logger.debug(f"Eval status check failed, retrying: {e}")

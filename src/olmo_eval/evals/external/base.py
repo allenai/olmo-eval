@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 class ExternalEval(ABC):
     """Abstract base class for external evaluations."""
 
+    supports_opensandbox = False
+
     @property
     @abstractmethod
     def name(self) -> str:

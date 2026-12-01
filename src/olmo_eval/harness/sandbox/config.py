@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from dataclasses import dataclass
@@ -48,7 +49,16 @@ _DEFAULT_OPENSANDBOX_APP = f"olmo-eval-{uuid.uuid4().hex[:12]}"
 
 def opensandbox_app_name() -> str:
     """Return the shared app tag for this process."""
-    return os.environ.get("OLMO_OPENSANDBOX_APP_NAME") or _DEFAULT_OPENSANDBOX_APP
+    beaker_id = os.environ.get("BEAKER_JOB_ID") or os.environ.get("BEAKER_EXPERIMENT_ID")
+    return os.environ.get("OLMO_OPENSANDBOX_APP_NAME") or (
+        f"olmo-eval-{beaker_id}" if beaker_id else _DEFAULT_OPENSANDBOX_APP
+    )
+
+
+def env_modal_sandbox_kwargs() -> dict[str, Any] | None:
+    """Sandbox resource overrides from OLMO_MODAL_SANDBOX_KWARGS."""
+    raw = os.environ.get("OLMO_MODAL_SANDBOX_KWARGS")
+    return json.loads(raw) if raw else None
 
 
 class Capability:

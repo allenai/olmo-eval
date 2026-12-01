@@ -14,7 +14,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 from functools import partial
 from typing import Any, TypedDict
@@ -27,11 +27,11 @@ from opensandbox.exceptions import SandboxException
 from opensandbox.models import SandboxEndpoint, SandboxFilter, SandboxInfo, SandboxState
 from opensandbox.models.execd import RunCommandOpts
 from pydantic import BaseModel
-from swerex.runtime.abstract import UploadRequest, UploadResponse
+from swerex.runtime.abstract import BashAction, Command, UploadRequest, UploadResponse
 from swerex.runtime.remote import RemoteRuntime
 
-from .config import SandboxConfig, opensandbox_app_name
-from .errors import SandboxInfrastructureError
+from .config import SandboxConfig, env_modal_sandbox_kwargs, opensandbox_app_name
+from .errors import OpenSandboxGatewayError, SandboxInfrastructureError, opensandbox_request_id
 from .opensandbox_image import DEFAULT_IMAGE_PREFIX, mirror_image, registry_layer
 
 logger = logging.getLogger(__name__)
@@ -48,6 +48,8 @@ _LIVE_STATES = [
 ]
 _PORT = 32123
 _POLL_INTERVAL = 1.0
+_CONTROL_TIMEOUT = 10
+_COMMAND_MARGIN = 10
 
 
 class _ConnectionOptions(TypedDict):
@@ -56,7 +58,7 @@ class _ConnectionOptions(TypedDict):
     api_key: str
 
 
-def _connection_options() -> _ConnectionOptions:
+def _domain() -> str:
     address = os.environ.get("OLMO_OPENSANDBOX_DOMAIN") or DEFAULT_DOMAIN
     parsed = urlsplit(address if "://" in address else f"https://{address}")
     if (
@@ -70,10 +72,53 @@ def _connection_options() -> _ConnectionOptions:
         raise SandboxInfrastructureError(
             "OLMO_OPENSANDBOX_DOMAIN must be a hostname or HTTP origin"
         )
-    api_key = os.environ.get("OPEN_SANDBOX_API_KEY")
-    if not api_key:
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _connection_options(domain: str | None = None) -> _ConnectionOptions:
+    parsed = urlsplit(domain or _domain())
+    api_key = os.environ.get("OPEN_SANDBOX_API_KEY", "")
+    if not api_key.strip():
         raise SandboxInfrastructureError("OPEN_SANDBOX_API_KEY is required for OpenSandbox")
     return {"domain": parsed.netloc, "protocol": parsed.scheme, "api_key": api_key}
+
+
+@dataclass(frozen=True)
+class OpenSandboxSettings:
+    cpu: str
+    memory: str
+    domain: str
+    app_name: str
+    lifetime_seconds: float
+
+
+def opensandbox_settings(config: SandboxConfig) -> OpenSandboxSettings:
+    resources = config.modal_sandbox_kwargs or env_modal_sandbox_kwargs() or {}
+    if config.deployment_timeout <= 0:
+        raise SandboxInfrastructureError("OpenSandbox deployment_timeout must be positive")
+    return OpenSandboxSettings(
+        cpu=str(resources.get("cpu", 4)),
+        memory=f"{resources.get('memory', 16384)}Mi",
+        domain=_domain(),
+        app_name=opensandbox_app_name(),
+        lifetime_seconds=config.deployment_timeout,
+    )
+
+
+async def preflight(domain: str) -> None:
+    """Verify that the run can reach and list sandboxes on the control plane."""
+    connection = ConnectionConfig(
+        **_connection_options(domain), request_timeout=timedelta(seconds=_CONTROL_TIMEOUT)
+    )
+    try:
+        async with asyncio.timeout(_CONTROL_TIMEOUT):
+            async with await SandboxManager.create(connection) as manager:
+                await manager.list_sandbox_infos(SandboxFilter(page=1, page_size=1))
+    except (SandboxException, TimeoutError, ConnectionError) as exc:
+        raise SandboxInfrastructureError(
+            f"OpenSandbox preflight could not list sandboxes at {domain} "
+            f"({type(exc).__name__}, status={_status(exc)})"
+        ) from None
 
 
 def _positive_int(name: str, default: int) -> int:
@@ -93,7 +138,8 @@ def max_live() -> int:
 @dataclass
 class _Reservation:
     metadata: dict[str, str]
-    sandbox_id: str | None = None
+    sandbox_ids: set[str] = field(default_factory=set)
+    ambiguous: bool = False
     expires: float = float("inf")
 
 
@@ -119,7 +165,9 @@ async def _reserve(metadata: dict[str, str]) -> _Reservation:
     global _creating
     concurrency = _positive_int("OLMO_OPENSANDBOX_CREATE_CONCURRENCY", 8)
     limit = max_live()
-    while True:
+    wait_seconds = _positive_int("OLMO_OPENSANDBOX_RESERVE_TIMEOUT_S", 600)
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
         with _lock:
             for create_id, reservation in list(_live.items()):
                 if reservation.expires <= time.monotonic():
@@ -130,19 +178,42 @@ async def _reserve(metadata: dict[str, str]) -> _Reservation:
                 _creating += 1
                 return reservation
         await asyncio.sleep(0.1)
+    raise SandboxInfrastructureError(
+        f"Timed out after {wait_seconds}s waiting for an OpenSandbox slot "
+        f"(live limit {limit}, concurrent create limit {concurrency})"
+    )
 
 
 def _status(error: Exception) -> int | None:
     return getattr(error, "status_code", None)
 
 
+async def _finish_on_cancel[T](operation: Awaitable[T]) -> T:
+    """Drain a lifecycle operation even if the caller is cancelled repeatedly."""
+    task = asyncio.ensure_future(operation)
+    cancellation = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+        except Exception:
+            if cancellation is None:
+                raise
+    if cancellation is not None:
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            task.result()
+        raise cancellation
+    return task.result()
+
+
 async def _kill(kill: Callable[[], Awaitable[None]], sandbox_id: str) -> bool:
     for attempt in (1, 2):
         try:
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(_CONTROL_TIMEOUT):
                 await kill()
             return True
-        except (SandboxException, TimeoutError) as exc:
+        except (SandboxException, TimeoutError, ConnectionError) as exc:
             if _status(exc) == 404:
                 return True
             logger.warning(
@@ -205,7 +276,7 @@ def _reap() -> None:
         config = ConnectionConfigSync(**_connection_options(), request_timeout=timedelta(seconds=5))
         with SandboxManagerSync.create(config) as manager:
             for reservation in list(_live.values()):
-                ids = {reservation.sandbox_id} if reservation.sandbox_id else set()
+                ids = set(reservation.sandbox_ids)
                 # Include duplicates and sandboxes whose create response never arrived.
                 try:
                     page = manager.list_sandbox_infos(
@@ -262,22 +333,42 @@ class GatewayRuntime(RemoteRuntime):
     def _headers(self) -> dict[str, str]:
         return {**super()._headers, **self._routing_headers}
 
-    def _unreachable(self, detail: str) -> SandboxInfrastructureError:
-        return SandboxInfrastructureError(
-            f"OpenSandbox {self._sandbox_id} gateway failed ({detail})"
-        )
+    def _unreachable(self, detail: str) -> OpenSandboxGatewayError:
+        return OpenSandboxGatewayError(f"OpenSandbox {self._sandbox_id} gateway failed ({detail})")
 
     async def _handle_response_errors(self, response: aiohttp.ClientResponse) -> None:
         if response.status >= 400 and response.status != 511:
             raise self._unreachable(f"HTTP {response.status}")
-        await super()._handle_response_errors(response)
+        try:
+            await super()._handle_response_errors(response)
+        except (KeyError, TypeError, ValueError) as exc:
+            if hasattr(exc, "extra_info"):
+                raise
+            raise self._unreachable(f"invalid HTTP {response.status} error response") from exc
 
     async def _request(
         self, endpoint: str, payload: BaseModel | None, output_class: Any, num_retries: int = 0
     ) -> Any:
+        # Reuse SWE-ReX's request ID across the executor's transport retries.
+        request_id = opensandbox_request_id.get() or str(uuid.uuid4())
+        headers = {**self._headers, "X-Request-ID": request_id}
+        timeout = self._config.timeout
+        if isinstance(payload, (BashAction, Command)) and payload.timeout is not None:
+            timeout = payload.timeout + _COMMAND_MARGIN
         try:
-            async with asyncio.timeout(self._config.timeout):
-                return await super()._request(endpoint, payload, output_class, num_retries)
+            async with (
+                aiohttp.ClientSession(
+                    connector=aiohttp.TCPConnector(force_close=True),
+                    timeout=aiohttp.ClientTimeout(total=timeout),
+                ) as session,
+                session.post(
+                    f"{self._api_url}/{endpoint}",
+                    json=payload.model_dump() if payload else None,
+                    headers=headers,
+                ) as response,
+            ):
+                await self._handle_response_errors(response)
+                return output_class(**await response.json())
         except (aiohttp.ClientError, ConnectionError, TimeoutError, json.JSONDecodeError) as exc:
             if hasattr(exc, "extra_info"):
                 raise  # A shell exception transported by SWE-ReX.
@@ -292,64 +383,42 @@ class GatewayRuntime(RemoteRuntime):
 
 
 class OpenSandboxDeployment:
-    def __init__(self, config: SandboxConfig, resources: dict[str, Any] | None) -> None:
+    def __init__(self, config: SandboxConfig) -> None:
         self.config = config
-        resources = resources or {}
-        self.resources = {
-            "cpu": str(resources.get("cpu", 4)),
-            "memory": f"{resources.get('memory', 16384)}Mi",
-        }
+        self.settings = opensandbox_settings(config)
         self.ready_timeout = _positive_int("OLMO_OPENSANDBOX_READY_TIMEOUT_S", 600)
         self.connection = ConnectionConfig(
-            **_connection_options(), request_timeout=timedelta(seconds=self.ready_timeout + 10)
+            **_connection_options(self.settings.domain),
+            request_timeout=timedelta(seconds=self.ready_timeout + _CONTROL_TIMEOUT),
         )
         self.sandbox: Sandbox | None = None
         self.runtime: GatewayRuntime | None = None
+        self.create_seconds = 0.0
+        self.layer_install_seconds = 0.0
         self._reservation: _Reservation | None = None
-        self._ambiguous_create = False
 
     async def start(self) -> None:
-        global _creating
         image = mirror_image(
             self.config.image, os.environ.get("OLMO_OPENSANDBOX_IMAGE_PREFIX", DEFAULT_IMAGE_PREFIX)
         )
-        metadata = {APP_TAG: opensandbox_app_name(), CREATE_TAG: uuid.uuid4().hex}
-        lifetime = timedelta(seconds=self.config.deployment_timeout)
-        if lifetime.total_seconds() <= 0:
-            raise SandboxInfrastructureError("OpenSandbox deployment_timeout must be positive")
+        metadata = {APP_TAG: self.settings.app_name, CREATE_TAG: uuid.uuid4().hex}
+        lifetime = timedelta(seconds=self.settings.lifetime_seconds)
         logger.info(
-            "Starting OpenSandbox image=%s app=%s create_id=%s",
+            "Starting OpenSandbox image=%s create_id=%s",
             image,
-            metadata[APP_TAG],
             metadata[CREATE_TAG],
         )
 
         try:
             self._reservation = await _reserve(metadata)
-            try:
-                # Save the sandbox handle even if the caller cancels during create.
-                creating = asyncio.create_task(self._create(image, metadata, lifetime))
-                try:
-                    self.sandbox = await asyncio.shield(creating)
-                except asyncio.CancelledError:
-                    with contextlib.suppress(Exception):
-                        self.sandbox = await creating
-                    raise
-                finally:
-                    with _lock:
-                        if self.sandbox is not None:
-                            self._reservation.sandbox_id = self.sandbox.id
-                        self._reservation.expires = time.monotonic() + lifetime.total_seconds()
-            finally:
-                with _lock:
-                    _creating -= 1
+            await _finish_on_cancel(self._create_reserved(image, self._reservation, lifetime))
 
             async with asyncio.timeout(self.ready_timeout):
                 assert self.sandbox is not None
                 await self._start_runtime(self.sandbox)
         except BaseException as exc:
             await self.stop()
-            if isinstance(exc, (SandboxException, TimeoutError)):
+            if isinstance(exc, (SandboxException, TimeoutError, ConnectionError)):
                 detail = f"{type(exc).__name__}, status={_status(exc)}"
                 raise SandboxInfrastructureError(
                     f"OpenSandbox startup failed for {image} "
@@ -357,41 +426,78 @@ class OpenSandboxDeployment:
                 ) from None
             raise
 
-    async def _create(self, image: str, metadata: dict[str, str], lifetime: timedelta) -> Sandbox:
+    async def _create_reserved(
+        self, image: str, reservation: _Reservation, lifetime: timedelta
+    ) -> None:
+        global _creating
+        started = time.monotonic()
         try:
-            return await Sandbox.create(
-                image,
-                timeout=lifetime,
-                ready_timeout=timedelta(seconds=self.ready_timeout),
-                env=dict(self.config.environment),
-                metadata=metadata,
-                resource=self.resources,
-                connection_config=self.connection,
-            )
-        except SandboxException as exc:
-            if _status(exc) != 504 and "HTTP 504" not in str(exc):
-                raise
-            self._ambiguous_create = True
-        return await self._adopt(metadata)
+            try:
+                self.sandbox = await Sandbox.create(
+                    image,
+                    timeout=lifetime,
+                    ready_timeout=timedelta(seconds=self.ready_timeout),
+                    env=dict(self.config.environment),
+                    metadata=reservation.metadata,
+                    resource={"cpu": self.settings.cpu, "memory": self.settings.memory},
+                    connection_config=self.connection,
+                )
+            except Exception as exc:
+                status = _status(exc)
+                # SDK create also looks up endpoints after the POST. A 4xx from those
+                # lookups does not establish that the create itself was rejected.
+                if (
+                    status is not None
+                    and 400 <= status < 500
+                    and status != 408
+                    and str(exc).startswith("Create sandbox failed:")
+                ):
+                    raise
+                reservation.ambiguous = True
+                logger.warning(
+                    "OpenSandbox create had an ambiguous outcome (%s, status=%s), "
+                    "reconciling create_id=%s",
+                    type(exc).__name__,
+                    status,
+                    reservation.metadata[CREATE_TAG],
+                )
+                await self._adopt(reservation)
+            assert self.sandbox is not None
+            reservation.sandbox_ids.add(self.sandbox.id)
+        finally:
+            self.create_seconds = time.monotonic() - started
+            with _lock:
+                reservation.expires = time.monotonic() + lifetime.total_seconds()
+                _creating -= 1
 
-    async def _adopt(self, metadata: dict[str, str]) -> Sandbox:
+    async def _adopt(self, reservation: _Reservation) -> None:
+        metadata = reservation.metadata
         create_id = metadata[CREATE_TAG]
-        logger.warning("OpenSandbox create returned HTTP 504, polling for create_id=%s", create_id)
-        # Keep control-plane calls short so a slow list doesn't consume the entire poll budget.
-        connection = self.connection.model_copy(update={"request_timeout": timedelta(seconds=10)})
+        connection = self.connection.model_copy(
+            update={"request_timeout": timedelta(seconds=_CONTROL_TIMEOUT)}
+        )
         async with await SandboxManager.create(connection) as manager:
-            last_seen: list[SandboxInfo] = []
+            observed: dict[str, SandboxInfo] = {}
+            listed = False
+            adopted = None
             try:
                 async with asyncio.timeout(self.ready_timeout):
                     while True:
+                        listed = False
                         try:
                             infos = await _matching_sandboxes(manager, metadata)
-                        except SandboxException as exc:
+                        except (SandboxException, TimeoutError, ConnectionError) as exc:
                             logger.warning(
                                 "OpenSandbox adoption list failed (status=%s)", _status(exc)
                             )
                         else:
-                            last_seen = infos or last_seen
+                            listed = True
+                            for info in infos:
+                                observed[info.id] = info
+                                if info.status.state == SandboxState.TERMINATED:
+                                    reservation.sandbox_ids.discard(info.id)
+                                else:
+                                    reservation.sandbox_ids.add(info.id)
                             running = next(
                                 (
                                     info
@@ -401,51 +507,58 @@ class OpenSandboxDeployment:
                                 None,
                             )
                             if running is not None:
-                                duplicates_reaped = True
-                                for info in infos:
-                                    if (
-                                        info.id == running.id
-                                        or info.status.state not in _LIVE_STATES
-                                    ):
-                                        continue
-                                    if not await _kill(
-                                        partial(manager.kill_sandbox, info.id), info.id
-                                    ):
-                                        duplicates_reaped = False
-                                sandbox = await Sandbox.connect(
-                                    running.id, connection_config=self.connection
-                                )
-                                self._ambiguous_create = not duplicates_reaped
+                                try:
+                                    adopted = await Sandbox.connect(
+                                        running.id, connection_config=self.connection
+                                    )
+                                except Exception as exc:
+                                    logger.warning(
+                                        "OpenSandbox connect failed for %s (create_id=%s)",
+                                        running.id,
+                                        create_id,
+                                    )
+                                    raise SandboxInfrastructureError(
+                                        f"Could not connect to OpenSandbox {running.id} "
+                                        f"(create_id={create_id}, status={_status(exc)})"
+                                    ) from None
                                 logger.info(
-                                    "Adopted OpenSandbox %s (create_id=%s)", sandbox.id, create_id
+                                    "Adopted OpenSandbox %s (create_id=%s)", adopted.id, create_id
                                 )
-                                return sandbox
+                                self.sandbox = adopted
+                                return
                         await asyncio.sleep(_POLL_INTERVAL)
             except TimeoutError:
-                if not last_seen:
+                if not observed:
                     logger.error("No OpenSandbox record appeared for create_id=%s", create_id)
+                for info in observed.values():
+                    logger.error(
+                        "OpenSandbox %s state=%s reason=%s message=%s",
+                        info.id,
+                        info.status.state,
+                        info.status.reason,
+                        info.status.message,
+                    )
                 with contextlib.suppress(TimeoutError):
                     async with asyncio.timeout(5):
-                        for info in last_seen:
-                            logger.error(
-                                "OpenSandbox %s state=%s reason=%s message=%s",
-                                info.id,
-                                info.status.state,
-                                info.status.reason,
-                                info.status.message,
-                            )
+                        for info in observed.values():
                             with contextlib.suppress(SandboxException):
                                 events = await manager.get_diagnostic_events(info.id, "all")
                                 if events.content:
                                     logger.error(
                                         "OpenSandbox %s events: %.2000s", info.id, events.content
                                     )
-                            if info.status.state in _LIVE_STATES:
-                                await _kill(partial(manager.kill_sandbox, info.id), info.id)
                 raise SandboxInfrastructureError(
                     f"OpenSandbox create_id={create_id} did not become Running in "
-                    f"{self.ready_timeout}s after HTTP 504 (app={metadata[APP_TAG]})"
+                    f"{self.ready_timeout}s after ambiguous create (app={metadata[APP_TAG]})"
                 ) from None
+            finally:
+                # Keep records from every poll, including pods omitted by later lists.
+                for sandbox_id in sorted(reservation.sandbox_ids):
+                    if adopted is not None and sandbox_id == adopted.id:
+                        continue
+                    if await _kill(partial(manager.kill_sandbox, sandbox_id), sandbox_id):
+                        reservation.sandbox_ids.discard(sandbox_id)
+                reservation.ambiguous = not (observed or listed)
 
     async def _start_runtime(self, sandbox: Sandbox) -> None:
         environment = ""
@@ -454,14 +567,19 @@ class OpenSandboxDeployment:
             uid = 0
             install, environment = registry_layer(self.config.image, self.config.dockerfile_extra)
             started = time.monotonic()
-            result = await sandbox.commands.run(
-                f"bash -c {shlex.quote(install)}",
-                opts=RunCommandOpts(timeout=timedelta(seconds=self.ready_timeout), uid=0, gid=0),
-            )
+            try:
+                result = await sandbox.commands.run(
+                    f"bash -c {shlex.quote(install)}",
+                    opts=RunCommandOpts(
+                        timeout=timedelta(seconds=self.ready_timeout), uid=0, gid=0
+                    ),
+                )
+            finally:
+                self.layer_install_seconds = time.monotonic() - started
             logger.info(
                 "OpenSandbox %s SWE-ReX layer install took %.1fs",
                 sandbox.id,
-                time.monotonic() - started,
+                self.layer_install_seconds,
             )
             if result.exit_code != 0:
                 stderr = "\n".join(line.text for line in result.logs.stderr)
@@ -489,22 +607,47 @@ class OpenSandboxDeployment:
         )
         while not await self.runtime.is_alive(timeout=5):
             await asyncio.sleep(0.5)
-        logger.info("OpenSandbox %s ready (app=%s)", sandbox.id, opensandbox_app_name())
+        logger.info("OpenSandbox %s ready", sandbox.id)
 
     async def is_alive(self, *, timeout: float = 5.0) -> bool:
         return self.runtime is not None and bool(await self.runtime.is_alive(timeout=timeout))
 
+    async def check_pod(self) -> bool:
+        """Raise on a known lost pod, or return whether it is confirmed Running."""
+        sandbox = self.sandbox
+        if sandbox is None:
+            raise SandboxInfrastructureError("OpenSandbox pod is gone")
+        try:
+            async with asyncio.timeout(_CONTROL_TIMEOUT):
+                info = await sandbox.get_info()
+        except (SandboxException, TimeoutError, ConnectionError) as exc:
+            if _status(exc) == 404:
+                raise SandboxInfrastructureError(
+                    f"OpenSandbox pod {sandbox.id} is gone (404)"
+                ) from None
+            logger.warning(
+                "OpenSandbox could not check pod %s (status=%s)", sandbox.id, _status(exc)
+            )
+            return False
+        state = info.status.state
+        if state != SandboxState.RUNNING:
+            raise SandboxInfrastructureError(f"OpenSandbox pod {sandbox.id} is {state}")
+        return True
+
     async def stop(self) -> None:
+        await _finish_on_cancel(self._stop())
+
+    async def _stop(self) -> None:
         reservation, self._reservation = self._reservation, None
-        reaped = not self._ambiguous_create
         if self.sandbox is not None:
             sandbox, self.sandbox = self.sandbox, None
             self.runtime = None
             try:
-                reaped = await _kill(sandbox.kill, sandbox.id) and reaped
+                if await _kill(sandbox.kill, sandbox.id) and reservation is not None:
+                    reservation.sandbox_ids.discard(sandbox.id)
             finally:
                 with contextlib.suppress(SandboxException):
                     await sandbox.close()
-        if reaped and reservation is not None:
+        if reservation is not None and not (reservation.ambiguous or reservation.sandbox_ids):
             with _lock:
                 _live.pop(reservation.metadata[CREATE_TAG], None)

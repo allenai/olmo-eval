@@ -1,9 +1,15 @@
 """OpenSandbox lifecycle and image tests with mocked SDK calls."""
 
 import asyncio
+import json
+import os
+import runpy
 import shlex
+import subprocess
+import sys
 from dataclasses import replace
 from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -14,10 +20,12 @@ from opensandbox.models import SandboxEndpoint, SandboxState
 from opensandbox.models.execd import Execution
 
 from olmo_eval.harness.sandbox import SandboxConfig, SandboxExecutor, SandboxInfrastructureError
+from olmo_eval.harness.sandbox import executor as executor_module
 from olmo_eval.harness.sandbox import opensandbox_deployment as osb
-from olmo_eval.harness.sandbox.config import SandboxMode
+from olmo_eval.harness.sandbox.config import SandboxMode, opensandbox_app_name
+from olmo_eval.harness.sandbox.errors import SandboxRuntimeError, SandboxTransportError
 from olmo_eval.harness.sandbox.image import build_swerex_dockerfile
-from olmo_eval.harness.sandbox.opensandbox_image import mirror_image, registry_layer, task_image
+from olmo_eval.harness.sandbox.opensandbox_image import mirror_image, registry_layer
 
 CONFIG = SandboxConfig(
     image="ghcr.io/org/base:tag", mode=SandboxMode.OPENSANDBOX, working_dir="/testbed"
@@ -36,12 +44,14 @@ def settings(monkeypatch):
     monkeypatch.setattr(osb, "_creating", 0)
     monkeypatch.setattr(osb, "_POLL_INTERVAL", 0)
     monkeypatch.setattr(osb.GatewayRuntime, "is_alive", AsyncMock(return_value=True))
+    monkeypatch.setattr(executor_module, "_exponential_backoff", lambda *_: 0)
 
 
-def fake_sandbox(sandbox_id):
+def fake_sandbox(sandbox_id, state=SandboxState.RUNNING):
     return SimpleNamespace(
         id=sandbox_id,
         kill=AsyncMock(),
+        get_info=AsyncMock(return_value=fake_info(sandbox_id, state, {})),
         close=AsyncMock(),
         commands=SimpleNamespace(run=AsyncMock(return_value=Execution(exit_code=0))),
         get_endpoint=AsyncMock(
@@ -74,10 +84,21 @@ def fake_manager(monkeypatch):
     return manager
 
 
-def test_adopts_running_sandbox_after_504_and_kills_tagged_duplicates(monkeypatch):
+@pytest.mark.parametrize(
+    "failure",
+    [
+        SandboxApiException("gateway timeout", status_code=504),
+        SandboxApiException("unavailable", status_code=503),
+        SandboxApiException("Create sandbox failed: HTTP 408", status_code=408),
+        TimeoutError("response timed out"),
+        ConnectionResetError("disconnected after send"),
+        SandboxApiException("Get endpoint for sandbox pending failed", status_code=404),
+    ],
+)
+def test_adopts_running_sandbox_after_ambiguous_create_and_kills_duplicates(monkeypatch, failure):
     sandbox = fake_sandbox("running")
     manager = fake_manager(monkeypatch)
-    create = AsyncMock(side_effect=SandboxApiException("gateway timeout", status_code=504))
+    create = AsyncMock(side_effect=failure)
     connect = AsyncMock(return_value=sandbox)
     monkeypatch.setattr(osb.Sandbox, "create", create)
     monkeypatch.setattr(osb.Sandbox, "connect", connect)
@@ -88,6 +109,7 @@ def test_adopts_running_sandbox_after_504_and_kills_tagged_duplicates(monkeypatc
         if manager.list_sandbox_infos.await_count > 1:
             infos.insert(0, fake_info("running", SandboxState.RUNNING, filters.metadata))
             infos.append(fake_info("other-app", SandboxState.RUNNING, {}))
+            infos = [info for info in infos if info.id != "pending"]
         return fake_page(infos)
 
     manager.list_sandbox_infos.side_effect = list_infos
@@ -141,7 +163,7 @@ def test_layer_commands_and_environment_match_default_dockerfile():
     assert [line[4:] for line in dockerfile.splitlines() if line.startswith("RUN ")] == [
         step.removeprefix("(\n").removesuffix("\n)")
         for step in install.split(" &&\n")
-        if not step.startswith("(\ncurl -fsSL")
+        if step.startswith("(\n") and not step.startswith("(\ncurl -fsSL")
     ]
     assert "UV_UNMANAGED_INSTALL=/usr/local/bin" in install
     assert "https://astral.sh/uv/0.11.7/install.sh" in install
@@ -149,27 +171,6 @@ def test_layer_commands_and_environment_match_default_dockerfile():
         f"export {line[4:]}" for line in dockerfile.splitlines() if line.startswith("ENV ")
     ]
     assert environment == 'export VIRTUAL_ENV="/root/venv"\nexport PATH="/root/venv/bin:$PATH"'
-
-
-def test_task_image_keys_by_combined_dockerfile_and_context(monkeypatch, tmp_path):
-    monkeypatch.delenv("OLMO_OPENSANDBOX_TASK_REGISTRY", raising=False)
-    with pytest.raises(SandboxInfrastructureError, match="OLMO_OPENSANDBOX_TASK_REGISTRY"):
-        task_image(tmp_path)
-    monkeypatch.setenv("OLMO_OPENSANDBOX_TASK_REGISTRY", "registry.invalid/team/")
-    first, second = tmp_path / "first", tmp_path / "second"
-    for path in (first, second):
-        path.mkdir()
-        (path / "Dockerfile").write_text("FROM ubuntu:22.04\nCOPY payload /tmp/\nUSER model\n")
-        (path / "payload").write_bytes(b"test\0file")
-    image, combined = task_image(first)
-    assert image.startswith("registry.invalid/team/olmo-eval-task:")
-    assert (image, combined) == task_image(second)
-    layer = build_swerex_dockerfile("scratch", pristine=True, user="model")
-    assert combined == (first / "Dockerfile").read_text() + layer.split("\n", 1)[1]
-    assert combined.rstrip().endswith("USER model")
-    assert task_image(first, ("RUN touch /extra",))[0] != image
-    (second / "payload").write_bytes(b"changed")
-    assert task_image(second)[0] != image
 
 
 def test_creation_throttle_and_live_cap_block_then_release(monkeypatch):
@@ -217,7 +218,7 @@ def test_creation_throttle_and_live_cap_block_then_release(monkeypatch):
 
 @pytest.mark.parametrize("stream", [None, True, False])
 def test_gateway_death_surfaces_as_infrastructure_error(monkeypatch, stream):
-    sandbox = fake_sandbox("gone")
+    sandbox = fake_sandbox("gone", SandboxState.TERMINATED)
     monkeypatch.setattr(osb.Sandbox, "create", AsyncMock(return_value=sandbox))
     response = MagicMock(status=404)
     session = MagicMock()
@@ -232,9 +233,7 @@ def test_gateway_death_surfaces_as_infrastructure_error(monkeypatch, stream):
 
     async def exercise():
         async with SandboxExecutor(replace(CONFIG, pristine_image=True)) as executor:
-            with pytest.raises(
-                SandboxInfrastructureError, match=r"gone gateway failed \(HTTP 404\)"
-            ):
+            with pytest.raises(SandboxInfrastructureError, match="pod gone is Terminated"):
                 if stream is None:
                     await executor.execute_in_session("pwd")
                 else:
@@ -248,6 +247,7 @@ def test_gateway_death_surfaces_as_infrastructure_error(monkeypatch, stream):
     assert headers["X-OpenSandbox-Route"] == "gone"
     assert headers["X-API-Key"] != "fake-key"
     sandbox.kill.assert_awaited_once()
+    sandbox.get_info.assert_awaited_once()
 
 
 def test_janitor_checks_exact_app_tag_state_and_all_pages(monkeypatch):
@@ -277,81 +277,8 @@ def test_janitor_checks_exact_app_tag_state_and_all_pages(monkeypatch):
     assert [call.args[0] for call in manager.kill_sandbox.await_args_list] == ["first", "next"]
 
 
-@pytest.mark.parametrize("losses", [1, 2])
-def test_tblite_retries_a_lost_trial_in_a_fresh_prebuilt_sandbox(monkeypatch, tmp_path, losses):
-    from olmo_eval.common.types.trajectory import AgentTrajectory
-    from olmo_eval.evals.external.benchmarks.terminal_bench import eval as tb
-    from olmo_eval.evals.external.benchmarks.terminal_bench.task import TerminalBenchTask
-    from olmo_eval.evals.external.benchmarks.terminal_bench.tblite import (
-        OpenThoughtsTBLiteExternalEval,
-    )
-    from olmo_eval.evals.external.benchmarks.terminal_bench.verifier import VerificationResult
-
-    (tmp_path / "Dockerfile").write_text("FROM ubuntu:22.04\nWORKDIR /testbed\n")
-    task = TerminalBenchTask(
-        task_id="fixture",
-        image="",
-        working_dir="/testbed",
-        instruction="Inspect a file",
-        agent_timeout=30,
-        verifier_timeout=30,
-        test_files={},
-        solution_script="true",
-        difficulty="easy",
-        category="fixture",
-        build_context=str(tmp_path),
-    )
-    monkeypatch.setenv("OLMO_OPENSANDBOX_TASK_REGISTRY", "registry.invalid/tasks")
-    monkeypatch.setenv("OLMO_TRIAL_INFRA_RETRIES", "1")
-    monkeypatch.setattr(tb.TerminalBenchLoader, "load_tasks", MagicMock(return_value=[task]))
-    monkeypatch.setattr(tb.TerminalBenchVerifier, "inject_tests", AsyncMock())
-    verify = AsyncMock(return_value=VerificationResult(1.0, "", 0))
-    monkeypatch.setattr(tb.TerminalBenchVerifier, "run_verification", verify)
-
-    sandboxes = [fake_sandbox("first"), fake_sandbox("retry")]
-    create = AsyncMock(side_effect=sandboxes)
-    monkeypatch.setattr(osb.Sandbox, "create", create)
-    benchmark = OpenThoughtsTBLiteExternalEval()
-    monkeypatch.setattr(
-        benchmark,
-        "_run_oracle",
-        AsyncMock(
-            side_effect=[
-                *[SandboxInfrastructureError("gateway lost sandbox")] * losses,
-                (AgentTrajectory(turns=()), "oracle"),
-            ]
-        ),
-    )
-    monkeypatch.setattr(
-        benchmark, "_task_image", AsyncMock(side_effect=AssertionError("local image build"))
-    )
-
-    result = asyncio.run(
-        benchmark.execute(
-            SimpleNamespace(model_name="mock"),
-            {"repo_path": str(tmp_path), "sandbox_mode": "opensandbox", "oracle": True},
-        )
-    )
-    image, _ = task_image(tmp_path)
-    assert [call.args[0] for call in create.await_args_list] == [image, image]
-    assert all(sb.commands.run.await_count == 1 for sb in sandboxes)
-    assert all(sb.kill.await_count == 1 for sb in sandboxes)
-    assert result.metadata["sandbox_mode"] == "opensandbox"
-    assert result.metadata["sandbox_app"] == "olmo-eval-test"
-    assert result.metadata["num_infrastructure_failures"] == losses - 1
-    assert result.predictions is not None
-    if losses == 1:
-        assert result.success
-        verify.assert_awaited_once()
-        assert result.metrics["pass_rate"] == 1.0
-    else:
-        assert not result.success
-        verify.assert_not_called()
-        assert result.metrics == {}
-        assert result.predictions[0]["instance_metrics"] == {}
-
-
-def test_swe_bench_retries_grader_infrastructure_errors(monkeypatch):
+@pytest.fixture
+def swe_fixture(monkeypatch):
     swe = pytest.importorskip("olmo_eval.evals.external.benchmarks.swe_bench.eval")
     instance = swe.SWEBenchInstance.from_row(
         {
@@ -371,6 +298,13 @@ def test_swe_bench_retries_grader_infrastructure_errors(monkeypatch):
     )
     monkeypatch.setenv("OLMO_TRIAL_INFRA_RETRIES", "1")
     monkeypatch.setattr(swe, "load_instances", MagicMock(return_value=[instance]))
+    return swe, instance
+
+
+def test_swe_bench_retries_grader_infrastructure_errors(monkeypatch, swe_fixture):
+    swe, instance = swe_fixture
+    manager = fake_manager(monkeypatch)
+    manager.list_sandbox_infos.return_value = fake_page([])
     monkeypatch.setattr(
         swe,
         "grade_in_sandbox",
@@ -401,6 +335,7 @@ def test_swe_bench_retries_grader_infrastructure_errors(monkeypatch):
     assert result.success
     assert result.metrics["resolve_rate"] == 1.0
     assert result.metadata["sandbox_mode"] == "opensandbox"
+    manager.list_sandbox_infos.assert_awaited_once()
 
 
 def test_timed_out_adoption_logs_diagnostics_and_kills_pending_sandbox(monkeypatch, caplog):
@@ -423,6 +358,7 @@ def test_timed_out_adoption_logs_diagnostics_and_kills_pending_sandbox(monkeypat
     assert "No nodes matched the pod resources" in caplog.text
     assert "fake-key" not in caplog.text
     manager.kill_sandbox.assert_awaited_once_with("stuck")
+    assert not osb._live
 
 
 def test_reaper_cleans_failed_stop_by_create_tag(monkeypatch):
@@ -465,7 +401,7 @@ def test_beaker_external_eval_installs_opensandbox_without_local_container_setup
     job = assemble_external_eval_job(
         name="test",
         model="test-model",
-        external_evals=["openthoughts_tblite"],
+        external_evals=["swe_bench_verified"],
         cluster="h100",
         num_gpus=1,
         workspace="ai2/test",
@@ -478,3 +414,504 @@ def test_beaker_external_eval_installs_opensandbox_without_local_container_setup
     assert not job.setup_registry_mirror
     assert "BEAKER_ALLOW_SUBCONTAINERS" not in job.env_vars
     mirror.assert_not_called()
+    assert job.command[4:6] == ["olmo-eval", "run-external"]
+    monkeypatch.delenv("OLMO_OPENSANDBOX_APP_NAME")
+    monkeypatch.setenv("BEAKER_JOB_ID", "fixture-job")
+    wrapped = subprocess.run(
+        [
+            *job.command[:4],
+            sys.executable,
+            "-c",
+            'import os; print(os.environ["OLMO_OPENSANDBOX_APP_NAME"])',
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        env={**os.environ, **job.env_vars},
+    )
+    assert wrapped.stdout.strip() == "olmo-eval-fixture-job"
+
+
+def fake_gateway(monkeypatch, replies):
+    client = MagicMock()
+    client.__aenter__.return_value = client
+    responses = []
+    for reply in replies:
+        if isinstance(reply, Exception):
+            responses.append(reply)
+            continue
+        status, body = reply
+        context = MagicMock()
+        context.__aenter__.return_value = MagicMock(
+            status=status, json=AsyncMock(return_value=body)
+        )
+        responses.append(context)
+    client.post.side_effect = responses
+    factory = MagicMock(return_value=client)
+    monkeypatch.setattr(aiohttp, "ClientSession", factory)
+    return client, factory
+
+
+def test_dead_rex_on_running_pod_is_a_scored_failure(monkeypatch):
+    sandbox = fake_sandbox("running")
+    monkeypatch.setattr(osb.Sandbox, "create", AsyncMock(return_value=sandbox))
+    alive = AsyncMock(side_effect=[True, False, False, False, False])
+    monkeypatch.setattr(osb.GatewayRuntime, "is_alive", alive)
+    client, _ = fake_gateway(monkeypatch, [(504, {})] * 4)
+
+    async def exercise():
+        async with SandboxExecutor(CONFIG) as executor:
+            with pytest.raises(SandboxRuntimeError, match="SWE-ReX stopped responding"):
+                await executor.execute_command("pwd")
+            assert not executor.is_running
+
+    asyncio.run(exercise())
+    assert client.post.call_count == 4
+    assert sandbox.get_info.await_count >= 1
+    assert alive.await_count == 5
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [(404, {}), (511, {}), aiohttp.ClientConnectionError("disconnect"), TimeoutError()],
+)
+def test_gateway_failure_is_retryable_on_a_running_pod(monkeypatch, failure):
+    sandbox = fake_sandbox("running")
+    monkeypatch.setattr(osb.Sandbox, "create", AsyncMock(return_value=sandbox))
+    client, _ = fake_gateway(monkeypatch, [failure, (200, {"stdout": "ok", "exit_code": 0})])
+
+    async def exercise():
+        async with SandboxExecutor(CONFIG) as executor:
+            result = await executor.execute_command("pwd")
+            assert result.success and result.output == "ok"
+            assert executor.is_running
+
+    asyncio.run(exercise())
+    requests = client.post.call_args_list
+    assert sandbox.get_info.await_count == 1
+    assert len(requests) == 2
+    assert (
+        requests[0].kwargs["headers"]["X-Request-ID"]
+        == requests[1].kwargs["headers"]["X-Request-ID"]
+    )
+
+
+def test_control_plane_404_is_trial_infrastructure(monkeypatch):
+    sandbox = fake_sandbox("missing")
+    sandbox.get_info.side_effect = SandboxApiException("missing", status_code=404)
+    monkeypatch.setattr(osb.Sandbox, "create", AsyncMock(return_value=sandbox))
+    client, _ = fake_gateway(monkeypatch, [(504, {})])
+
+    async def exercise():
+        async with SandboxExecutor(CONFIG) as executor:
+            with pytest.raises(SandboxInfrastructureError, match=r"pod missing is gone \(404\)"):
+                await executor.execute_command("pwd")
+            assert not executor.is_running
+
+    asyncio.run(exercise())
+    assert client.post.call_count == 1
+
+
+def test_grader_polls_again_after_exhausted_transient_transport_retries(monkeypatch):
+    from olmo_eval.evals.external.benchmarks.swe_bench import grader
+
+    sandbox = fake_sandbox("grader")
+    monkeypatch.setattr(osb.Sandbox, "create", AsyncMock(return_value=sandbox))
+    monkeypatch.setattr(grader, "EVAL_POLL_INTERVAL", 0)
+    client, _ = fake_gateway(
+        monkeypatch,
+        [(200, {}), (200, {"exit_code": 0})]
+        + [(503, {})] * 4
+        + [(200, {"stdout": "0\n", "exit_code": 0})],
+    )
+
+    async def exercise():
+        async with SandboxExecutor(CONFIG) as executor:
+            assert await grader.run_eval_script(executor, "true", 5)
+            assert executor.is_running
+
+    asyncio.run(exercise())
+    requests = client.post.call_args_list[2:]
+    ids = [req.kwargs["headers"]["X-Request-ID"] for req in requests]
+    assert len(set(ids[:4])) == 1
+    assert ids[-1] != ids[0]
+
+
+@pytest.mark.parametrize("which", ["staging", "launch", "execute", "write"])
+def test_client_deadline_is_infrastructure(monkeypatch, which):
+    sandbox = fake_sandbox("running")
+    monkeypatch.setattr(osb.Sandbox, "create", AsyncMock(return_value=sandbox))
+    real_wait_for = asyncio.wait_for
+
+    async def expire_at_timeout(awaitable, timeout):
+        if which == "launch" and timeout == 31.0:
+            return await real_wait_for(awaitable, timeout)
+        return await real_wait_for(awaitable, 0)
+
+    monkeypatch.setattr(asyncio, "wait_for", expire_at_timeout)
+    fake_gateway(monkeypatch, [(200, {"exit_code": 0})])
+
+    async def exercise():
+        async with SandboxExecutor(CONFIG) as executor:
+            with pytest.raises(SandboxTransportError):
+                if which == "write":
+                    await executor.write_files({"/tmp/input": "data"})
+                else:
+                    await executor.execute_command("true", stream=which in {"staging", "launch"})
+
+    asyncio.run(exercise())
+    assert sandbox.get_info.await_count >= 1
+
+
+def test_command_timeout_from_rex_remains_a_command_result(monkeypatch):
+    sandbox = fake_sandbox("running")
+    monkeypatch.setattr(osb.Sandbox, "create", AsyncMock(return_value=sandbox))
+    fake_gateway(
+        monkeypatch,
+        [
+            (
+                511,
+                {
+                    "swerexception": {
+                        "class_path": "swerex.exceptions.CommandTimeoutError",
+                        "message": "timeout from shell",
+                    }
+                },
+            )
+        ],
+    )
+
+    async def exercise():
+        async with SandboxExecutor(CONFIG) as executor:
+            result = await executor.execute_command("sleep 150", timeout=120)
+            assert not result.success and result.error == "timeout"
+
+    asyncio.run(exercise())
+    sandbox.get_info.assert_not_called()
+
+
+def test_failed_adoption_connect_reaps_running_pod(monkeypatch, caplog):
+    manager = fake_manager(monkeypatch)
+    manager.list_sandbox_infos.side_effect = lambda filters: fake_page(
+        [fake_info("running", SandboxState.RUNNING, filters.metadata)]
+    )
+    monkeypatch.setattr(osb.Sandbox, "create", AsyncMock(side_effect=ConnectionResetError()))
+    monkeypatch.setattr(osb.Sandbox, "connect", AsyncMock(side_effect=TimeoutError()))
+    with pytest.raises(
+        SandboxInfrastructureError, match="Could not connect to OpenSandbox running"
+    ):
+        asyncio.run(SandboxExecutor(CONFIG).start())
+    manager.kill_sandbox.assert_awaited_once_with("running")
+    assert "OpenSandbox connect failed for running" in caplog.text
+    assert not osb._live
+
+
+def test_create_rejection_does_not_poll_for_a_pod(monkeypatch):
+    manager = fake_manager(monkeypatch)
+    create = AsyncMock(
+        side_effect=SandboxApiException("Create sandbox failed: denied", status_code=403)
+    )
+    monkeypatch.setattr(osb.Sandbox, "create", create)
+    with pytest.raises(SandboxInfrastructureError, match="status=403"):
+        asyncio.run(SandboxExecutor(CONFIG).start())
+    manager.list_sandbox_infos.assert_not_awaited()
+    assert not osb._live
+
+
+def test_second_create_cancellation_cannot_orphan_a_pod(monkeypatch):
+    sandbox = fake_sandbox("created")
+
+    async def exercise():
+        creating, finish_create = asyncio.Event(), asyncio.Event()
+
+        async def create(*args, **kwargs):
+            creating.set()
+            await finish_create.wait()
+            return sandbox
+
+        monkeypatch.setattr(osb.Sandbox, "create", create)
+        starting = asyncio.create_task(SandboxExecutor(CONFIG).start())
+        await creating.wait()
+        starting.cancel()
+        await asyncio.sleep(0)
+        starting.cancel()
+        await asyncio.sleep(0)
+        finish_create.set()
+        with pytest.raises(asyncio.CancelledError):
+            await starting
+
+    asyncio.run(exercise())
+    sandbox.kill.assert_awaited_once()
+    assert not osb._live and osb._creating == 0
+
+
+def test_reservation_times_out_when_at_capacity(monkeypatch):
+    monkeypatch.setenv("OLMO_OPENSANDBOX_MAX_LIVE", "1")
+    monkeypatch.setenv("OLMO_OPENSANDBOX_RESERVE_TIMEOUT_S", "1")
+    create = AsyncMock(return_value=fake_sandbox("first"))
+    monkeypatch.setattr(osb.Sandbox, "create", create)
+
+    async def exercise():
+        async with SandboxExecutor(CONFIG):
+            with pytest.raises(
+                SandboxInfrastructureError, match="1s waiting for an OpenSandbox slot"
+            ):
+                await SandboxExecutor(CONFIG).start()
+
+    asyncio.run(exercise())
+    create.assert_awaited_once()
+    assert not osb._live
+
+
+@pytest.mark.parametrize("invalid", ["", "two", "1.5"])
+def test_trial_retries_validated_before_preflight_or_scheduling(monkeypatch, swe_fixture, invalid):
+    swe, _ = swe_fixture
+    monkeypatch.setenv("OLMO_TRIAL_INFRA_RETRIES", invalid)
+    manager = fake_manager(monkeypatch)
+    with pytest.raises(ValueError, match="OLMO_TRIAL_INFRA_RETRIES must be an integer"):
+        asyncio.run(
+            swe.SWEBenchVerifiedExternalEval().execute(
+                SimpleNamespace(model_name="mock"), {"sandbox_mode": "opensandbox"}
+            )
+        )
+    swe.load_instances.assert_not_called()
+    manager.list_sandbox_infos.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        (None, "OPEN_SANDBOX_API_KEY is required"),
+        (SandboxApiException("denied", status_code=403), "status=403"),
+        (ConnectionError("domain unreachable"), "could not list sandboxes"),
+    ],
+)
+def test_preflight_aborts_before_loading_swe_instances(monkeypatch, swe_fixture, failure, message):
+    swe, _ = swe_fixture
+    manager = fake_manager(monkeypatch)
+    manager.list_sandbox_infos.side_effect = failure
+    if failure is None:
+        monkeypatch.delenv("OPEN_SANDBOX_API_KEY")
+    with pytest.raises(SandboxInfrastructureError, match=message):
+        asyncio.run(
+            swe.SWEBenchVerifiedExternalEval().execute(
+                SimpleNamespace(model_name="mock"), {"sandbox_mode": "opensandbox"}
+            )
+        )
+    assert manager.list_sandbox_infos.await_count == int(failure is not None)
+    swe.load_instances.assert_not_called()
+
+
+def test_exhausted_grader_retries_keep_last_completed_patch_and_trajectory(
+    monkeypatch, swe_fixture, tmp_path
+):
+    from olmo_eval.common.types.trajectory import AgentTrajectory, AgentTurn
+
+    swe, instance = swe_fixture
+    manager = fake_manager(monkeypatch)
+    manager.list_sandbox_infos.return_value = fake_page([])
+    monkeypatch.setenv("OLMO_TRIAL_INFRA_RETRIES", "2")
+    sandbox_ids = ["agent-1", "grader-1", "agent-2", "grader-2", "agent-3"]
+    create = AsyncMock(side_effect=[fake_sandbox(name) for name in sandbox_ids])
+    monkeypatch.setattr(osb.Sandbox, "create", create)
+    monkeypatch.setattr(
+        swe,
+        "snapshot_worktree",
+        AsyncMock(side_effect=["base", "base", SandboxInfrastructureError("last agent lost")]),
+    )
+    monkeypatch.setattr(swe, "extract_patch", AsyncMock(side_effect=["first", "second"]))
+    monkeypatch.setattr(
+        swe, "grade_in_sandbox", AsyncMock(side_effect=SandboxInfrastructureError("grader lost"))
+    )
+    benchmark = swe.SWEBenchVerifiedExternalEval()
+
+    async def run_agent(manager, instance, provider, args, result):
+        result.trajectory = AgentTrajectory(
+            turns=(AgentTurn.assistant(content=f"attempt {create.await_count}"),)
+        )
+
+    monkeypatch.setattr(benchmark, "_run_agent", run_agent)
+    result = asyncio.run(
+        benchmark.execute(
+            SimpleNamespace(model_name="mock"), {"sandbox_mode": "opensandbox"}, str(tmp_path)
+        )
+    )
+    assert not result.success and result.metrics == {}
+    assert create.await_count == 5
+    (prediction,) = result.predictions
+    assert prediction["instance_metrics"] == {}
+    assert prediction["model_patch"] == "second"
+    progress = swe.load_progress(tmp_path / "swe_bench_verified_progress.jsonl")[
+        instance.instance_id
+    ]
+    assert progress.patch == "second"
+    assert progress.trajectory.turns[0].content == "attempt 3"
+    assert progress.error == "last agent lost"
+
+
+def test_sandbox_runtime_failure_is_scored_like_modal(monkeypatch, swe_fixture):
+    swe, _ = swe_fixture
+    manager = fake_manager(monkeypatch)
+    manager.list_sandbox_infos.return_value = fake_page([])
+    sandbox = fake_sandbox("grader")
+    create = AsyncMock(return_value=sandbox)
+    monkeypatch.setattr(osb.Sandbox, "create", create)
+    monkeypatch.setattr(
+        swe, "grade_in_sandbox", AsyncMock(side_effect=SandboxRuntimeError("runtime died"))
+    )
+    result = asyncio.run(
+        swe.SWEBenchVerifiedExternalEval().execute(
+            SimpleNamespace(model_name="mock"), {"sandbox_mode": "opensandbox", "oracle": True}
+        )
+    )
+    create.assert_awaited_once()
+    assert result.metrics["resolve_rate"] == 0
+    assert result.predictions[0]["instance_metrics"]["resolved"] == {"external": 0.0}
+
+
+def test_effective_resources_saved_and_hashed_only_for_opensandbox(
+    monkeypatch, swe_fixture, tmp_path
+):
+    from olmo_eval.common.types import compute_task_hash
+    from olmo_eval.inference.providers.config import ProviderConfig
+    from olmo_eval.runners.external import ExternalEvalRunner
+
+    swe, _ = swe_fixture
+    manager = fake_manager(monkeypatch)
+    manager.list_sandbox_infos.return_value = fake_page([])
+    monkeypatch.setattr(
+        swe, "grade_in_sandbox", AsyncMock(return_value=swe.GradeResult(resolved=True))
+    )
+    create = AsyncMock(side_effect=[fake_sandbox("first"), fake_sandbox("second")])
+    monkeypatch.setattr(osb.Sandbox, "create", create)
+
+    runner = ExternalEvalRunner(
+        provider_config=ProviderConfig(kind="mock", model="fixture"),
+        external_eval_names=["swe_bench_verified"],
+        output_dir=str(tmp_path),
+        eval_args={"sandbox_mode": "opensandbox", "oracle": True},
+    )
+    hashes = set()
+    for cpu in (2, 3):
+        monkeypatch.setenv("OLMO_MODAL_SANDBOX_KWARGS", json.dumps({"cpu": cpu, "memory": 8192}))
+        result = runner.run()["swe_bench_verified"]
+        assert result.success
+        (task,) = json.loads((tmp_path / "metrics.json").read_text())["tasks"]
+        assert task["config"]["opensandbox"] == {
+            "cpu": str(cpu),
+            "memory": "8192Mi",
+            "domain": "https://testing.invalid",
+            "app_name": "olmo-eval-test",
+            "lifetime_seconds": CONFIG.deployment_timeout,
+        }
+        assert create.await_args.kwargs["resource"] == {"cpu": str(cpu), "memory": "8192Mi"}
+        assert compute_task_hash(task["config"]) == task["task_hash"]
+        hashes.add(task["task_hash"])
+    assert len(hashes) == 2
+
+    # Check saved Modal config against the unchanged external runner hash.
+    runner.eval_args = {"sandbox_mode": "modal", "oracle": True}
+    runner._save_results({"swe_bench_verified": result}, 1)
+    (task,) = json.loads((tmp_path / "metrics.json").read_text())["tasks"]
+    assert task["config"] == {"eval_name": "swe_bench_verified", **runner.eval_args}
+    assert compute_task_hash(task["config"]) == task["task_hash"]
+
+
+def test_opensandbox_app_name_from_beaker_ids_and_explicit_override(monkeypatch):
+    monkeypatch.setenv("BEAKER_EXPERIMENT_ID", "experiment")
+    monkeypatch.setenv("BEAKER_JOB_ID", "job")
+    assert opensandbox_app_name() == "olmo-eval-test"
+    monkeypatch.delenv("OLMO_OPENSANDBOX_APP_NAME")
+    assert opensandbox_app_name() == "olmo-eval-job"
+    monkeypatch.delenv("BEAKER_JOB_ID")
+    assert opensandbox_app_name() == "olmo-eval-experiment"
+    monkeypatch.delenv("BEAKER_EXPERIMENT_ID")
+    assert opensandbox_app_name() == osb.opensandbox_app_name()
+    assert opensandbox_app_name().startswith("olmo-eval-")
+
+
+@pytest.mark.parametrize(
+    "evals", [["openthoughts_tblite"], ["swe_bench_verified", "terminal_bench_2"]]
+)
+def test_beaker_and_runner_reject_unsupported_opensandbox_evals(evals):
+    from olmo_eval.cli.beaker.job_assembler import assemble_external_eval_job
+    from olmo_eval.inference.providers.config import ProviderConfig
+    from olmo_eval.runners.external import ExternalEvalRunner
+
+    arguments = {"sandbox_mode": "opensandbox"}
+    with pytest.raises(ValueError, match=f"unsupported for: {evals[-1]}"):
+        assemble_external_eval_job(
+            name="test",
+            model="mock",
+            external_evals=evals,
+            cluster="h100",
+            num_gpus=1,
+            workspace="ai2/test",
+            beaker_image="test-image",
+            eval_args=arguments,
+        )
+    with pytest.raises(ValueError, match=f"unsupported for: {evals[-1]}"):
+        ExternalEvalRunner(
+            ProviderConfig(kind="mock", model="fixture"),
+            external_eval_names=evals,
+            eval_args=arguments,
+        ).validate()
+
+
+def test_tb_direct_configuration_rejects_opensandbox():
+    from olmo_eval.evals.external.benchmarks.terminal_bench.eval import TerminalBenchArgs
+
+    with pytest.raises(ValueError, match="only supported by swe_bench_verified"):
+        TerminalBenchArgs.from_dict({"sandbox_mode": "opensandbox"})
+    assert TerminalBenchArgs.from_dict({"sandbox_mode": "modal"}).sandbox_mode == "modal"
+
+
+def test_layer_env_applies_to_following_install_steps(monkeypatch):
+    monkeypatch.setattr(
+        "olmo_eval.harness.sandbox.opensandbox_image.build_swerex_dockerfile",
+        lambda *_: (
+            """FROM base
+RUN test -z "$TEST_LAYER_ENV"
+ENV TEST_LAYER_ENV="first value"
+RUN test "$TEST_LAYER_ENV" = "first value" && export TEST_LAYER_ENV=leaked
+RUN test "$TEST_LAYER_ENV" = "first value"
+ENV TEST_LAYER_ENV="second value"
+RUN test "$TEST_LAYER_ENV" = "second value"
+"""
+        ),
+    )
+    install, environment = registry_layer("base")
+    monkeypatch.delenv("TEST_LAYER_ENV", raising=False)
+    subprocess.run(["bash", "-c", install], check=True)
+    subprocess.run(
+        ["bash", "-c", environment + '\ntest "$TEST_LAYER_ENV" = "second value"'], check=True
+    )
+
+
+@pytest.mark.parametrize("long_status", [200, 504])
+def test_smoke_uses_a_single_long_request_and_verifies_cleanup(monkeypatch, capsys, long_status):
+    smoke = runpy.run_path(str(Path(__file__).parents[2] / "scripts/opensandbox/smoke.py"))
+    sandbox = fake_sandbox("smoke")
+    create = AsyncMock(return_value=sandbox)
+    monkeypatch.setattr(osb.Sandbox, "create", create)
+    manager = fake_manager(monkeypatch)
+    manager.list_sandbox_infos.return_value = fake_page([])
+    client, factory = fake_gateway(
+        monkeypatch,
+        [(200, {"session_type": "bash"})]
+        + [(200, {"output": "fixture", "exit_code": 0})] * 4
+        + [(long_status, {"output": "done\n", "exit_code": 0})],
+    )
+    assert asyncio.run(smoke["smoke"](CONFIG.image)) == (long_status == 200)
+    fields = dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
+    assert set(fields) >= {"create_seconds", "layer_install_seconds", "env", "id", "pwd", "which"}
+    assert fields["long_command_returned"] == json.dumps(long_status == 200)
+    assert fields["remaining_sandboxes"] == "0"
+    create.assert_awaited_once()
+    sandbox.kill.assert_awaited_once()
+    filters = manager.list_sandbox_infos.await_args.args[0]
+    assert filters.metadata == {osb.APP_TAG: "olmo-eval-test"}
+    assert client.post.call_count == 6
+    assert client.post.call_args.kwargs["json"]["command"] == "sleep 150; echo done"
+    assert client.post.call_args.kwargs["json"]["timeout"] == 170
+    assert factory.call_args.kwargs["timeout"].total > 170

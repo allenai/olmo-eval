@@ -19,6 +19,8 @@ from olmo_eval.evals.external import (
     get_external_eval,
     list_external_evals,
 )
+from olmo_eval.evals.external.registry import validate_opensandbox_evals
+from olmo_eval.harness.sandbox.config import SandboxMode
 from olmo_eval.inference.metrics import (
     InstrumentedProvider,
     MetricsConfig,
@@ -84,6 +86,8 @@ class ExternalEvalRunner:
                 raise ValueError(
                     f"External eval '{name}' not found. Available: {', '.join(sorted(available))}"
                 )
+        if self.eval_args.get("sandbox_mode") == SandboxMode.OPENSANDBOX:
+            validate_opensandbox_evals(self.external_eval_names)
 
     def run(self) -> dict[str, ExternalEvalResult]:
         """Sync wrapper for async execution."""
@@ -97,6 +101,8 @@ class ExternalEvalRunner:
         """
         start_time = time.time()
         results: dict[str, ExternalEvalResult] = {}
+        if self.eval_args.get("sandbox_mode") == SandboxMode.OPENSANDBOX:
+            self.validate()
 
         # Start a vLLM server only if provider is vllm/vllm_server without existing base_url
         server_process = None
@@ -285,6 +291,11 @@ class ExternalEvalRunner:
 
             # Build task config from eval args
             task_config = {"eval_name": eval_name, **self.eval_args}
+            if (
+                self.eval_args.get("sandbox_mode") == SandboxMode.OPENSANDBOX
+                and "opensandbox" in result.metadata
+            ):
+                task_config["opensandbox"] = result.metadata["opensandbox"]
             task_hash = compute_task_hash(task_config) or "unknown"
 
             # Determine primary metric (first metric if any exist)

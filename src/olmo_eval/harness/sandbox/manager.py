@@ -17,7 +17,7 @@ from olmo_eval.common.execution.environment import ExecutionResult
 from olmo_eval.common.logging import configure_worker_logging
 
 from .config import Capability, SandboxConfig, SandboxMode
-from .errors import SandboxInfrastructureError
+from .errors import SandboxInfrastructureError, SandboxRuntimeError
 from .executor import SandboxExecutor
 
 _MAX_SANDBOX_START_WORKERS = 16
@@ -654,6 +654,8 @@ class SandboxManager:
             except _NoSandboxAvailableError:
                 if last_infrastructure_error is None:
                     raise
+                if isinstance(last_infrastructure_error, SandboxRuntimeError):
+                    raise last_infrastructure_error from None
                 raise SandboxInfrastructureError(
                     f"No healthy sandbox remained for {sorted(required_capabilities)} "
                     f"after infrastructure failures: {last_infrastructure_error}"

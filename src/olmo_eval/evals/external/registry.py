@@ -80,6 +80,12 @@ def list_external_evals() -> list[str]:
     return sorted(_EXTERNAL_EVALS.keys())
 
 
+def validate_opensandbox_evals(names: list[str]) -> None:
+    unsupported = [name for name in names if not get_external_eval(name).supports_opensandbox]
+    if unsupported:
+        raise ValueError(f"sandbox_mode=opensandbox is unsupported for: {', '.join(unsupported)}")
+
+
 def is_external_eval_registered(name: str) -> bool:
     """Check if an external evaluation is registered.
 

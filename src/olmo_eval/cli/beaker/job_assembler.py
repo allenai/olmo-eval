@@ -316,7 +316,12 @@ def assemble_external_eval_job(
     """
     from uuid import uuid4
 
+    from olmo_eval.evals.external.registry import get_external_eval, validate_opensandbox_evals
     from olmo_eval.launch import BeakerEnvSecret, BeakerJobConfig
+
+    opensandbox = (eval_args or {}).get("sandbox_mode") == SandboxMode.OPENSANDBOX
+    if opensandbox:
+        validate_opensandbox_evals(external_evals)
 
     upload_args, upload_env = upload_job_settings(
         upload=upload,
@@ -364,8 +369,19 @@ def assemble_external_eval_job(
         command.extend(["--experiment-group", groups[0]])
     command.extend(["--experiment-name", name])
 
+    if opensandbox:
+        # Beaker assigns these IDs at runtime, after the job spec has been submitted.
+        command = [
+            "bash",
+            "-c",
+            "id=${BEAKER_JOB_ID:-${BEAKER_EXPERIMENT_ID:-}}; "
+            "if [[ -n $id && -z ${OLMO_OPENSANDBOX_APP_NAME:-} ]]; then "
+            'export OLMO_OPENSANDBOX_APP_NAME="olmo-eval-$id"; fi; exec "$@"',
+            "olmo-eval",
+            *command,
+        ]
+
     # Environment variables
-    opensandbox = (eval_args or {}).get("sandbox_mode") == SandboxMode.OPENSANDBOX
     env_vars: dict[str, str] = {
         "BEAKER_SKIP_DOCKER_SOCKET": "1",
         "BEAKER_WORKSPACE": workspace,
@@ -415,8 +431,6 @@ def assemble_external_eval_job(
 
     # Collect scaffold names from external evals
     # Check eval_args for scaffold override, otherwise use eval's default
-    from olmo_eval.evals.external.registry import get_external_eval
-
     scaffold_names: list[str] = []
 
     # Check if scaffold is specified in eval_args (overrides eval default)

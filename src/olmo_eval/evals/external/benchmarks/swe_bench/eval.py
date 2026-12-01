@@ -20,9 +20,12 @@ from olmo_eval.harness.sandbox.config import (
     ContainerRuntime,
     SandboxConfig,
     SandboxMode,
-    opensandbox_app_name,
 )
-from olmo_eval.harness.sandbox.errors import SandboxInfrastructureError, retry_sandbox_trial
+from olmo_eval.harness.sandbox.errors import (
+    SandboxInfrastructureError,
+    retry_sandbox_trial,
+    sandbox_trial_retries,
+)
 
 from .grader import (
     TESTBED_DIR,
@@ -399,6 +402,8 @@ def compute_metrics(results: list[InstanceResult]) -> dict[str, float]:
 class SWEBenchVerifiedExternalEval(ExternalEval):
     """SWE-bench Verified with one agent container and one grading container per instance."""
 
+    supports_opensandbox = True
+
     @property
     def name(self) -> str:
         return "swe_bench_verified"
@@ -480,6 +485,23 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
         start_time = time.time()
         swe_args = SWEBenchArgs.from_dict(args)
         opensandbox = swe_args.sandbox_mode == SandboxMode.OPENSANDBOX
+        infra_retries = 0
+        sandbox_settings = None
+        if opensandbox:
+            infra_retries = sandbox_trial_retries()
+            try:
+                from olmo_eval.harness.sandbox.opensandbox_deployment import (
+                    opensandbox_settings,
+                    preflight,
+                )
+            except ImportError:
+                raise ValueError("OpenSandbox requires the opensandbox extra") from None
+            config = self._sandbox_config(
+                "", SandboxMode.OPENSANDBOX, "docker", swe_args.command_timeout
+            )
+            sandbox_settings = opensandbox_settings(config)
+            logger.info("OpenSandbox app=%s", sandbox_settings.app_name)
+            await preflight(sandbox_settings.domain)
 
         if not swe_args.oracle:
             from olmo_eval.harness.scaffolds import validate_scaffold
@@ -537,21 +559,37 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
             if instance.instance_id in previous:
                 return previous[instance.instance_id]
 
+            last_completed = None
+
             async def attempt() -> InstanceResult:
+                nonlocal last_completed
                 async with semaphore:
-                    return await self._run_instance(instance, provider, swe_args, container_runtime)
+                    current = InstanceResult(
+                        instance.instance_id, instance.repo, instance.difficulty
+                    )
+                    try:
+                        return await self._run_instance(
+                            instance, provider, swe_args, container_runtime, result=current
+                        )
+                    except SandboxInfrastructureError:
+                        if current.patch.strip():
+                            last_completed = current
+                        raise
 
             if opensandbox:
                 try:
-                    result = await retry_sandbox_trial(attempt, instance.instance_id, logger)
+                    result = await retry_sandbox_trial(
+                        attempt, instance.instance_id, logger, infra_retries
+                    )
                 except SandboxInfrastructureError as exc:
-                    result = InstanceResult(
+                    result = last_completed or InstanceResult(
                         instance_id=instance.instance_id,
                         repo=instance.repo,
                         difficulty=instance.difficulty,
-                        completion_reason="sandbox_infrastructure",
-                        error=str(exc),
                     )
+                    result.grade = GradeResult()
+                    result.completion_reason = "sandbox_infrastructure"
+                    result.error = str(exc)
                 result.sandbox_mode = SandboxMode.OPENSANDBOX
             else:
                 result = await attempt()
@@ -586,10 +624,11 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
                 **asdict(swe_args),
                 **(
                     {
-                        "sandbox_app": opensandbox_app_name(),
+                        "sandbox_app": sandbox_settings.app_name,
+                        "opensandbox": asdict(sandbox_settings),
                         "num_infrastructure_failures": infra_failures,
                     }
-                    if opensandbox
+                    if sandbox_settings is not None
                     else {}
                 ),
             },
@@ -623,11 +662,13 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
         provider: InferenceProvider,
         swe_args: SWEBenchArgs,
         container_runtime: str,
+        *,
+        result: InstanceResult | None = None,
     ) -> InstanceResult:
         """Produce a patch for one instance, then grade it in a fresh container."""
         from olmo_eval.harness.sandbox.image import remove_swerex_image
 
-        result = InstanceResult(
+        result = result or InstanceResult(
             instance_id=instance.instance_id,
             repo=instance.repo,
             difficulty=instance.difficulty,

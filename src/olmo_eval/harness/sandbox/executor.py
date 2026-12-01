@@ -19,9 +19,15 @@ import aiohttp
 
 from olmo_eval.common.execution.environment import ExecutionResult
 
-from .config import SandboxConfig, SandboxMode
+from .config import SandboxConfig, SandboxMode, env_modal_sandbox_kwargs
 from .diagnostics import start_internal_monitor
-from .errors import SandboxInfrastructureError, SandboxTransportError
+from .errors import (
+    OpenSandboxGatewayError,
+    SandboxInfrastructureError,
+    SandboxRuntimeError,
+    SandboxTransportError,
+    opensandbox_request_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -100,12 +106,6 @@ async def _run_with_progress(
             logger.debug(f"{message} ({elapsed:.0f}s elapsed)")
 
     return task.result()
-
-
-def _env_modal_sandbox_kwargs() -> dict[str, Any] | None:
-    """Modal sandbox kwargs (cpu, memory, ...) from OLMO_MODAL_SANDBOX_KWARGS, as JSON."""
-    raw = os.environ.get("OLMO_MODAL_SANDBOX_KWARGS")
-    return json.loads(raw) if raw else None
 
 
 def _get_modal_app_name() -> str:
@@ -351,9 +351,7 @@ class SandboxExecutor:
                         "OpenSandbox requires the opensandbox extra (uv sync --extra opensandbox)"
                     ) from None
 
-                return OpenSandboxDeployment(
-                    self.config, self.config.modal_sandbox_kwargs or _env_modal_sandbox_kwargs()
-                )
+                return OpenSandboxDeployment(self.config)
 
             case SandboxMode.MODAL:
                 try:
@@ -375,7 +373,7 @@ class SandboxExecutor:
                         runtime_timeout=self.config.runtime_timeout,
                         deployment_timeout=self.config.deployment_timeout,
                         modal_sandbox_kwargs=self.config.modal_sandbox_kwargs
-                        or _env_modal_sandbox_kwargs(),
+                        or env_modal_sandbox_kwargs(),
                     )
 
                 # Build image locally and push to registry (same as Docker/Podman mode)
@@ -582,8 +580,6 @@ class SandboxExecutor:
         if one poll blocks, the single server event loop otherwise stops answering
         every subsequent poll, kill, and artifact-recovery request.
         """
-        from swerex.runtime.abstract import Command
-
         # Use unique temp paths to avoid conflicts with concurrent executions
         cmd_id = uuid.uuid4().hex[:12]
         output_file = f"/tmp/_sandbox_output_{cmd_id}.log"
@@ -603,10 +599,7 @@ class SandboxExecutor:
             f"chmod +x {script_file}"
         )
         try:
-            await asyncio.wait_for(
-                self._runtime.execute(Command(command=["bash", "-c", setup], timeout=30.0)),
-                timeout=31.0,
-            )
+            await self._execute_stream_request(setup, timeout=30.0, retry=True)
         except Exception as e:
             self._raise_opensandbox_failure(e)
             return ExecutionResult(False, f"Failed to create script: {e}", -1)
@@ -619,10 +612,7 @@ class SandboxExecutor:
             f"echo $! > {pid_file}"
         )
         try:
-            await asyncio.wait_for(
-                self._runtime.execute(Command(command=["bash", "-c", start], timeout=10.0)),
-                timeout=11.0,
-            )
+            await self._execute_stream_request(start, timeout=10.0)
         except Exception as e:
             self._raise_opensandbox_failure(e)
             return ExecutionResult(False, f"Failed to start command: {e}", -1)
@@ -756,7 +746,8 @@ class SandboxExecutor:
                     f"({consecutive_failures}/{max_consecutive_failures}): {e}",
                 )
             except Exception as e:
-                self._raise_opensandbox_failure(e)
+                if not isinstance(e, SandboxTransportError) or not self.is_running:
+                    self._raise_opensandbox_failure(e)
                 poll_duration = time.time() - poll_start
                 consecutive_failures += 1
                 self._log(
@@ -769,9 +760,7 @@ class SandboxExecutor:
             # Check if we've exceeded max consecutive failures (after any exception)
             if consecutive_failures >= max_consecutive_failures:
                 if self.config.mode == SandboxMode.OPENSANDBOX:
-                    raise SandboxInfrastructureError(
-                        "OpenSandbox stopped responding during streaming"
-                    )
+                    raise SandboxTransportError("OpenSandbox stopped responding during streaming")
                 self._log(logging.ERROR, "Sandbox unresponsive, aborting")
                 await kill_process_group()
                 await cleanup_temp_files()
@@ -859,17 +848,29 @@ class SandboxExecutor:
                 exit_code=process.returncode or 0,
             )
 
-        from swerex.runtime.abstract import Command
-
-        response = await asyncio.wait_for(
-            self._runtime.execute(Command(command=["bash", "-c", command], timeout=timeout)),
-            timeout=timeout + 1.0,
-        )
+        response = await self._execute_stream_request(command, timeout)
         return _ControlCommandResult(
             stdout=response.stdout or "",
             stderr=response.stderr or "",
             exit_code=response.exit_code,
         )
+
+    async def _execute_stream_request(
+        self, command: str, timeout: float, *, retry: bool = False
+    ) -> Any:
+        from swerex.runtime.abstract import Command
+
+        async def execute() -> Any:
+            return await asyncio.wait_for(
+                self._runtime.execute(Command(command=["bash", "-c", command], timeout=timeout)),
+                timeout=timeout + 1.0,
+            )
+
+        if self.config.mode == SandboxMode.OPENSANDBOX:
+            return await self._run_with_transport_retries(
+                execute, operation="streaming control command", retry=retry
+            )
+        return await execute()
 
     async def write_files(self, files: Mapping[str, str], timeout: float | None = None) -> None:
         """Write files into the sandbox filesystem.
@@ -997,7 +998,13 @@ class SandboxExecutor:
                 CreateBashSessionRequest,
             )
 
-            await self._runtime.create_session(CreateBashSessionRequest(session="default"))
+            request = CreateBashSessionRequest(session="default")
+            if self.config.mode == SandboxMode.OPENSANDBOX:
+                await self._run_with_transport_retries(
+                    lambda: self._runtime.create_session(request), operation="session creation"
+                )
+            else:
+                await self._runtime.create_session(request)
             self._session_created = True
 
     async def execute_in_session(
@@ -1035,7 +1042,7 @@ class SandboxExecutor:
         prefix = log_prefix or self.name or "sandbox"
 
         try:
-            observation = await self._runtime.run_in_session(
+            observation = await self._run_session_action(
                 BashAction(
                     command=command,
                     session="default",
@@ -1093,17 +1100,26 @@ class SandboxExecutor:
         from swerex.runtime.abstract import BashInterruptAction
 
         try:
-            await self._runtime.run_in_session(BashInterruptAction(session="default"))
+            await self._run_session_action(BashInterruptAction(session="default"))
         except Exception as e:
             self._raise_opensandbox_failure(e)
             self._log(logging.WARNING, f"Failed to interrupt session: {e}")
 
+    async def _run_session_action(self, action: Any) -> Any:
+        if self.config.mode == SandboxMode.OPENSANDBOX:
+            # A gateway can drop the response while the command still runs in the shell.
+            return await self._run_with_transport_retries(
+                lambda: self._runtime.run_in_session(action),
+                operation="session action",
+                retry=False,
+            )
+        return await self._runtime.run_in_session(action)
+
     def _raise_opensandbox_failure(self, error: Exception) -> None:
         """Keep OpenSandbox transport errors out of command results."""
         if self.config.mode == SandboxMode.OPENSANDBOX and isinstance(
-            error, SandboxInfrastructureError
+            error, (SandboxInfrastructureError, SandboxRuntimeError)
         ):
-            self._quarantined_reason = str(error)
             raise error
 
     @property
@@ -1132,6 +1148,7 @@ class SandboxExecutor:
                 ConnectionResetError,
                 TimeoutError,
                 json.JSONDecodeError,
+                OpenSandboxGatewayError,
             ),
         )
 
@@ -1140,21 +1157,45 @@ class SandboxExecutor:
         operation_fn: Callable[[], Awaitable[_T]],
         *,
         operation: str,
+        retry: bool = True,
     ) -> _T:
         """Retry transient transport failures before considering quarantine."""
-        max_attempts = _TRANSPORT_RETRIES + 1
+        opensandbox = self.config.mode == SandboxMode.OPENSANDBOX
+        token = opensandbox_request_id.set(str(uuid.uuid4())) if opensandbox else None
+        try:
+            return await self._retry_transport(operation_fn, operation, retry, opensandbox)
+        finally:
+            if token is not None:
+                opensandbox_request_id.reset(token)
+
+    async def _retry_transport(
+        self,
+        operation_fn: Callable[[], Awaitable[_T]],
+        operation: str,
+        retry: bool,
+        opensandbox: bool,
+    ) -> _T:
+        max_attempts = _TRANSPORT_RETRIES + 1 if retry else 1
         for attempt in range(1, max_attempts + 1):
             try:
                 result = await operation_fn()
             except Exception as exc:
-                self._raise_opensandbox_failure(exc)
                 if not self._is_transport_error(exc):
                     raise
+                if opensandbox:
+                    await self._check_opensandbox_pod(exc)
                 if attempt >= max_attempts:
-                    await self._quarantine_if_unresponsive(exc)
-                    raise SandboxTransportError(
-                        f"{operation} exhausted {max_attempts} transport attempt(s): {exc}"
-                    ) from exc
+                    alive = await self._quarantine_if_unresponsive(exc)
+                    detail = f"{operation} exhausted {max_attempts} transport attempt(s): {exc}"
+                    if opensandbox and not alive:
+                        running = await self._check_opensandbox_pod(exc)
+                        # A TimeoutError from wait_for indicates a client-side deadline.
+                        # GatewayRuntime wraps its HTTP timeouts before they reach here.
+                        if running and not isinstance(exc, TimeoutError):
+                            raise SandboxRuntimeError(
+                                f"SWE-ReX stopped responding: {detail}"
+                            ) from exc
+                    raise SandboxTransportError(detail) from exc
                 delay = _exponential_backoff(
                     _TRANSPORT_RETRY_INITIAL_DELAY,
                     attempt,
@@ -1175,11 +1216,18 @@ class SandboxExecutor:
 
         raise AssertionError("transport retry loop exited unexpectedly")
 
-    async def _quarantine_if_unresponsive(self, transport_error: Exception) -> None:
+    async def _check_opensandbox_pod(self, transport_error: Exception) -> bool:
+        try:
+            return bool(await self._deployment.check_pod())
+        except SandboxInfrastructureError as exc:
+            self._quarantined_reason = str(exc)
+            raise exc from transport_error
+
+    async def _quarantine_if_unresponsive(self, transport_error: Exception) -> bool:
         """Quarantine only after repeated independent health checks fail."""
         async with self._health_check_lock:
             if self._quarantined_reason is not None:
-                return
+                return False
 
             max_attempts = _HEALTH_CHECK_RETRIES + 1
             last_health_error = "health check returned false"
@@ -1191,7 +1239,7 @@ class SandboxExecutor:
                     last_health_error = str(exc) or repr(exc)
 
                 if alive:
-                    return
+                    return True
 
                 if attempt < max_attempts:
                     delay = _exponential_backoff(
@@ -1213,3 +1261,4 @@ class SandboxExecutor:
                 "Quarantining sandbox after transport retries were exhausted "
                 f"and {max_attempts} failed health checks: {self._quarantined_reason}",
             )
+            return False
