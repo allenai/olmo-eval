@@ -96,7 +96,11 @@ def modal_native_image(spec: str) -> Any:
         # Outside the task checkout, keyed by the context's content, so it never alters the task.
         combined = Path(tempfile.gettempdir()) / "modal-native" / f"{build_context_hash(context)}.Dockerfile"
         combined.parent.mkdir(parents=True, exist_ok=True)
-        combined.write_text(task_dockerfile.read_text().rstrip("\n") + "\n" + body + "\n")
+        # Publish atomically: tasks with identical contexts share this file.
+        fd, tmp = tempfile.mkstemp(dir=combined.parent, suffix=".tmp")
+        with os.fdopen(fd, "w") as f:
+            f.write(task_dockerfile.read_text().rstrip("\n") + "\n" + body + "\n")
+        os.replace(tmp, combined)
         return modal.Image.from_dockerfile(str(combined), context_dir=str(context))
     if pristine:
         raise RuntimeError("modal-native pristine images need a Dockerfile context")

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import base64
 import logging
 import shlex
@@ -24,6 +26,21 @@ REWARD_FILE = f"{VERIFIER_LOGS_DIR}/reward.txt"
 VERIFIER_TIMEOUT = "verifier_timeout"
 REWARD_FILE_MISSING = "reward_file_missing"
 REWARD_PARSE_ERROR = "reward_parse_error"
+#: The sandbox stopped answering during verification; an infra failure, not a task outcome.
+VERIFIER_TRANSPORT = "verifier_transport"
+
+
+async def _sandbox_alive(executor: "SandboxExecutor") -> bool:
+    """Whether the sandbox still answers a trivial command (twice, a moment apart)."""
+    for _ in range(2):
+        try:
+            r = await executor.execute_command("echo sandbox-alive", timeout=20.0)
+            if r.success and "sandbox-alive" in (r.output or ""):
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(2.0)
+    return False
 
 
 @dataclass
@@ -140,12 +157,17 @@ class TerminalBenchVerifier:
         """
         log_prefix = f"{task_id}_verifier" if task_id else "terminal_bench_verifier"
 
-        test_result = await executor.execute_command(
-            f"cd {shlex.quote(working_dir)} && bash {TESTS_DIR}/test.sh",
-            timeout=timeout,
-            stream=True,
-            log_prefix=log_prefix,
-        )
+        try:
+            test_result = await executor.execute_command(
+                f"cd {shlex.quote(working_dir)} && bash {TESTS_DIR}/test.sh",
+                timeout=timeout,
+                stream=True,
+                log_prefix=log_prefix,
+            )
+        except Exception as e:  # noqa: BLE001  (transport failures raise)
+            return VerificationResult(
+                reward=0.0, test_output="", test_exit_code=-1, error=f"{VERIFIER_TRANSPORT}: {e}"
+            )
 
         logger.info(f"Test script exit code: {test_result.exit_code}")
 
@@ -158,7 +180,24 @@ class TerminalBenchVerifier:
                 error=VERIFIER_TIMEOUT,
             )
 
-        reward_result = await executor.execute_command(f"cat {REWARD_FILE}", timeout=30.0)
+        try:
+            reward_result = await executor.execute_command(f"cat {REWARD_FILE}", timeout=30.0)
+        except Exception as e:  # noqa: BLE001  (transport failures raise)
+            return VerificationResult(
+                reward=0.0,
+                test_output=test_result.output,
+                test_exit_code=test_result.exit_code,
+                error=f"{VERIFIER_TRANSPORT}: {e}",
+            )
+
+        if not reward_result.success and not await _sandbox_alive(executor):
+            # The connection, not the task, lost the reward: an infra failure the trial retries.
+            return VerificationResult(
+                reward=0.0,
+                test_output=test_result.output,
+                test_exit_code=test_result.exit_code,
+                error=f"{VERIFIER_TRANSPORT}: sandbox unreachable after the test script",
+            )
 
         if not reward_result.success:
             logger.warning(f"Failed to read reward file: {reward_result.output[:100]}")

@@ -268,6 +268,7 @@ _INFRA_ERROR_MARKERS = (
     "Server disconnected",
     "Connection reset by peer",
     "required instances started",
+    "verifier_transport",
 )
 
 
