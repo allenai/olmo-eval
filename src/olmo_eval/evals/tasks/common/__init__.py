@@ -13,8 +13,10 @@ from .registry import (
     parse_overrides,
     parse_task_spec,
     register,
+    register_sampling_variant,
     register_subtasks,
     register_variant,
+    resolve_task_spec,
     task_exists,
 )
 
@@ -35,7 +37,9 @@ __all__ = [
     "parse_overrides",
     "parse_task_spec",
     "register",
+    "register_sampling_variant",
     "register_subtasks",
     "register_variant",
+    "resolve_task_spec",
     "task_exists",
 ]
