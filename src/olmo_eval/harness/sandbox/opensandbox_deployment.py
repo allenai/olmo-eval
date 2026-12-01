@@ -192,7 +192,9 @@ async def _reserve(metadata: dict[str, str]) -> _Reservation:
                 _live[metadata[CREATE_TAG]] = reservation
                 _creating += 1
                 return reservation
-            blocked_by_cleanup = len(_live) >= limit and any(
+            # Time out only when every held slot is stuck in cleanup; slots held by
+            # live trials of this process free up when those trials finish.
+            blocked_by_cleanup = len(_live) >= limit and all(
                 reservation.cleanup_pending for reservation in _live.values()
             )
         if not blocked_by_cleanup:
@@ -538,13 +540,10 @@ class OpenSandboxDeployment:
         )
         try:
             async with await SandboxManager.create(connection) as manager:
+                # An accepted kill is enough, as in _stop: pod shutdown takes
+                # longer than a control timeout and the server finishes it.
                 if await _kill(partial(manager.kill_sandbox, sandbox_id), sandbox_id):
-                    async with asyncio.timeout(_CONTROL_TIMEOUT):
-                        while True:
-                            info = await manager.get_sandbox_info(sandbox_id)
-                            if info.status.state == SandboxState.TERMINATED:
-                                return True
-                            await asyncio.sleep(_POLL_INTERVAL)
+                    return True
         except (SandboxException, TimeoutError, ConnectionError) as exc:
             if _status(exc) == 404:
                 return True
@@ -742,8 +741,11 @@ class OpenSandboxDeployment:
         try:
             async with asyncio.timeout(_CONTROL_TIMEOUT):
                 result = await sandbox.commands.run(
-                    "if pgrep -f '(^|/|[[:space:]])[s]werex-remote([[:space:]]|$)' >/dev/null; "
-                    'then :; elif [ "$?" -eq 1 ]; then echo absent; else exit 2; fi',
+                    # /proc scan rather than pgrep: procps is missing from some task images.
+                    # The [s] keeps this probe's own command line from matching.
+                    "[ -r /proc/1/cmdline ] || exit 2; found=0; for f in /proc/[0-9]*/cmdline; do "
+                    "tr '\\0' ' ' < \"$f\" 2>/dev/null | grep -Eq '(^|/)[s]werex-remote( |$)' "
+                    '&& { found=1; break; }; done; [ "$found" = 0 ] && echo absent; true',
                     opts=RunCommandOpts(
                         timeout=timedelta(seconds=5), uid=None if self.config.pristine_image else 0
                     ),

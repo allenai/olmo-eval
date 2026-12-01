@@ -542,7 +542,7 @@ def test_dead_rex_on_running_pod_is_a_scored_failure(monkeypatch):
     assert sandbox.get_info.await_count >= 1
     assert alive.await_count == 5
     assert sandbox.commands.run.await_count == 3
-    assert "pgrep" in sandbox.commands.run.await_args.args[0]
+    assert "/proc/" in sandbox.commands.run.await_args.args[0]
 
 
 @pytest.mark.parametrize(
@@ -750,31 +750,26 @@ def test_create_rejection_does_not_poll_for_a_pod(monkeypatch):
         SandboxApiException("Get endpoint for sandbox created failed", status_code=404),
     ],
 )
-def test_post_create_failure_kills_known_id_and_confirms_termination(monkeypatch, failure):
+def test_post_create_failure_kills_known_id(monkeypatch, failure):
     manager = fake_manager(monkeypatch)
     mock_create(monkeypatch, AsyncMock(return_value=fake_sandbox("created")))
     monkeypatch.setattr(osb.Sandbox, "connect", AsyncMock(side_effect=failure))
-    manager.get_sandbox_info = AsyncMock(
-        side_effect=[
-            fake_info("created", SandboxState.STOPPING, {}),
-            SandboxApiException("gone", status_code=404),
-        ]
-    )
+    manager.get_sandbox_info = AsyncMock()
 
     with pytest.raises(SandboxInfrastructureError, match="sandbox_id=created"):
         asyncio.run(SandboxExecutor(CONFIG).start())
 
     manager.list_sandbox_infos.assert_not_awaited()
     manager.kill_sandbox.assert_awaited_once_with("created")
-    assert [call.args for call in manager.get_sandbox_info.await_args_list] == [("created",)] * 2
+    manager.get_sandbox_info.assert_not_awaited()
     assert not osb._live and osb._creating == 0
 
 
-def test_failed_confirmation_keeps_known_id_for_reaper(monkeypatch):
+def test_failed_kill_keeps_known_id_for_reaper(monkeypatch):
     manager = fake_manager(monkeypatch)
     mock_create(monkeypatch, AsyncMock(return_value=fake_sandbox("unconfirmed")))
     monkeypatch.setattr(osb.Sandbox, "connect", AsyncMock(side_effect=TimeoutError()))
-    manager.get_sandbox_info = AsyncMock(
+    manager.kill_sandbox = AsyncMock(
         side_effect=SandboxApiException("unavailable", status_code=503)
     )
 
@@ -782,7 +777,7 @@ def test_failed_confirmation_keeps_known_id_for_reaper(monkeypatch):
         asyncio.run(SandboxExecutor(CONFIG).start())
 
     manager.list_sandbox_infos.assert_not_awaited()
-    manager.kill_sandbox.assert_awaited_once_with("unconfirmed")
+    manager.kill_sandbox.assert_awaited_with("unconfirmed")
     (reservation,) = osb._live.values()
     assert reservation.sandbox_ids == {"unconfirmed"}
     assert reservation.cleanup_pending and osb._creating == 0
