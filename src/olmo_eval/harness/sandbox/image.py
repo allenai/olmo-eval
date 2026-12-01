@@ -69,14 +69,14 @@ def modal_native_image(spec: str) -> Any:
         task_dockerfile = context / "Dockerfile"
         user = _dockerfile_user(task_dockerfile) if pristine else None
         layer = build_swerex_dockerfile("scratch", extra, pristine, user=user)
-        body = "\n".join(l for l in layer.splitlines() if not l.startswith("FROM "))
+        body = "\n".join(line for line in layer.splitlines() if not line.startswith("FROM "))
         combined = Path(context.parent / f".modal-{context.name}.Dockerfile")
         combined.write_text(task_dockerfile.read_text().rstrip("\n") + "\n" + body + "\n")
         return modal.Image.from_dockerfile(str(combined), context_dir=str(context))
     if pristine:
         raise RuntimeError("modal-native pristine images need a Dockerfile context")
     layer = build_swerex_dockerfile(base, extra, pristine)
-    setup = [l for l in layer.splitlines() if l.strip() and not l.startswith("FROM ")]
+    setup = [line for line in layer.splitlines() if line.strip() and not line.startswith("FROM ")]
     return modal.Image.from_registry(base, setup_dockerfile_commands=setup)
 
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import uuid
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Literal
@@ -38,6 +40,15 @@ class SandboxMode(StrEnum):
     LOCAL = "local"
     DOCKER = "docker"
     MODAL = "modal"
+    OPENSANDBOX = "opensandbox"
+
+
+_DEFAULT_OPENSANDBOX_APP = f"olmo-eval-{uuid.uuid4().hex[:12]}"
+
+
+def opensandbox_app_name() -> str:
+    """Return the shared app tag for this process."""
+    return os.environ.get("OLMO_OPENSANDBOX_APP_NAME") or _DEFAULT_OPENSANDBOX_APP
 
 
 class Capability:
@@ -85,7 +96,7 @@ class SandboxConfig:
         volumes: Volume mounts as tuple of (host_path, container_path) pairs.
         modal_sandbox_kwargs: Additional kwargs for Modal sandbox configuration.
         runtime_timeout: Timeout for individual Modal runtime requests in seconds.
-        deployment_timeout: Maximum lifetime of a Modal sandbox in seconds.
+        deployment_timeout: Maximum lifetime of a remote sandbox in seconds.
         required_secrets: Environment variable names that must be set.
         enable_diagnostics: Whether to run background diagnostics monitor.
         inject_swerex: Whether to build a derived image with swe-rex pre-installed.
@@ -127,7 +138,7 @@ class SandboxConfig:
 
     @property
     def is_local(self) -> bool:
-        """True if sandbox runs locally (docker/local), False if remote (modal)."""
+        """Whether this sandbox runs locally."""
         return self.mode in (SandboxMode.LOCAL, SandboxMode.DOCKER)
 
     @property

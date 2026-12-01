@@ -21,7 +21,7 @@ from olmo_eval.common.execution.environment import ExecutionResult
 
 from .config import SandboxConfig, SandboxMode
 from .diagnostics import start_internal_monitor
-from .errors import SandboxTransportError
+from .errors import SandboxInfrastructureError, SandboxTransportError
 
 logger = logging.getLogger(__name__)
 
@@ -213,6 +213,9 @@ class SandboxExecutor:
                         f"{prefix}Waiting for sandbox runtime",
                         interval=5.0,
                     )
+            elif self.config.mode == SandboxMode.OPENSANDBOX:
+                self._deployment = self.get_deployment()
+                await self._deployment.start()
             else:
                 self._deployment = self.get_deployment()
                 await _run_with_progress(
@@ -340,6 +343,18 @@ class SandboxExecutor:
                 )
                 return LocalDeployment()
 
+            case SandboxMode.OPENSANDBOX:
+                try:
+                    from .opensandbox_deployment import OpenSandboxDeployment
+                except ImportError:
+                    raise SandboxInfrastructureError(
+                        "OpenSandbox requires the opensandbox extra (uv sync --extra opensandbox)"
+                    ) from None
+
+                return OpenSandboxDeployment(
+                    self.config, self.config.modal_sandbox_kwargs or _env_modal_sandbox_kwargs()
+                )
+
             case SandboxMode.MODAL:
                 try:
                     from .modal_deployment import ManagedModalDeployment
@@ -425,7 +440,11 @@ class SandboxExecutor:
     async def stop(self) -> None:
         """Stop the sandbox deployment and clean up resources."""
         # Close session before stopping deployment
-        if self._session_created and self._runtime is not None:
+        if (
+            self._session_created
+            and self._runtime is not None
+            and self.config.mode != SandboxMode.OPENSANDBOX
+        ):
             try:
                 from swerex.runtime.abstract import (
                     CloseBashSessionRequest,
@@ -434,7 +453,7 @@ class SandboxExecutor:
                 await self._runtime.close_session(CloseBashSessionRequest(session="default"))
             except Exception as e:
                 self._log(logging.DEBUG, f"Failed to close session: {e}")
-            self._session_created = False
+        self._session_created = False
 
         if self._deployment is not None:
             # Work around swe-rex ModalDeployment.stop() bug: it only calls
@@ -528,6 +547,7 @@ class SandboxExecutor:
                 operation="command execution",
             )
         except Exception as e:
+            self._raise_opensandbox_failure(e)
             # Check for timeout errors (swerex.exceptions.CommandTimeoutError)
             if _is_command_timeout(e):
                 return ExecutionResult(
@@ -588,6 +608,7 @@ class SandboxExecutor:
                 timeout=31.0,
             )
         except Exception as e:
+            self._raise_opensandbox_failure(e)
             return ExecutionResult(False, f"Failed to create script: {e}", -1)
 
         # Start script in detached background process (setsid creates new session)
@@ -603,6 +624,7 @@ class SandboxExecutor:
                 timeout=11.0,
             )
         except Exception as e:
+            self._raise_opensandbox_failure(e)
             return ExecutionResult(False, f"Failed to start command: {e}", -1)
 
         # Poll for output and completion
@@ -734,6 +756,7 @@ class SandboxExecutor:
                     f"({consecutive_failures}/{max_consecutive_failures}): {e}",
                 )
             except Exception as e:
+                self._raise_opensandbox_failure(e)
                 poll_duration = time.time() - poll_start
                 consecutive_failures += 1
                 self._log(
@@ -745,6 +768,10 @@ class SandboxExecutor:
 
             # Check if we've exceeded max consecutive failures (after any exception)
             if consecutive_failures >= max_consecutive_failures:
+                if self.config.mode == SandboxMode.OPENSANDBOX:
+                    raise SandboxInfrastructureError(
+                        "OpenSandbox stopped responding during streaming"
+                    )
                 self._log(logging.ERROR, "Sandbox unresponsive, aborting")
                 await kill_process_group()
                 await cleanup_temp_files()
@@ -775,6 +802,7 @@ class SandboxExecutor:
             if len(parts) > 1 and parts[1].strip():
                 exit_code = int(parts[1].strip())
         except Exception as e:
+            self._raise_opensandbox_failure(e)
             self._log(logging.WARNING, f"Failed to read final output: {e}")
 
             # Log any output we missed during streaming
@@ -831,7 +859,7 @@ class SandboxExecutor:
                 exit_code=process.returncode or 0,
             )
 
-        from swerex.runtime.abstract import Command  # type: ignore[ty:unresolved-import]
+        from swerex.runtime.abstract import Command
 
         response = await asyncio.wait_for(
             self._runtime.execute(Command(command=["bash", "-c", command], timeout=timeout)),
@@ -944,6 +972,7 @@ class SandboxExecutor:
             )
 
         except Exception as e:
+            self._raise_opensandbox_failure(e)
             error_msg = str(e) or repr(e)
             if self._is_transport_error(e):
                 raise
@@ -1015,6 +1044,7 @@ class SandboxExecutor:
                 )
             )
         except Exception as e:
+            self._raise_opensandbox_failure(e)
             if _is_bash_syntax_error(e):
                 # swe-rex checks a command's syntax before running it. A model
                 # that writes a malformed command should read bash's complaint,
@@ -1065,7 +1095,16 @@ class SandboxExecutor:
         try:
             await self._runtime.run_in_session(BashInterruptAction(session="default"))
         except Exception as e:
+            self._raise_opensandbox_failure(e)
             self._log(logging.WARNING, f"Failed to interrupt session: {e}")
+
+    def _raise_opensandbox_failure(self, error: Exception) -> None:
+        """Keep OpenSandbox transport errors out of command results."""
+        if self.config.mode == SandboxMode.OPENSANDBOX and isinstance(
+            error, SandboxInfrastructureError
+        ):
+            self._quarantined_reason = str(error)
+            raise error
 
     @property
     def is_running(self) -> bool:
@@ -1108,6 +1147,7 @@ class SandboxExecutor:
             try:
                 result = await operation_fn()
             except Exception as exc:
+                self._raise_opensandbox_failure(exc)
                 if not self._is_transport_error(exc):
                     raise
                 if attempt >= max_attempts:

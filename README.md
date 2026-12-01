@@ -1284,7 +1284,7 @@ documents the rest, including Modal and SWE-ReX options.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `image` | `str` | Required | Container image |
-| `mode` | `SandboxMode` | Required | `LOCAL`, `DOCKER`, or `MODAL` |
+| `mode` | `SandboxMode` | Required | `LOCAL`, `DOCKER`, `MODAL`, or `OPENSANDBOX` |
 | `capabilities` | `frozenset[str]` | `Capability.DEFAULT` | Capabilities this sandbox provides, such as `Capability.BASH` or `Capability.PYTHON` |
 | `instances` | `int \| None` | `None` | Executors to create; `None` lets the caller allocate capacity, otherwise one executor |
 | `container_runtime` | `str` | `"podman"` | `"docker"` or `"podman"` |
@@ -1332,6 +1332,47 @@ await manager.stop()
 | `LOCAL` | Run commands locally (development only) |
 | `DOCKER` | Run in Docker/Podman containers |
 | `MODAL` | Run on Modal cloud platform |
+| `OPENSANDBOX` | Run on a shared OpenSandbox service |
+
+### OpenSandbox
+
+Install with `uv sync --frozen --extra opensandbox --extra swebench` for SWE-bench
+Verified, or omit `--extra swebench` for Terminal-Bench and OpenThoughts-TBLite.
+Set `-a sandbox_mode=opensandbox` on `olmo-eval run-external` or
+`-A sandbox_mode=opensandbox` on `olmo-eval beaker launch`. For Beaker, map the
+API key with `--secret-env YOUR_SECRET:OPEN_SANDBOX_API_KEY`. The result records
+the mode and app tag. Each trial uses a persistent SWE-ReX bash session in its own pod.
+
+| Setting | Default |
+|---------|---------|
+| `OPEN_SANDBOX_API_KEY` | Required |
+| `OLMO_OPENSANDBOX_DOMAIN` | `https://sandbox-standard.oe-rl-sandbox.apps.allenai.org` |
+| `OLMO_OPENSANDBOX_APP_NAME` | Unique `olmo-eval-…` tag for the process. Set a distinct name per run to simplify cleanup. |
+| `OLMO_OPENSANDBOX_CREATE_CONCURRENCY` | 8 concurrent creates per process |
+| `OLMO_OPENSANDBOX_MAX_LIVE` | 64 live sandboxes per process. Creates wait for a slot. |
+| `OLMO_OPENSANDBOX_READY_TIMEOUT_S` | 600 seconds |
+| `OLMO_OPENSANDBOX_IMAGE_PREFIX` | Ai2's Docker Hub pull-through mirror. An empty value disables rewriting. |
+| `OLMO_OPENSANDBOX_TASK_REGISTRY` | Required for tasks with Dockerfiles |
+| `OLMO_MODAL_SANDBOX_KWARGS` | OpenSandbox uses `cpu` and `memory` (MiB) from this JSON object or from `SandboxConfig.modal_sandbox_kwargs`. Defaults to 4 CPUs and 16 GiB. |
+| `OLMO_TRIAL_INFRA_RETRIES` | 1 retry per OpenSandbox trial |
+
+The hard pod lifetime comes from `SandboxConfig.deployment_timeout`. If retries are
+exhausted, the run is incomplete and the affected trials have no score.
+
+Registry base images install the default SWE-ReX layer during startup using apt and
+the pinned uv installer. For tasks that ship a Dockerfile, build and push images with the
+pristine SWE-ReX layer from Linux, using the same dataset revision and registry as the eval.
+The script skips images already present in the registry.
+
+```bash
+uv run scripts/opensandbox/build_push_task_images.py --dataset openthoughts_tblite TASK_ID_1 TASK_ID_2
+```
+
+After stopping a run, reclaim remaining pods by passing the exact app tag from its logs or results.
+
+```bash
+uv run --extra opensandbox scripts/opensandbox/janitor.py --app olmo-eval-RUN_TAG
+```
 
 ## Launching on Beaker
 

@@ -20,7 +20,9 @@ from olmo_eval.harness.sandbox.config import (
     ContainerRuntime,
     SandboxConfig,
     SandboxMode,
+    opensandbox_app_name,
 )
+from olmo_eval.harness.sandbox.errors import SandboxInfrastructureError, retry_sandbox_trial
 
 from .grader import (
     TESTBED_DIR,
@@ -260,6 +262,7 @@ class InstanceResult:
     agent_duration: float = 0.0
     eval_duration: float = 0.0
     error: str | None = None
+    sandbox_mode: str | None = None
 
     @property
     def resolved(self) -> bool:
@@ -278,6 +281,7 @@ class InstanceResult:
             "agent_duration": self.agent_duration,
             "eval_duration": self.eval_duration,
             "error": self.error,
+            **({"sandbox_mode": self.sandbox_mode} if self.sandbox_mode else {}),
         }
 
     @classmethod
@@ -294,6 +298,7 @@ class InstanceResult:
             agent_duration=record["agent_duration"],
             eval_duration=record["eval_duration"],
             error=record["error"],
+            sandbox_mode=record.get("sandbox_mode"),
         )
 
 
@@ -443,7 +448,7 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
             "cleanup_images": ("Delete each instance's images after grading it", True),
             "include_hints": ("Show the issue's hints to the agent", False),
             "oracle": ("Grade the reference patch instead of running an agent", False),
-            "sandbox_mode": ("Sandbox mode: docker, modal", "docker"),
+            "sandbox_mode": ("Sandbox mode: docker, modal, opensandbox", "docker"),
             "enable_compaction": ("Enable context compaction (openai_agents)", False),
             "scaffold": ("Scaffold: vanillux or openai_agents", DEFAULT_SCAFFOLD),
             "task_frame": (
@@ -474,6 +479,7 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
         """Run the agent on each selected instance and grade its patch."""
         start_time = time.time()
         swe_args = SWEBenchArgs.from_dict(args)
+        opensandbox = swe_args.sandbox_mode == SandboxMode.OPENSANDBOX
 
         if not swe_args.oracle:
             from olmo_eval.harness.scaffolds import validate_scaffold
@@ -508,7 +514,12 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
 
         previous: dict[str, InstanceResult] = {}
         if swe_args.resume_from:
-            previous = load_progress(swe_args.resume_from)
+            previous = {
+                key: value
+                for key, value in load_progress(swe_args.resume_from).items()
+                if (value.sandbox_mode == SandboxMode.OPENSANDBOX) == opensandbox
+                and value.completion_reason != "sandbox_infrastructure"
+            }
             logger.info(f"Resuming: {len(previous)} instances already finished")
 
         progress_path = Path(output_dir) / f"{self.name}_progress.jsonl" if output_dir else None
@@ -525,8 +536,25 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
         async def run(instance: SWEBenchInstance) -> InstanceResult:
             if instance.instance_id in previous:
                 return previous[instance.instance_id]
-            async with semaphore:
-                result = await self._run_instance(instance, provider, swe_args, container_runtime)
+
+            async def attempt() -> InstanceResult:
+                async with semaphore:
+                    return await self._run_instance(instance, provider, swe_args, container_runtime)
+
+            if opensandbox:
+                try:
+                    result = await retry_sandbox_trial(attempt, instance.instance_id, logger)
+                except SandboxInfrastructureError as exc:
+                    result = InstanceResult(
+                        instance_id=instance.instance_id,
+                        repo=instance.repo,
+                        difficulty=instance.difficulty,
+                        completion_reason="sandbox_infrastructure",
+                        error=str(exc),
+                    )
+                result.sandbox_mode = SandboxMode.OPENSANDBOX
+            else:
+                result = await attempt()
             # Recorded as each instance finishes, so a killed job keeps its finished work.
             if progress_path is not None:
                 with open(progress_path, "a") as f:
@@ -535,19 +563,35 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
 
         results = await asyncio.gather(*[run(inst) for inst in instances])
 
-        metrics = compute_metrics(results)
+        scored = [r for r in results if r.completion_reason != "sandbox_infrastructure"]
+        infra_failures = len(results) - len(scored)
+        metrics = compute_metrics(scored) if scored or not opensandbox else {}
         # A run where no instance got through without an error measured nothing.
         all_failed = all(r.error is not None for r in results)
         result = ExternalEvalResult(
             name=self.name,
-            success=not all_failed,
-            error=f"All {len(results)} instances failed" if all_failed else None,
+            success=not all_failed and not infra_failures,
+            error=(
+                f"{infra_failures} instances failed due to sandbox infrastructure"
+                if infra_failures
+                else f"All {len(results)} instances failed"
+                if all_failed
+                else None
+            ),
             metrics=metrics,
             metadata={
                 "model_name": provider.model_name,
                 "swebench_version": _swebench_version(),
                 "num_tasks": len(results),
                 **asdict(swe_args),
+                **(
+                    {
+                        "sandbox_app": opensandbox_app_name(),
+                        "num_infrastructure_failures": infra_failures,
+                    }
+                    if opensandbox
+                    else {}
+                ),
             },
             duration_seconds=time.time() - start_time,
             predictions=self._build_predictions(results),
@@ -623,15 +667,19 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
             # Image builds and pulls block, so keep them off the event loop. The
             # resolver kills its own subprocesses at the timeout; the outer wait is a
             # backstop in case something else in it stalls.
-            image = await asyncio.wait_for(
-                asyncio.to_thread(
-                    get_swerex_image,
-                    base_image,
-                    runtime,
-                    require_registry=mode == SandboxMode.MODAL,
-                    timeout=swe_args.image_timeout,
-                ),
-                timeout=swe_args.image_timeout + 60.0,
+            image = (
+                base_image
+                if mode == SandboxMode.OPENSANDBOX
+                else await asyncio.wait_for(
+                    asyncio.to_thread(
+                        get_swerex_image,
+                        base_image,
+                        runtime,
+                        require_registry=mode == SandboxMode.MODAL,
+                        timeout=swe_args.image_timeout,
+                    ),
+                    timeout=swe_args.image_timeout + 60.0,
+                )
             )
         except TimeoutError as e:
             logger.warning(f"[{instance.instance_id}] Image preparation timed out: {e}")
@@ -669,6 +717,10 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
                     logger.info(f"[{instance.instance_id}] Agent ran out of time")
                     result.completion_reason = "agent_timeout"
                 except Exception as e:
+                    if mode == SandboxMode.OPENSANDBOX and isinstance(
+                        e, SandboxInfrastructureError
+                    ):
+                        raise
                     if is_context_length_error(e):
                         logger.info(f"[{instance.instance_id}] Agent ran out of context")
                         result.completion_reason = "context_exceeded"
@@ -678,6 +730,8 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
                 # Changes made before an agent failure still count toward the result.
                 result.patch = await extract_patch(manager.get_executor(frozenset()), baseline)
             except Exception as e:
+                if mode == SandboxMode.OPENSANDBOX and isinstance(e, SandboxInfrastructureError):
+                    raise
                 logger.exception(f"[{instance.instance_id}] Agent sandbox failed")
                 result.error = result.error or f"sandbox_error: {e}"
             finally:
@@ -706,6 +760,8 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
                 timeout=swe_args.eval_timeout,
             )
         except Exception as e:
+            if mode == SandboxMode.OPENSANDBOX and isinstance(e, SandboxInfrastructureError):
+                raise
             logger.exception(f"[{instance.instance_id}] Grading failed")
             result.error = result.error or f"grading_error: {e}"
         finally:
@@ -800,10 +856,14 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
         return [
             {
                 "native_id": r.instance_id,
-                "instance_metrics": {
-                    "resolved": {"external": float(r.resolved)},
-                    "patch_applied": {"external": float(r.grade.patch_applied)},
-                },
+                "instance_metrics": (
+                    {}
+                    if r.completion_reason == "sandbox_infrastructure"
+                    else {
+                        "resolved": {"external": float(r.resolved)},
+                        "patch_applied": {"external": float(r.grade.patch_applied)},
+                    }
+                ),
                 "agent_duration": r.agent_duration,
                 "repo": r.repo,
                 "difficulty": r.difficulty,
@@ -844,6 +904,8 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
         # Predictions in the format the upstream harness accepts, for re-grading.
         with open(output_path / f"{self.name}_predictions.jsonl", "w") as f:
             for r in results:
+                if r.completion_reason == "sandbox_infrastructure":
+                    continue
                 record = {
                     "instance_id": r.instance_id,
                     "model_name_or_path": "olmo-eval",

@@ -10,6 +10,7 @@ from olmo_eval.common.constants.infrastructure import (
     BEAKER_RESULT_DIR,
     cluster_has_weka,
 )
+from olmo_eval.harness.sandbox.config import SandboxMode
 from olmo_eval.launch.beaker.constants import BEAKER_INFRA_ENV_VARS
 from olmo_eval.launch.beaker.mirror import log
 
@@ -364,11 +365,13 @@ def assemble_external_eval_job(
     command.extend(["--experiment-name", name])
 
     # Environment variables
+    opensandbox = (eval_args or {}).get("sandbox_mode") == SandboxMode.OPENSANDBOX
     env_vars: dict[str, str] = {
-        "BEAKER_ALLOW_SUBCONTAINERS": "1",
         "BEAKER_SKIP_DOCKER_SOCKET": "1",
         "BEAKER_WORKSPACE": workspace,
     }
+    if not opensandbox:
+        env_vars["BEAKER_ALLOW_SUBCONTAINERS"] = "1"
     # Add infrastructure config for olmo-eval
     env_vars.update(BEAKER_INFRA_ENV_VARS)
     env_vars.update(upload_env)
@@ -389,14 +392,15 @@ def assemble_external_eval_job(
             env_vars["UV_CACHE_DIR"] = uv_cache_dir
 
     # Get registry mirror URL
-    try:
-        from olmo_eval.launch.beaker.mirror import get_registry_mirror_url
+    setup_registry_mirror = False
+    if not opensandbox:
+        try:
+            from olmo_eval.launch.beaker.mirror import get_registry_mirror_url
 
-        mirror_url = get_registry_mirror_url()
-        env_vars["MIRROR_HOSTS"] = mirror_url
-        setup_registry_mirror = True
-    except Exception:
-        setup_registry_mirror = False
+            env_vars["MIRROR_HOSTS"] = get_registry_mirror_url()
+            setup_registry_mirror = True
+        except Exception:
+            pass
 
     # Build env secrets
     beaker_env_secrets = []
@@ -435,6 +439,8 @@ def assemble_external_eval_job(
         sandbox=True,
         provider_extras=get_provider_extras(model, default_kind="vllm_server"),
     )
+    if opensandbox:
+        extras.append("opensandbox")
     for scaffold_name in scaffold_names:
         for extra in collect_install_extras(scaffold_name=scaffold_name):
             if extra not in extras:
@@ -466,7 +472,7 @@ def assemble_external_eval_job(
         inject_upload_credentials=upload,
         env_vars=env_vars,
         env_secrets=beaker_env_secrets,
-        enable_sandbox=True,
+        enable_sandbox=not opensandbox,
         setup_registry_mirror=setup_registry_mirror,
         extras=extras,
         provider_packages=provider_packages,

@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -16,6 +16,7 @@ from olmo_eval.common.types.trajectory import AgentTrajectory
 from olmo_eval.evals.external.base import ExternalEval
 from olmo_eval.evals.external.network import get_docker_network_args
 from olmo_eval.evals.external.result import ExternalEvalResult
+from olmo_eval.harness.sandbox import SandboxInfrastructureError
 from olmo_eval.harness.sandbox.config import ContainerRuntime, SandboxConfig, SandboxMode
 from olmo_eval.harness.sandbox.image import build_task_image, get_swerex_image
 
@@ -293,7 +294,7 @@ class TerminalBenchExternalEval(ExternalEval):
             "max_turns": ("Max agent steps per trial", 64),
             "n_attempts": ("Attempts per task, for pass@k", 1),
             "oracle": ("Run solve.sh instead of LLM agent", False),
-            "sandbox_mode": ("Sandbox mode: docker, modal", "docker"),
+            "sandbox_mode": ("Sandbox mode: docker, modal, opensandbox", "docker"),
             "scaffold": ("Scaffold: vanillux or openai_agents", DEFAULT_SCAFFOLD),
             "command_timeout": ("Seconds a single command may run", 120.0),
             "max_format_errors": ("Replies without a valid tool call before stopping", 64),
@@ -327,8 +328,11 @@ class TerminalBenchExternalEval(ExternalEval):
         """
         start_time = time.time()
         tb_args = TerminalBenchArgs.from_dict(args, default_ref=self.dataset.repo_ref)
+        opensandbox = tb_args.sandbox_mode == SandboxMode.OPENSANDBOX
 
         # Validate scaffold early to fail fast before spinning up sandboxes
+        from olmo_eval.harness.sandbox.config import opensandbox_app_name
+        from olmo_eval.harness.sandbox.errors import retry_sandbox_trial
         from olmo_eval.harness.scaffolds import validate_scaffold
 
         if tb_args.scaffold not in SCAFFOLD_TOOLS:
@@ -360,6 +364,11 @@ class TerminalBenchExternalEval(ExternalEval):
         semaphore = asyncio.Semaphore(tb_args.max_concurrency)
         image_locks = {task.task_id: asyncio.Lock() for task in tasks}
 
+        async def run_opensandbox_trial(task: TerminalBenchTask, attempt: int) -> TaskResult:
+            return await retry_sandbox_trial(
+                lambda: run_trial(task, attempt), f"{task.task_id}/{attempt}", logger
+            )
+
         async def run_trial(task: TerminalBenchTask, attempt: int) -> TaskResult:
             async with semaphore:
                 return await self._execute_task(
@@ -371,13 +380,19 @@ class TerminalBenchExternalEval(ExternalEval):
                     image_lock=image_locks[task.task_id],
                 )
 
+        trial_runner = run_opensandbox_trial if opensandbox else run_trial
         results = await asyncio.gather(
-            *[run_trial(task, attempt) for task, attempt in trials], return_exceptions=True
+            *[trial_runner(task, attempt) for task, attempt in trials], return_exceptions=True
         )
 
         task_results: list[TaskResult] = []
         for (task, attempt), result in zip(trials, results, strict=True):
-            if isinstance(result, BaseException):
+            if opensandbox and isinstance(result, SandboxInfrastructureError):
+                logger.error(f"Task {task.task_id} attempt {attempt} lost its sandbox: {result}")
+                failed = self._failed_result(task, attempt, str(result), agent_duration=0.0)
+                failed.completion_reason = "sandbox_infrastructure"
+                task_results.append(failed)
+            elif isinstance(result, BaseException):
                 logger.error(f"Task {task.task_id} attempt {attempt} failed: {result}")
                 task_results.append(
                     self._failed_result(task, attempt, str(result), agent_duration=0.0)
@@ -385,12 +400,24 @@ class TerminalBenchExternalEval(ExternalEval):
             else:
                 task_results.append(result)
 
-        metrics = compute_metrics(task_results, tb_args.n_attempts)
+        scored = [r for r in task_results if r.completion_reason != "sandbox_infrastructure"]
+        infra_failures = len(task_results) - len(scored)
+        # Across-attempt metrics require a complete set of attempts.
+        metrics = (
+            compute_metrics(scored, 1 if infra_failures else tb_args.n_attempts)
+            if scored or not opensandbox
+            else {}
+        )
         predictions = self._build_predictions(task_results)
 
         result = ExternalEvalResult(
             name=self.name,
-            success=True,
+            success=not infra_failures,
+            error=(
+                f"{infra_failures} trials failed due to sandbox infrastructure"
+                if infra_failures
+                else None
+            ),
             metrics=metrics,
             metadata={
                 "model_name": provider.model_name,
@@ -402,6 +429,15 @@ class TerminalBenchExternalEval(ExternalEval):
                 "max_turns": tb_args.max_turns,
                 "n_attempts": tb_args.n_attempts,
                 "resource_limits": tb_args.resource_limits,
+                "sandbox_mode": tb_args.sandbox_mode,
+                **(
+                    {
+                        "sandbox_app": opensandbox_app_name(),
+                        "num_infrastructure_failures": infra_failures,
+                    }
+                    if opensandbox
+                    else {}
+                ),
             },
             duration_seconds=time.time() - start_time,
             predictions=predictions,
@@ -466,9 +502,12 @@ class TerminalBenchExternalEval(ExternalEval):
             mode = SandboxMode.DOCKER
         elif tb_args.sandbox_mode == "modal":
             mode = SandboxMode.MODAL
+        elif tb_args.sandbox_mode == "opensandbox":
+            mode = SandboxMode.OPENSANDBOX
         else:
             raise ValueError(
-                f"Invalid sandbox_mode: {tb_args.sandbox_mode!r}. Must be 'docker' or 'modal'."
+                f"Invalid sandbox_mode: {tb_args.sandbox_mode!r}. "
+                "Must be 'docker', 'modal', or 'opensandbox'."
             )
         runtime = cast(ContainerRuntime, container_runtime)
 
@@ -511,13 +550,23 @@ class TerminalBenchExternalEval(ExternalEval):
         logger.info(f"Executing task: {task.task_id} (attempt {attempt})")
         task_start = time.time()
 
-        try:
-            image = await self._task_image(task, container_runtime, image_lock)
-        except Exception as e:
-            logger.exception(f"Task {task.task_id} attempt {attempt} image failed")
-            return self._failed_result(task, attempt, str(e), time.time() - task_start)
+        if tb_args.sandbox_mode == SandboxMode.OPENSANDBOX:
+            image = task.image
+            if task.needs_build:
+                from olmo_eval.harness.sandbox.opensandbox_image import task_image
+
+                assert task.build_context is not None
+                image, _ = await asyncio.to_thread(task_image, Path(task.build_context))
+        else:
+            try:
+                image = await self._task_image(task, container_runtime, image_lock)
+            except Exception as e:
+                logger.exception(f"Task {task.task_id} attempt {attempt} image failed")
+                return self._failed_result(task, attempt, str(e), time.time() - task_start)
 
         sandbox_config = self._sandbox_config(task, container_runtime, tb_args, image)
+        if sandbox_config.mode == SandboxMode.OPENSANDBOX and not task.needs_build:
+            sandbox_config = replace(sandbox_config, pristine_image=False)
         sandbox_manager = SandboxManager([sandbox_config], owner=f"tb-{task.task_id}-{attempt}")
 
         try:
@@ -556,6 +605,15 @@ class TerminalBenchExternalEval(ExternalEval):
             verification = await verifier.run_verification(
                 executor, task.verifier_timeout, task.working_dir, task.task_id
             )
+            # Some verifier versions return transport failures as error records.
+            if (
+                sandbox_config.mode == SandboxMode.OPENSANDBOX
+                and verification.error
+                and (
+                    not executor.is_running or verification.error.startswith("verifier_transport:")
+                )
+            ):
+                raise SandboxInfrastructureError(verification.error)
 
             return TaskResult(
                 task_id=task.task_id,
@@ -573,6 +631,10 @@ class TerminalBenchExternalEval(ExternalEval):
             )
 
         except Exception as e:
+            if sandbox_config.mode == SandboxMode.OPENSANDBOX and isinstance(
+                e, SandboxInfrastructureError
+            ):
+                raise
             logger.exception(f"Task {task.task_id} attempt {attempt} failed")
             return self._failed_result(task, attempt, str(e), time.time() - task_start)
         finally:
@@ -694,11 +756,15 @@ class TerminalBenchExternalEval(ExternalEval):
                     "native_id": r.native_id,
                     "task_id": r.task_id,
                     "attempt": r.attempt,
-                    "instance_metrics": {
-                        "reward": {"external": r.reward},
-                        "agent_duration": {"external": r.agent_duration},
-                        "agent_steps": {"external": float(r.agent_steps)},
-                    },
+                    "instance_metrics": (
+                        {}
+                        if r.completion_reason == "sandbox_infrastructure"
+                        else {
+                            "reward": {"external": r.reward},
+                            "agent_duration": {"external": r.agent_duration},
+                            "agent_steps": {"external": float(r.agent_steps)},
+                        }
+                    ),
                     "completion_reason": r.completion_reason,
                     "verification_exit_code": r.verification_exit_code,
                     "difficulty": r.difficulty,
@@ -725,7 +791,11 @@ class TerminalBenchExternalEval(ExternalEval):
                 {
                     "task_id": result.task_id,
                     "attempt": result.attempt,
-                    "reward": result.reward,
+                    "reward": (
+                        None
+                        if result.completion_reason == "sandbox_infrastructure"
+                        else result.reward
+                    ),
                     "completion_reason": result.completion_reason,
                     "agent_duration": result.agent_duration,
                     "agent_steps": result.agent_steps,

@@ -5319,6 +5319,10 @@ olmo-core-vlm = [
 openhands = [
     { name = "openhands-ai" },
 ]
+opensandbox = [
+    { name = "opensandbox" },
+    { name = "swe-rex", extra = ["modal"] },
+]
 s3 = [
     { name = "boto3" },
     { name = "smart-open", extra = ["s3"] },
@@ -5346,7 +5350,7 @@ dev = [
     { name = "google-api-core" },
     { name = "jinja2" },
     { name = "jsonschema" },
-    { name = "olmo-eval", extra = ["beaker", "hf", "s3", "sandbox", "swebench", "vision"] },
+    { name = "olmo-eval", extra = ["beaker", "hf", "opensandbox", "s3", "sandbox", "swebench", "vision"] },
     { name = "parameterized" },
     { name = "pytest" },
     { name = "pytest-cov" },
@@ -5380,11 +5384,13 @@ requires-dist = [
     { name = "litellm", marker = "extra == 'litellm'", specifier = "~=1.80.11" },
     { name = "numpy", specifier = ">=1.20.0" },
     { name = "nvidia-ml-py", marker = "sys_platform != 'darwin' and extra == 'gpu'", specifier = ">=12.560" },
+    { name = "olmo-eval", extras = ["sandbox"], marker = "extra == 'opensandbox'" },
     { name = "omegaconf", specifier = ">=2.4.0.dev10,<2.5.0" },
     { name = "openai", marker = "extra == 'clients'", specifier = ">=2.45,<3" },
     { name = "openai-agents", marker = "extra == 'agents'", specifier = "~=0.20.0" },
     { name = "opencv-python-headless", marker = "sys_platform != 'darwin' and extra == 'vllm'", specifier = "==4.13.0.92" },
     { name = "openhands-ai", marker = "extra == 'openhands'", specifier = "~=1.4.0" },
+    { name = "opensandbox", marker = "extra == 'opensandbox'", specifier = "==0.1.14" },
     { name = "pillow", marker = "extra == 'vision'" },
     { name = "prometheus-client", specifier = ">=0.21.0" },
     { name = "pycocotools", marker = "extra == 'vision'" },
@@ -5404,13 +5410,14 @@ requires-dist = [
     { name = "tree-sitter-python", specifier = ">=0.23.0,<0.25.0" },
     { name = "vllm", extras = ["runai"], marker = "sys_platform != 'darwin' and extra == 'vllm'", specifier = "==0.19.1" },
 ]
-provides-extras = ["crawl4ai", "hf", "vision", "olmo-core", "olmo-core-vlm", "vllm", "litellm", "agents", "openhands", "sandbox", "swebench", "beaker", "s3", "gpu", "clients"]
+provides-extras = ["crawl4ai", "hf", "vision", "olmo-core", "olmo-core-vlm", "vllm", "litellm", "agents", "openhands", "opensandbox", "sandbox", "swebench", "beaker", "s3", "gpu", "clients"]
 
 [package.metadata.requires-dev]
 dev = [
     { name = "google-api-core", specifier = ">=2.0.0" },
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "jsonschema", specifier = ">=4.23" },
+    { name = "olmo-eval", extras = ["opensandbox"] },
     { name = "olmo-eval", extras = ["s3", "beaker", "hf", "vision", "sandbox", "swebench"] },
     { name = "parameterized", specifier = ">=0.9.0" },
     { name = "pytest", specifier = ">=9.0.0" },
@@ -5772,6 +5779,21 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/3d/f9/88d94a75de065ea32619465d2f77b29a0469500e99012523b91cc4141cd1/openpyxl-3.1.5.tar.gz", hash = "sha256:cf0e3cf56142039133628b5acffe8ef0c12bc902d2aadd3e0fe5878dc08d1050", size = 186464, upload-time = "2024-06-28T14:03:44.161Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/c0/da/977ded879c29cbd04de313843e76868e6e13408a94ed6b987245dc7c8506/openpyxl-3.1.5-py2.py3-none-any.whl", hash = "sha256:5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2", size = 250910, upload-time = "2024-06-28T14:03:41.161Z" },
+]
+
+[[package]]
+name = "opensandbox"
+version = "0.1.14"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "attrs" },
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "python-dateutil" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/5f/c7/cfc42df5405752818416f0791fc820b2280159164de4c25bf27d99897f05/opensandbox-0.1.14.tar.gz", hash = "sha256:c030038b168b59526010d66feb1ce3dd7e7b78e23bf263b47cf6cf44f7129fb4", size = 214016, upload-time = "2026-07-13T07:04:30.144Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/15/68/ffe6646bc081421c81d715e2a024ff197ca0512ed57143b9551c070fa917/opensandbox-0.1.14-py3-none-any.whl", hash = "sha256:2362bfbdca15e0c3c226d29fdb7eea6d1ad3e908f5c924683840e7e3b011e4b1", size = 517406, upload-time = "2026-07-13T07:04:28.907Z" },
 ]
 
 [[package]]

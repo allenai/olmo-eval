@@ -9,7 +9,7 @@ import contextlib
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from typing import TypeVar
 
@@ -176,6 +176,21 @@ class SandboxManager:
         Uses thread pool to avoid event loop blocking from swe-rex subprocess calls.
         Allows partial failures if min_instances is configured on the sandbox config.
         """
+        opensandbox_instances = sum(
+            config.resolved_instances
+            for config in self._configs
+            if config.mode == SandboxMode.OPENSANDBOX
+        )
+        pool_start: AbstractAsyncContextManager[None] = contextlib.nullcontext()
+        if opensandbox_instances > 1:
+            from .opensandbox_deployment import max_live, serialize_pool_start
+
+            if opensandbox_instances > max_live():
+                raise SandboxInfrastructureError(
+                    "An OpenSandbox pool cannot hold more instances than OLMO_OPENSANDBOX_MAX_LIVE"
+                )
+            pool_start = serialize_pool_start()
+
         # Track per-type instance indices for naming
         type_indices: dict[str, int] = {}
         # Track which config each executor belongs to: executor index -> config index
@@ -218,9 +233,16 @@ class SandboxManager:
                 loop.close()
 
         loop = asyncio.get_event_loop()
-        with concurrent.futures.ThreadPoolExecutor(max_workers=start_workers) as pool:
-            futures = [loop.run_in_executor(pool, start_in_thread, e) for e in self._executors]
-            results = await asyncio.gather(*futures, return_exceptions=True)
+        async with pool_start:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=start_workers) as pool:
+                # The async OpenSandbox SDK keeps HTTP connections on the loop that created it.
+                futures = [
+                    e.start()
+                    if e.config.mode == SandboxMode.OPENSANDBOX
+                    else loop.run_in_executor(pool, start_in_thread, e)
+                    for e in self._executors
+                ]
+                results = await asyncio.gather(*futures, return_exceptions=True)
 
         # Track successes and failures per config
         num_configs = len(self._configs)
@@ -261,6 +283,9 @@ class SandboxManager:
                     f"only {started_count}/{min_required} required instances started "
                     f"({failed_count} failed)"
                 )
+                if config.mode == SandboxMode.OPENSANDBOX:
+                    cause = config_failures[config_idx][0][1]
+                    startup_error = SandboxInfrastructureError(f"{startup_error}: {cause}")
                 break
 
             if failed_count > 0:
@@ -304,7 +329,9 @@ class SandboxManager:
             f"Started {len(self._executors)}/{total_attempted} sandbox executors in {elapsed:.1f}s"
         )
 
-        atexit.register(self._atexit_cleanup)
+        # OpenSandbox has a synchronous reaper that works after this loop is gone.
+        if any(e.config.mode != SandboxMode.OPENSANDBOX for e in self._executors):
+            atexit.register(self._atexit_cleanup)
 
     async def stop(self) -> None:
         """Stop all sandbox executors."""
