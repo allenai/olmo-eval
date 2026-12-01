@@ -491,11 +491,18 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
             infra_retries = sandbox_trial_retries()
             try:
                 from olmo_eval.harness.sandbox.opensandbox_deployment import (
+                    max_live,
                     opensandbox_settings,
                     preflight,
                 )
             except ImportError:
                 raise ValueError("OpenSandbox requires the opensandbox extra") from None
+            live_limit = max_live()
+            if not 1 <= swe_args.max_concurrency <= live_limit:
+                raise ValueError(
+                    f"OpenSandbox max_concurrency must be between 1 and "
+                    f"OLMO_OPENSANDBOX_MAX_LIVE ({live_limit}), got {swe_args.max_concurrency}"
+                )
             config = self._sandbox_config(
                 "", SandboxMode.OPENSANDBOX, "docker", swe_args.command_timeout
             )

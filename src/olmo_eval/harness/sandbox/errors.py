@@ -22,6 +22,10 @@ class OpenSandboxGatewayError(RuntimeError):
     """A gateway request failed before SWE-ReX returned a command result."""
 
 
+class OpenSandboxGatewayTimeout(OpenSandboxGatewayError, TimeoutError):
+    """A gateway request exceeded its HTTP deadline."""
+
+
 opensandbox_request_id: ContextVar[str | None] = ContextVar("opensandbox_request_id", default=None)
 
 

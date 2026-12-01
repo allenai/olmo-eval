@@ -1189,9 +1189,11 @@ class SandboxExecutor:
                     detail = f"{operation} exhausted {max_attempts} transport attempt(s): {exc}"
                     if opensandbox and not alive:
                         running = await self._check_opensandbox_pod(exc)
-                        # A TimeoutError from wait_for indicates a client-side deadline.
-                        # GatewayRuntime wraps its HTTP timeouts before they reach here.
-                        if running and not isinstance(exc, TimeoutError):
+                        if (
+                            running
+                            and not isinstance(exc, TimeoutError)
+                            and await self._deployment.runtime_has_exited()
+                        ):
                             raise SandboxRuntimeError(
                                 f"SWE-ReX stopped responding: {detail}"
                             ) from exc

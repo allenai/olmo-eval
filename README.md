@@ -1350,8 +1350,8 @@ persistent SWE-ReX bash session in its own pod.
 | `OLMO_OPENSANDBOX_DOMAIN` | `https://sandbox-standard.oe-rl-sandbox.apps.allenai.org` |
 | `OLMO_OPENSANDBOX_APP_NAME` | `olmo-eval-…` using the Beaker job or experiment ID when available, otherwise a random process tag. |
 | `OLMO_OPENSANDBOX_CREATE_CONCURRENCY` | 8 concurrent creates per process |
-| `OLMO_OPENSANDBOX_MAX_LIVE` | 64 live sandboxes per process. Creates wait for a slot. |
-| `OLMO_OPENSANDBOX_RESERVE_TIMEOUT_S` | 600 seconds to wait for a slot |
+| `OLMO_OPENSANDBOX_MAX_LIVE` | 64 live sandboxes per process. SWE-bench `max_concurrency` cannot exceed this limit. |
+| `OLMO_OPENSANDBOX_RESERVE_TIMEOUT_S` | 600 seconds to wait for capacity held by unconfirmed cleanup |
 | `OLMO_OPENSANDBOX_READY_TIMEOUT_S` | 600 seconds |
 | `OLMO_OPENSANDBOX_IMAGE_PREFIX` | Ai2's Docker Hub pull-through mirror. An empty value disables rewriting. |
 | `OLMO_MODAL_SANDBOX_KWARGS` | OpenSandbox uses `cpu` and `memory` (MiB) from this JSON object or from `SandboxConfig.modal_sandbox_kwargs`. Defaults to 4 CPUs and 16 GiB. |

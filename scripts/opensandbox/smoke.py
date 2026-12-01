@@ -7,6 +7,7 @@ import json
 import os
 import time
 import uuid
+from functools import partial
 
 from opensandbox import SandboxManager
 from swerex.runtime.abstract import BashAction, CreateBashSessionRequest
@@ -19,12 +20,18 @@ from olmo_eval.harness.sandbox.opensandbox_deployment import (
     APP_TAG,
     OpenSandboxDeployment,
     _matching_sandboxes,
+    janitor,
 )
 
 
 async def smoke(image: str) -> bool:
     deployment = OpenSandboxDeployment(
-        SandboxConfig(image=image, mode=SandboxMode.OPENSANDBOX, working_dir=TESTBED_DIR)
+        SandboxConfig(
+            image=image,
+            mode=SandboxMode.OPENSANDBOX,
+            working_dir=TESTBED_DIR,
+            deployment_timeout=900,
+        )
     )
     app = deployment.settings.app_name
     print(f"app_name={app}", flush=True)
@@ -63,9 +70,13 @@ async def smoke(image: str) -> bool:
     except Exception as exc:
         print(f"error={json.dumps(str(exc))}", flush=True)
     finally:
+        for cleanup in (deployment.stop, partial(janitor, app)):
+            try:
+                await cleanup()
+            except Exception as exc:
+                print(f"cleanup_error={json.dumps(str(exc) or type(exc).__name__)}", flush=True)
         try:
-            await deployment.stop()
-            async with asyncio.timeout(60):
+            async with asyncio.timeout(180):
                 async with await SandboxManager.create(deployment.connection) as manager:
                     while True:
                         remaining = len(
