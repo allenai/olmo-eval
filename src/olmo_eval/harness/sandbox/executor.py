@@ -361,6 +361,9 @@ class SandboxExecutor:
                         deployment_timeout=self.config.deployment_timeout,
                         modal_sandbox_kwargs=self.config.modal_sandbox_kwargs
                         or _env_modal_sandbox_kwargs(),
+                        # swe-rex would otherwise add an apt pipx layer to the image;
+                        # the image already carries swerex-remote.
+                        install_pipx=False,
                     )
 
                 # Build image locally and push to registry (same as Docker/Podman mode)

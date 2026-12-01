@@ -9,6 +9,8 @@ import os
 import shlex
 import shutil
 import subprocess
+import tempfile
+import threading
 from pathlib import Path
 
 from olmo_eval.common.config import get_infra_config
@@ -32,6 +34,30 @@ SWEREX_IMAGE_VERSION = "20261008.1"
 MODAL_NATIVE_ENV = "OLMO_MODAL_NATIVE_IMAGES"
 MODAL_SPEC_PREFIX = "modal-native:"
 MODAL_CONTEXT_PREFIX = "modal-context:"
+
+
+def prebuild_modal_native_image(spec: str, timeout: float | None = None) -> None:
+    """Build (or find cached) the Modal image for a spec now, under the caller's build budget,
+    so the sandbox startup timer never pays for a cold build."""
+    import modal
+
+    image = modal_native_image(spec)
+    app = modal.App.lookup("olmo-eval-native-image-builds", create_if_missing=True)
+    err: list[BaseException] = []
+
+    def _build() -> None:
+        try:
+            image.build(app)
+        except BaseException as e:  # noqa: BLE001
+            err.append(e)
+
+    t = threading.Thread(target=_build, daemon=True)
+    t.start()
+    t.join(timeout)
+    if t.is_alive():
+        raise TimeoutError(f"Modal image build exceeded {timeout}s for {spec[:120]}")
+    if err:
+        raise err[0]
 
 
 def modal_native_images() -> bool:
@@ -67,7 +93,9 @@ def modal_native_image(spec: str) -> Any:
         user = _dockerfile_user(task_dockerfile) if pristine else None
         layer = build_swerex_dockerfile("scratch", extra, pristine, user=user)
         body = "\n".join(l for l in layer.splitlines() if not l.startswith("FROM "))
-        combined = Path(context.parent / f".modal-{context.name}.Dockerfile")
+        # Outside the task checkout, keyed by the context's content, so it never alters the task.
+        combined = Path(tempfile.gettempdir()) / "modal-native" / f"{build_context_hash(context)}.Dockerfile"
+        combined.parent.mkdir(parents=True, exist_ok=True)
         combined.write_text(task_dockerfile.read_text().rstrip("\n") + "\n" + body + "\n")
         return modal.Image.from_dockerfile(str(combined), context_dir=str(context))
     if pristine:

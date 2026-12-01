@@ -18,7 +18,12 @@ from olmo_eval.evals.external.base import ExternalEval
 from olmo_eval.evals.external.network import get_docker_network_args
 from olmo_eval.evals.external.result import ExternalEvalResult
 from olmo_eval.harness.sandbox.config import ContainerRuntime, SandboxConfig, SandboxMode
-from olmo_eval.harness.sandbox.image import build_task_image, get_swerex_image
+from olmo_eval.harness.sandbox.image import (
+    MODAL_SPEC_PREFIX,
+    build_task_image,
+    get_swerex_image,
+    prebuild_modal_native_image,
+)
 
 from .loader import TerminalBenchLoader
 from .task import TerminalBenchTask
@@ -478,7 +483,11 @@ class TerminalBenchExternalEval(ExternalEval):
                 )
             else:
                 base = task.image
-            return await asyncio.to_thread(get_swerex_image, base, container_runtime, pristine=True)
+            image = await asyncio.to_thread(get_swerex_image, base, container_runtime, pristine=True)
+            if image.startswith(MODAL_SPEC_PREFIX):
+                # Build under the task's own build budget, before any sandbox startup timer.
+                await asyncio.to_thread(prebuild_modal_native_image, image, task.build_timeout)
+            return image
 
     def _sandbox_config(
         self,
