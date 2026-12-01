@@ -194,11 +194,12 @@ class RulerTask(Task):
         elif self.prepends_example and (example := str(doc.get("example") or "").strip()):
             # The preformatted input leaves out the worked example the data row carries
             # (VT's one-shot demonstration); the template path above already includes it.
-            # As upstream RULER does, each instance gets its own variable names and value.
+            # Each instance gets its own variable names and value, none of them in its input.
+            answers = [str(a) for a in (doc.get("outputs") or doc.get("answer") or [])]
             example = randomize_vt_example(
                 example,
                 seed=doc.get("index", index),
-                avoid_names=[str(a) for a in (doc.get("outputs") or doc.get("answer") or [])],
+                avoid_names=[*answers, *re.findall(r"\bVAR ([A-Z]+)\b", question)],
                 avoid_value=str(doc.get("query", "")),
             )
             question = example + "\n\n" + question
@@ -347,15 +348,22 @@ class RulerTask(Task):
 def randomize_vt_example(
     example: str, seed: Any, avoid_names: Sequence[str] = (), avoid_value: str = ""
 ) -> str:
-    """Give a VT worked example new variable names and a new value, as upstream RULER does.
+    """Give a VT worked example new variable names and a new value, drawn per instance.
 
-    Upstream (NVIDIA/RULER ``randomize_icl``, since c5341b44) re-draws each example
-    variable as random uppercase letters of the same length, and the assigned value as a
-    random 5-digit number, so every instance carries its own example. The released data
-    stores one example for every row; this re-draws it deterministically from ``seed``
-    (the instance index), keeping its chain and wording. New names and value never equal
-    the instance's own answers or value. An example in an unexpected shape is returned
-    unchanged.
+    The released data stores one example for every row. This re-draws it deterministically
+    from ``seed`` (the instance index), keeping its chain and wording: each variable becomes
+    random uppercase letters of the same length and the assigned value a random 5-digit
+    number, so nothing in the example is constant across instances and a model cannot
+    score by copying it. New names never equal ``avoid_names`` (the caller passes every
+    variable of the instance) and the new value never equals ``avoid_value``. An example in
+    an unexpected shape is returned unchanged.
+
+    This follows current upstream RULER (``randomize_icl``): names re-drawn per instance
+    since NVIDIA/RULER c5341b44, and the value since 26ed7bab, whose generator writes 12345
+    into the example for ``randomize_icl`` to replace. It is not parity with the released
+    data, which predates both and carries one fixed example (value 64886), nor with HELMET,
+    which uses that fixed example. Upstream does not check the new names and value against
+    the instance's own; this does.
     """
     head, sep, tail = example.rpartition("they are:")
     names = tail.split()

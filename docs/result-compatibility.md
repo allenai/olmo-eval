@@ -24,20 +24,24 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Comparability**: before and after are not directly comparable without checking the
   empty statistic
 
-## 2026-11-24: RULER VT `:v3` restores the worked example
+## 2026-11-24: RULER VT `:v3` restores the worked example (#595)
 
 - **Affected**: new specs only, `ruler_vt__{4096,...,131072}:v3`. Every existing spec,
   including VT `:v1` and `:v2`, is unchanged.
 - **Change**: RULER's preformatted VT `input` leaves out the one-shot example that
   upstream RULER's prompt carries (its template path includes it through `{example}`), so
   `:v1` and `:v2` run VT zero-shot. `:v3` is `:v2` with the worked example before the
-  input, re-drawn per instance from the instance index as upstream RULER does
-  (`randomize_icl`), never equal to the instance's own answers or value.
+  input. The data stores one example for every row; `:v3` re-draws its variable names and
+  value per instance, deterministically from the instance index, never equal to any
+  variable or the value of the instance itself, so a model cannot score by copying it.
 - **Identity**: new task hashes.
-- **Comparability**: `:v3` matches upstream RULER's VT prompt; `:v2` does not. Scores are
-  not comparable between the two. `:v3` can score lower than `:v2`: models often answer
-  with the example's variables, more so at long contexts. For others the example fixes the
-  answer format at short contexts.
+- **Comparability**: scores are not comparable between `:v2` and `:v3`. `:v3` follows
+  current upstream RULER's example handling (names re-drawn per instance since
+  NVIDIA/RULER c5341b44, the value since 26ed7bab) on data from the older generator, which
+  carries one fixed example. So it is parity neither with the data as generated nor with
+  HELMET, which uses the fixed example. `:v3` can score lower than `:v2`: models often
+  answer with the example's variables, more so at long contexts. For others the example
+  fixes the answer format at short contexts.
 
 ## 2026-11-19: SciCode grades each substep using the code available at that step (#570)
 

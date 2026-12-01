@@ -184,13 +184,31 @@ def test_the_example_differs_by_instance_and_is_deterministic():
     assert examples == [randomize_vt_example(_EXAMPLE.strip(), seed=i) for i in range(20)]
 
 
-def test_the_example_never_takes_the_instances_answers_or_value():
+def test_the_example_never_takes_a_name_or_value_it_must_avoid():
+    def drawn(out):
+        return out.rpartition("they are:")[2].split(), re.search(r"= (\d+)", out).group(1)
+
     for seed in range(200):
-        out = randomize_vt_example(_EXAMPLE.strip(), seed, avoid_names=["QPE"], avoid_value="64886")
-        assert "ABC" not in out.rpartition("they are:")[2]
-    out = randomize_vt_example("VAR A = 1 they are:  A", 0, avoid_names=[], avoid_value="")
-    assert out != "VAR A = 1 they are:  A"
+        # What the unconstrained draw gives this seed, then the same seed told to avoid it.
+        names, value = drawn(randomize_vt_example(_EXAMPLE.strip(), seed))
+        new_names, new_value = drawn(
+            randomize_vt_example(_EXAMPLE.strip(), seed, avoid_names=names, avoid_value=value)
+        )
+        assert not set(names) & set(new_names) and new_value != value
     assert randomize_vt_example("no answer here", 0) == "no answer here"
+
+
+def test_vt_v3_avoids_every_variable_of_the_instance(monkeypatch):
+    import olmo_eval.evals.tasks.ruler as ruler
+
+    calls = []
+    monkeypatch.setattr(ruler, "randomize_vt_example", lambda ex, **kw: calls.append(kw) or ex)
+    get_task("ruler_vt__4096:v3").process_doc(
+        _vt_doc("VAR BBBBB = 2 noise VAR AAAAA = 1 VAR CCCCC = VAR BBBBB")
+    )
+
+    assert set(calls[0]["avoid_names"]) == {"AAAAA", "BBBBB", "CCCCC"}
+    assert calls[0]["avoid_value"] == "1"
 
 
 @pytest.mark.parametrize("spec", ["ruler_vt__4096", "ruler_vt__4096:v2"])
