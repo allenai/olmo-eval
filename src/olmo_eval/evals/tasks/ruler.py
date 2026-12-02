@@ -241,13 +241,13 @@ class RulerTask(Task):
 
     @property
     def prepends_example(self) -> bool:
-        """Whether the data row's worked ``example`` precedes the preformatted input (VT's ``:v3``).
+        """Whether a re-drawn worked ``example`` precedes the preformatted input (VT's ``:v3``).
 
         RULER's released ``input`` for VT omits the one-shot example, so models below ~1B
         often answer in the wrong format (numbers, prose) instead of naming variables. The
         example's names and value are re-drawn per instance (see randomize_vt_example).
         """
-        return bool((self.config.task_settings or {}).get("prepend_example"))
+        return (self.config.task_settings or {}).get("prepend_example") == "random"
 
     @property
     def cuts_answer(self) -> bool:
