@@ -16,6 +16,14 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Comparability**: which earlier results remain comparable and what replaces the old
   behavior, if anything.
 
+## 2026-12-03 — Honor greedy generation on vLLM servers
+
+Chat and completion requests sent through `vllm_server` with `do_sample=False` and
+a positive configured temperature previously sampled at that temperature. They now
+send zero temperature and omit top-p and top-k, matching inline vLLM. Stored request
+traces record the effective settings. Task hashes are unchanged. Use the producing
+commit to distinguish earlier runs with this combination from greedy runs.
+
 ## 2026-11-25: Add base model safety suite variant without the \n\n stopping condition (#583)
 - **Affected**: all tasks and variants that use the safety implementation of the llm as a judge
 - **Change**: responses with only whitespace characters count as empty and score 0 instead of relying
