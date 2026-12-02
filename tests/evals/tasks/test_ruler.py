@@ -195,7 +195,8 @@ def test_the_example_never_takes_a_name_or_value_it_must_avoid():
             randomize_vt_example(_EXAMPLE.strip(), seed, avoid_names=names, avoid_value=value)
         )
         assert not set(names) & set(new_names) and new_value != value
-    assert randomize_vt_example("no answer here", 0) == "no answer here"
+    with pytest.raises(ValueError, match="not a RULER VT worked example"):
+        randomize_vt_example("no answer here", 0)
 
 
 def test_vt_v3_avoids_every_variable_of_the_instance(monkeypatch):
@@ -209,6 +210,14 @@ def test_vt_v3_avoids_every_variable_of_the_instance(monkeypatch):
 
     assert set(calls[0]["avoid_names"]) == {"AAAAA", "BBBBB", "CCCCC"}
     assert calls[0]["avoid_value"] == "1"
+
+
+@pytest.mark.parametrize("example", [None, "", "  "])
+def test_vt_v3_fails_on_a_row_without_an_example(example):
+    doc = {**_vt_doc(), "example": example}
+
+    with pytest.raises(ValueError, match="has no worked example"):
+        get_task("ruler_vt__4096:v3").process_doc(doc)
 
 
 @pytest.mark.parametrize("spec", ["ruler_vt__4096", "ruler_vt__4096:v2"])

@@ -191,10 +191,17 @@ class RulerTask(Task):
             # Add system template as prepend text for non-chat format
             if not self.ruler_config.get("use_chat_template", False):
                 prepend_text = self._templates["system"].format(**context_fields)
-        elif self.prepends_example and (example := str(doc.get("example") or "").strip()):
+        elif self.prepends_example:
             # The preformatted input leaves out the worked example the data row carries
             # (VT's one-shot demonstration); the template path above already includes it.
             # Each instance gets its own variable names and value, none of them in its input.
+            # A row without one fails: sending the bare input would score :v2 as :v3.
+            example = str(doc.get("example") or "").strip()
+            if not example:
+                raise ValueError(
+                    f"{self.config.name}: row {doc.get('index', index)} has no worked example "
+                    "to prepend"
+                )
             answers = [str(a) for a in (doc.get("outputs") or doc.get("answer") or [])]
             example = randomize_vt_example(
                 example,
@@ -356,7 +363,8 @@ def randomize_vt_example(
     number, so nothing in the example is constant across instances and a model cannot
     score by copying it. New names never equal ``avoid_names`` (the caller passes every
     variable of the instance) and the new value never equals ``avoid_value``. An example in
-    an unexpected shape is returned unchanged.
+    an unexpected shape raises ``ValueError``: returning it unchanged would give every
+    instance the same example.
 
     This follows current upstream RULER (``randomize_icl``): names re-drawn per instance
     since NVIDIA/RULER c5341b44, and the value since 26ed7bab, whose generator writes 12345
@@ -369,7 +377,7 @@ def randomize_vt_example(
     names = tail.split()
     value = re.search(r"VAR [A-Z]+ = (\d+)", head)
     if not sep or not names or value is None or not all(n.isalpha() and n.isupper() for n in names):
-        return example
+        raise ValueError(f"not a RULER VT worked example: {example[:200]!r}")
     rng = random.Random(f"ruler-vt-example-{seed}")
     taken = {*names, *avoid_names}
     new_names = {}
