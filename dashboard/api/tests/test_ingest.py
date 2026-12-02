@@ -772,6 +772,63 @@ async def test_latest_task_hash_is_the_last_uploaded(client: httpx.AsyncClient) 
         assert done.status_code == 200, done.text
 
 
+@pytest.mark.parametrize(
+    ("metric", "expected_scale"),
+    [
+        ("primary", 100),
+        ("domain__Law__omniscience_index:omniscience_judge", 100),
+        ("signed_score:omniscience_judge", 1),
+    ],
+)
+async def test_balanced_omniscience_index(
+    client: httpx.AsyncClient, metric: str, expected_scale: int
+) -> None:
+    task = "omniscience:judge"
+    run_id = "balanced0001"
+    primary = "any__any__omniscience_index:omniscience_judge"
+    values = [1.0, -1.0] * 10
+    response = await client.put(
+        f"/v1/runs/{run_id}", json=run_payload(run_id=run_id, model_name="test/model")
+    )
+    assert response.is_success, response.text
+    payload = task_payload(
+        task,
+        task_hash="balanced",
+        primary_metric=primary,
+        corpus_score=0,
+        n=len(values),
+        display_format="raw",
+    )
+    rows = instance_rows(values, primary)
+    for name in ("domain__Law__omniscience_index", "signed_score"):
+        payload["metrics"][name] = {"omniscience_judge": 0.0}
+        for row in rows:
+            row["metrics"][f"{name}:omniscience_judge"] = row["primary_score"]
+    response = await client.post(f"/v1/runs/{run_id}/task-results", json=payload)
+    assert response.is_success, response.text
+    tid = response.json()["task_result_id"]
+    response = await client.post(
+        f"/v1/task-results/{tid}/instances", json={"batch_index": 0, "instances": rows}
+    )
+    assert response.is_success, response.text
+    complete = {
+        **load_example("ingest/complete.request.json"),
+        "suites": [],
+        "expected_task_results": 1,
+        "expected_artifacts": 0,
+    }
+    response = await client.post(f"/v1/runs/{run_id}/complete", json=complete)
+    assert response.is_success, response.text
+    response = await client.post(
+        "/api/compare/matrix",
+        json={"subjects": [f"r:{run_id}"], "scope": "all", "metric": metric},
+    )
+    assert response.is_success, response.text
+    cell = response.json()["rows"][0]["cells"][0]
+    assert cell["score"] == 0.0
+    assert cell["stderr"] == pytest.approx(expected_scale / math.sqrt(len(values) - 1))
+
+
 async def test_complete_derivations(client: httpx.AsyncClient, session: Any) -> None:
     rng = np.random.default_rng(0)
     a = rng.integers(0, 2, size=50).astype(float).tolist()
