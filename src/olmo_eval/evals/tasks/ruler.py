@@ -182,7 +182,15 @@ class RulerTask(Task):
         # already includes the benchmark's exact prompt plus answer prefix.
         question = doc.get("input")
         prepend_text = ""
-        if not isinstance(question, str) or not question:
+        has_input = isinstance(question, str) and bool(question)
+        example_mode = self.example_mode
+        if example_mode is not None and not has_input:
+            # The template path would fill its {example} with the stored example as is.
+            raise ValueError(
+                f"{self.config.name}: row {doc.get('index', index)} has no preformatted input "
+                "to put the worked example before"
+            )
+        if not has_input:
             # Format the question using the user template
             if self._templates is None:
                 raise RuntimeError("Templates not loaded. Call _load_data() first.")
@@ -191,7 +199,7 @@ class RulerTask(Task):
             # Add system template as prepend text for non-chat format
             if not self.ruler_config.get("use_chat_template", False):
                 prepend_text = self._templates["system"].format(**context_fields)
-        elif self.prepends_example:
+        elif example_mode == "random":
             # The preformatted input leaves out the worked example the data row carries
             # (VT's one-shot demonstration); the template path above already includes it.
             # Each instance gets its own variable names and value, none of them in its input.
@@ -247,14 +255,19 @@ class RulerTask(Task):
         return (self.config.task_settings or {}).get("overflow") == "score_zero"
 
     @property
-    def prepends_example(self) -> bool:
-        """Whether a re-drawn worked ``example`` precedes the preformatted input (VT's ``:v3``).
+    def example_mode(self) -> str | None:
+        """How the data row's worked ``example`` precedes the preformatted input (VT's ``:v3``).
 
         RULER's released ``input`` for VT omits the one-shot example, so models below ~1B
-        often answer in the wrong format (numbers, prose) instead of naming variables. The
-        example's names and value are re-drawn per instance (see randomize_vt_example).
+        often answer in the wrong format (numbers, prose) instead of naming variables.
+        ``None`` leaves it out; ``"random"`` prepends it with its names and value re-drawn
+        per instance (see randomize_vt_example). Any other value raises ``ValueError``
+        rather than run without the example.
         """
-        return (self.config.task_settings or {}).get("prepend_example") == "random"
+        mode = (self.config.task_settings or {}).get("prepend_example")
+        if mode not in (None, "random"):
+            raise ValueError(f"{self.config.name}: unknown prepend_example {mode!r}")
+        return mode
 
     @property
     def cuts_answer(self) -> bool:
@@ -362,9 +375,9 @@ def randomize_vt_example(
     random uppercase letters of the same length and the assigned value a random 5-digit
     number, so nothing in the example is constant across instances and a model cannot
     score by copying it. New names never equal ``avoid_names`` (the caller passes every
-    variable of the instance) and the new value never equals ``avoid_value``. An example in
-    an unexpected shape raises ``ValueError``: returning it unchanged would give every
-    instance the same example.
+    variable of the instance) or ``VAR``, and the new value never equals ``avoid_value``.
+    An example in an unexpected shape raises ``ValueError``: returning it unchanged would
+    give every instance the same example.
 
     This follows current upstream RULER (``randomize_icl``): names re-drawn per instance
     since NVIDIA/RULER c5341b44, and the value since 26ed7bab, whose generator writes 12345
@@ -379,7 +392,7 @@ def randomize_vt_example(
     if not sep or not names or value is None or not all(n.isalpha() and n.isupper() for n in names):
         raise ValueError(f"not a RULER VT worked example: {example[:200]!r}")
     rng = random.Random(f"ruler-vt-example-{seed}")
-    taken = {*names, *avoid_names}
+    taken = {*names, *avoid_names, "VAR"}  # a name "VAR" would garble the chain
     new_names = {}
     for name in names:
         while (new := "".join(rng.choices(string.ascii_uppercase, k=len(name)))) in taken:
@@ -466,7 +479,8 @@ RULER_V2_MAX_GEN_TOKS = {"vt": 100}
 #: Task types whose `:v2` outputs are scored only up to their first `Question:`.
 RULER_V2_ANSWER_CUT = ("vt",)
 
-#: Task types with a `:v3`: `:v2` plus the data row's worked example before the input.
+#: Task types with a `:v3`: `:v2` plus the data row's worked example, re-drawn per
+#: instance, before the input.
 RULER_V3_PREPEND_EXAMPLE = ("vt",)
 
 # Dynamically register all RULER tasks

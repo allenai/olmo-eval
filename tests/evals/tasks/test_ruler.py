@@ -1,5 +1,6 @@
 """RULER's `:v2` variant."""
 
+import dataclasses
 import re
 
 import pytest
@@ -218,6 +219,32 @@ def test_vt_v3_fails_on_a_row_without_an_example(example):
 
     with pytest.raises(ValueError, match="has no worked example"):
         get_task("ruler_vt__4096:v3").process_doc(doc)
+
+
+def test_vt_v3_fails_on_a_row_without_a_preformatted_input():
+    doc = {k: v for k, v in _vt_doc().items() if k != "input"}
+
+    with pytest.raises(ValueError, match="has no preformatted input"):
+        get_task("ruler_vt__4096:v3").process_doc(doc)
+
+
+def test_an_unknown_example_mode_fails():
+    task = get_task("ruler_vt__4096:v3")
+    task.config = dataclasses.replace(
+        task.config, task_settings={**task.config.task_settings, "prepend_example": "fixed"}
+    )
+
+    with pytest.raises(ValueError, match="unknown prepend_example 'fixed'"):
+        task.process_doc(_vt_doc())
+
+
+def test_no_drawn_name_is_var():
+    # Without the guard, seed 40689 draws "VAR" for this name (found by search), which
+    # would make the assignment read "VAR VAR = ...".
+    out = randomize_vt_example("VAR QPE = 64886 they are:  QPE", seed=40689)
+
+    assert out.rpartition("they are:")[2].split() != ["VAR"]
+    assert out.startswith("VAR ") and out.count("VAR") == 1
 
 
 @pytest.mark.parametrize("spec", ["ruler_vt__4096", "ruler_vt__4096:v2"])
