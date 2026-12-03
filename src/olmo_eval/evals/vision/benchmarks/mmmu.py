@@ -23,9 +23,20 @@ from olmo_eval.evals.tasks.common import register
 from olmo_eval.evals.vision.data.images import lazy_hf_image
 from olmo_eval.evals.vision.scoring.image_qa import MmmuScorer
 from olmo_eval.evals.vision.scoring.prompt_templates import format_mc_question
-from olmo_eval.evals.vision.tasks.image_qa import ImageQATask, MeanScorerMetric
+from olmo_eval.evals.vision.tasks.image_qa import (
+    AnswerValidityMetric,
+    EmptyOutputRateMetric,
+    ImageQATask,
+    MeanScorerMetric,
+)
 
-_METRIC = MeanScorerMetric(name="mmmu_score", scorer=MmmuScorer())
+_SCORER = MmmuScorer()
+_METRIC = MeanScorerMetric(name="mmmu_score", scorer=_SCORER)
+_METRICS = (
+    _METRIC,
+    AnswerValidityMetric(scorer=_SCORER),
+    EmptyOutputRateMetric(scorer=_SCORER),
+)
 
 _IMG_OPTION_RE = re.compile(r"<img='(.*?)'>")
 
@@ -33,7 +44,7 @@ _IMG_OPTION_RE = re.compile(r"<img='(.*?)'>")
 @register("mmmu")
 class MmmuTask(ImageQATask):
     sampling_params = SamplingParams(temperature=0.0, max_tokens=12)
-    metrics = (_METRIC,)
+    metrics = _METRICS
     primary_metric = _METRIC
     split = Split.VALIDATION
 

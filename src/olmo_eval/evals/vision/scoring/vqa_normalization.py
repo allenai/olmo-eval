@@ -300,35 +300,43 @@ def vqa_score(target: list[str] | str, pred: str) -> float:
     return float(pred == target)
 
 
-def select_mc_option(target: str, options: list[str] | str) -> int:
-    """Select a multiple-choice option index from the model output.
+def select_mc_option_with_validity(target: str, options: list[str] | str) -> tuple[int, bool]:
+    """Select a multiple-choice option index and whether it matched without fallback.
 
-    Exact match, then unique prefix containment in both directions, then
-    unique substring, then minimum edit distance.
+    Returns ``(-1, False)`` for an empty prediction (never credits ``""`` as option 0).
+    Otherwise: exact match, unique prefix containment in both directions, unique
+    substring (all ``valid=True``), then minimum edit distance (``valid=False``).
     """
     target = target.lower().strip()
     n = len(options)
     options = [x.lower().strip() for x in options]
     assert len(set(options)) == n
+    if not target or n == 0:
+        return -1, False
 
     for ix, option in enumerate(options):
         if option == target:
-            return ix
+            return ix, True
 
     contains = [ix for ix, option in enumerate(options) if target.startswith(option)]
     if len(contains) == 1:
-        return contains[0]
+        return contains[0], True
 
     contains = [ix for ix, option in enumerate(options) if option.startswith(target)]
     if len(contains) == 1:
-        return contains[0]
+        return contains[0], True
 
     contains = [ix for ix, option in enumerate(options) if target in option]
     if len(contains) == 1:
-        return contains[0]
+        return contains[0], True
 
     distances = [levenshtein(opt, target) for opt in options]
-    return _argmin(distances)
+    return _argmin(distances), False
+
+
+def select_mc_option(target: str, options: list[str] | str) -> int:
+    """Select a multiple-choice option index from the model output, or ``-1`` if empty."""
+    return select_mc_option_with_validity(target, options)[0]
 
 
 def anls_metric(target: str, prediction: str, theta: float = 0.5) -> float:
@@ -426,13 +434,19 @@ def scifi_relaxed_correctness(
     return target.strip().lower() in prediction
 
 
-def real_world_qa_score(target: str, prediction: str, question_type: str) -> float:
-    """RealWorldQA: A–D letter selection for MC, VQA2-normalized EM otherwise."""
+def _score_real_world_qa(
+    target: str, prediction: str, question_type: str
+) -> tuple[float, str | None, bool]:
     if question_type == "multiple_choice":
         options = ["A", "B", "C", "D"]
-        pred_idx = select_mc_option(prediction, options)
-        gt_idx = options.index(target)
-        return float(pred_idx == gt_idx)
+        pred_idx, valid = select_mc_option_with_validity(prediction, options)
+        extracted = options[pred_idx] if pred_idx >= 0 else None
+        return float(pred_idx == options.index(target)), extracted, valid
     pred = preprocess_answer(prediction)
     gt = preprocess_answer(target)
-    return float(pred == gt)
+    return float(pred == gt), None, bool(prediction.strip())
+
+
+def real_world_qa_score(target: str, prediction: str, question_type: str) -> float:
+    """RealWorldQA: A–D letter selection for MC, VQA2-normalized EM otherwise."""
+    return _score_real_world_qa(target, prediction, question_type)[0]

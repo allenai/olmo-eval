@@ -34,13 +34,19 @@ def _fallback_rng(stable_id: str | None) -> random.Random:
 
 
 # ----------- Process Multi-choice -------------
-def parse_multi_choice_response(
+def parse_multi_choice_response_with_status(
     response: str,
     all_choices: list[str],
     index2ans: dict[str, str],
     stable_id: str | None = None,
-) -> str:
-    """Parse the predicted option letter (e.g. A/B/C/D) from a response."""
+) -> tuple[str, bool]:
+    """Parse ``(predicted_letter, is_valid_parse)`` from a multiple-choice response.
+
+    Empty/whitespace responses return ``("", False)`` instead of taking the
+    deterministic fallback guess, so empty outputs always score zero.
+    """
+    if not response.strip() or not all_choices:
+        return "", False
     for char in [",", ".", "!", "?", ";", ":", "'"]:
         response = response.strip(char)
     response = " " + response + " "  # add space to avoid partial match
@@ -74,7 +80,7 @@ def parse_multi_choice_response(
     if len(candidates) == 0:
         for choice in all_choices:  # e.g., A B C D
             if response.strip() == choice:
-                return choice
+                return choice, True
             if f" {choice} " in response:
                 candidates.append(choice)
 
@@ -87,7 +93,7 @@ def parse_multi_choice_response(
                 index_ans = False  # it's content ans.
 
     if len(candidates) == 0:  # still not get answer, choose one deterministically.
-        pred_index = _fallback_rng(stable_id).choice(all_choices)
+        return _fallback_rng(stable_id).choice(all_choices), False
     elif len(candidates) > 1:
         start_indexes = []
         if index_ans:
@@ -114,7 +120,19 @@ def parse_multi_choice_response(
     else:  # if only one candidate, use it.
         pred_index = candidates[0]
 
-    return pred_index
+    return pred_index, True
+
+
+def parse_multi_choice_response(
+    response: str,
+    all_choices: list[str],
+    index2ans: dict[str, str],
+    stable_id: str | None = None,
+) -> str:
+    """Parse the predicted option letter (e.g. A/B/C/D) from a response, or ``""`` if empty."""
+    return parse_multi_choice_response_with_status(
+        response, all_choices, index2ans, stable_id=stable_id
+    )[0]
 
 
 # ----------- Process Open -------------
@@ -247,6 +265,25 @@ def eval_open(gold_i: list | str, pred_i: list) -> bool:
     return correct
 
 
+def _score_mmmu(
+    target: list[str] | str,
+    response: str,
+    question_type: str,
+    options: list[str],
+    stable_id: str | None = None,
+) -> tuple[float, str | None, bool]:
+    if question_type == "multiple-choice":
+        options = [opt for opt in options if len(opt) > 0]
+        all_choices = list(string.ascii_uppercase[: len(options)])
+        index2ans = dict(zip(all_choices, options, strict=False))
+        parsed_pred, valid = parse_multi_choice_response_with_status(
+            response, all_choices, index2ans, stable_id=stable_id
+        )
+        return float(eval_multi_choice(target, parsed_pred)), parsed_pred or None, valid
+    parsed_open = parse_open_response(response)
+    return float(eval_open(target, parsed_open)), None, bool(response.strip())
+
+
 def mmmu_score(
     target: list[str] | str,
     response: str,
@@ -255,15 +292,4 @@ def mmmu_score(
     stable_id: str | None = None,
 ) -> float:
     """Score one MMMU example following the official protocol."""
-    if question_type == "multiple-choice":
-        options = [opt for opt in options if len(opt) > 0]
-        all_choices = list(string.ascii_uppercase[: len(options)])
-        index2ans = dict(zip(all_choices, options, strict=False))
-        parsed_pred = parse_multi_choice_response(
-            response, all_choices, index2ans, stable_id=stable_id
-        )
-        correct = eval_multi_choice(target, parsed_pred)
-    else:  # open
-        parsed_pred = parse_open_response(response)
-        correct = eval_open(target, parsed_pred)
-    return float(correct)
+    return _score_mmmu(target, response, question_type, options, stable_id=stable_id)[0]

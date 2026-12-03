@@ -48,6 +48,29 @@ class TestMultiImageMcScore:
         }
         assert len(scores) == 1
 
+    def test_empty_response_scores_zero_and_marks_invalid(self) -> None:
+        from olmo_eval.evals.vision.scoring.multi_image import MultiImageMcScorer
+
+        for gold in ("A", "B", "C"):
+            assert multi_image_mc_score(gold, "", self.OPTIONS, stable_id="row-1") == 0.0
+            assert multi_image_mc_score(gold, "Answer:", self.OPTIONS, stable_id="row-1") == 0.0
+
+        scorer = MultiImageMcScorer()
+        inst = Instance(
+            question="q",
+            gold_answer="A",
+            metadata={"answer": "A", "options": self.OPTIONS, "example_id": "row-1"},
+        )
+        out_empty = LMOutput(text="")
+        out_guess = LMOutput(text="no idea")
+        out_valid = LMOutput(text="A")
+        assert scorer.score(inst, out_empty) == 0.0
+        assert out_empty.metadata["answer_format_correct"] == 0.0
+        scorer.score(inst, out_guess)
+        assert out_guess.metadata["answer_format_correct"] == 0.0
+        assert scorer.score(inst, out_valid) == 1.0
+        assert out_valid.metadata["answer_format_correct"] == 1.0
+
 
 class TestReplaceImages:
     def test_numbers_through_the_question_then_the_options(self) -> None:

@@ -11,6 +11,15 @@ from olmo_eval.common.metrics.predictions import augment_prediction_instance_met
 from olmo_eval.common.types import Response, SamplingParams
 
 
+def _resolve_record_ids(
+    instance: Any, fallback_idx: int, doc_id: int | None = None
+) -> tuple[int, Any]:
+    """Resolve stable ``(doc_id, native_id)`` so failed requests never shift subsequent IDs."""
+    resolved_doc_id = doc_id if doc_id is not None else fallback_idx
+    native_id = instance.metadata.get("id", f"doc_{resolved_doc_id}")
+    return resolved_doc_id, native_id
+
+
 def build_predictions(scored: Sequence[Any], metrics: Sequence[Metric] = ()) -> list[dict]:
     """Build per-instance predictions from scored responses.
 
@@ -120,9 +129,10 @@ def build_predictions(scored: Sequence[Any], metrics: Sequence[Metric] = ()) -> 
             instance_metrics[scorer_name][scorer_name] = value
 
         # Build prediction (doc and context available in requests.jsonl)
+        doc_id, native_id = _resolve_record_ids(resp.instance, idx, getattr(resp, "doc_id", None))
         prediction: dict[str, Any] = {
-            "doc_id": idx,
-            "native_id": resp.instance.metadata.get("id", f"doc_{idx}"),
+            "doc_id": doc_id,
+            "native_id": native_id,
             "model_output": model_output,
             "instance_metrics": instance_metrics,
             "label": label,
@@ -356,6 +366,7 @@ def build_requests_from_responses(
         if label is None and instance.gold_answer is not None:
             label = instance.gold_answer
 
+        doc_id, native_id = _resolve_record_ids(instance, idx, getattr(response, "doc_id", None))
         request_list.append(
             {
                 "request_type": request_type_str,
@@ -363,8 +374,8 @@ def build_requests_from_responses(
                 "request": request_dict,
                 "idx": 0,
                 "task_name": task_name,
-                "doc_id": idx,
-                "native_id": instance.metadata.get("id", f"doc_{idx}"),
+                "doc_id": doc_id,
+                "native_id": native_id,
                 "label": label,
             }
         )

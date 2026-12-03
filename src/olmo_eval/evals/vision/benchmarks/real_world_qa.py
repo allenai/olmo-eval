@@ -20,9 +20,20 @@ from olmo_eval.common.types import Instance, SamplingParams, Split
 from olmo_eval.evals.tasks.common import register
 from olmo_eval.evals.vision.data.images import lazy_hf_image
 from olmo_eval.evals.vision.scoring.image_qa import RealWorldQaScorer
-from olmo_eval.evals.vision.tasks.image_qa import ImageQATask, MeanScorerMetric
+from olmo_eval.evals.vision.tasks.image_qa import (
+    AnswerValidityMetric,
+    EmptyOutputRateMetric,
+    ImageQATask,
+    MeanScorerMetric,
+)
 
-_METRIC = MeanScorerMetric(name="real_world_qa_score", scorer=RealWorldQaScorer())
+_SCORER = RealWorldQaScorer()
+_METRIC = MeanScorerMetric(name="real_world_qa_score", scorer=_SCORER)
+_METRICS = (
+    _METRIC,
+    AnswerValidityMetric(scorer=_SCORER),
+    EmptyOutputRateMetric(scorer=_SCORER),
+)
 
 _SHORT_ANSWER_INSTRUCTION = "Please answer directly with a single word or number."
 _MC_INSTRUCTION = (
@@ -33,7 +44,7 @@ _MC_INSTRUCTION = (
 @register("real_world_qa")
 class RealWorldQaTask(ImageQATask):
     sampling_params = SamplingParams(temperature=0.0, max_tokens=12)
-    metrics = (_METRIC,)
+    metrics = _METRICS
     primary_metric = _METRIC
     split = Split.TEST  # the dataset's only split
 

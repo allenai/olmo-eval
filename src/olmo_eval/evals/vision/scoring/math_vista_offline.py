@@ -91,6 +91,8 @@ def normalize_extracted_answer(
                 extraction = str(extraction)
             except Exception:
                 extraction = ""
+        if not extraction:
+            return ""
 
         # extract "A" from "(A) text"
         letter = re.findall(r"([a-zA-Z]):", extraction)
@@ -154,7 +156,7 @@ def extract_answer_offline(
     if question_type == "multi_choice":
         options = [chr(ord("A") + i) for i in range(len(choices))]
         pred_idx = select_mc_option(response, options)
-        return choices[pred_idx]
+        return choices[pred_idx] if pred_idx >= 0 else ""
     return response
 
 

@@ -206,6 +206,10 @@ class TestSelectMcOption:
         assert select_mc_option("B. none of the above", ["A", "B", "C", "D"]) == 1
         assert select_mc_option("none of the above", options) == 1
 
+    def test_empty_prediction_returns_unselected(self) -> None:
+        assert select_mc_option("", self.OPTIONS) == -1
+        assert select_mc_option("   ", self.OPTIONS) == -1
+
 
 # ---------------------------------------------------------------------------
 # RealWorldQA
@@ -217,8 +221,41 @@ class TestRealWorldQa:
         assert real_world_qa_score("B", "B", "multiple_choice") == 1.0
         assert real_world_qa_score("B", "C", "multiple_choice") == 0.0
 
+    def test_empty_mc_scores_zero_even_for_option_a(self) -> None:
+        assert real_world_qa_score("A", "", "multiple_choice") == 0.0
+        assert real_world_qa_score("A", "   ", "multiple_choice") == 0.0
+
     def test_short_answer_normalized(self) -> None:
         assert real_world_qa_score("two", "2", "short_answer") == 1.0
+
+    def test_scorer_records_answer_validity_and_metrics(self) -> None:
+        from olmo_eval.common.types import Instance, LMOutput, LMRequest, RequestType, Response
+        from olmo_eval.evals.vision.scoring.image_qa import RealWorldQaScorer
+        from olmo_eval.evals.vision.tasks.image_qa import (
+            AnswerValidityMetric,
+            EmptyOutputRateMetric,
+        )
+
+        scorer = RealWorldQaScorer()
+        inst = Instance(
+            question="q",
+            gold_answer="A",
+            metadata={"answer": "A", "question_type": "multiple_choice"},
+        )
+        req = LMRequest(request_type=RequestType.CHAT, prompt="q")
+        out_valid = LMOutput(text="A")
+        out_empty = LMOutput(text="")
+        assert scorer.score(inst, out_valid) == 1.0
+        assert out_valid.metadata["answer_format_correct"] == 1.0
+        assert scorer.score(inst, out_empty) == 0.0
+        assert out_empty.metadata["answer_format_correct"] == 0.0
+
+        responses = [
+            Response(instance=inst, request=req, outputs=[out_valid], scores={scorer.name: 1.0}),
+            Response(instance=inst, request=req, outputs=[out_empty], scores={scorer.name: 0.0}),
+        ]
+        assert AnswerValidityMetric(scorer=scorer).compute(responses) == 0.5
+        assert EmptyOutputRateMetric(scorer=scorer).compute(responses) == 0.5
 
 
 # ---------------------------------------------------------------------------
@@ -254,6 +291,22 @@ class TestMmmuParsing:
                 parse_multi_choice_response("?!", self.CHOICES, self.INDEX2ANS, stable_id="x1")
                 == first
             )
+
+    def test_empty_response_returns_empty_not_fallback(self) -> None:
+        assert parse_multi_choice_response("", self.CHOICES, self.INDEX2ANS, stable_id="x1") == ""
+        assert (
+            parse_multi_choice_response("   ", self.CHOICES, self.INDEX2ANS, stable_id="x1") == ""
+        )
+        assert (
+            mmmu_score(
+                ["A"],
+                "",
+                question_type="multiple-choice",
+                options=["moon", "sun", "earth", "mars"],
+                stable_id="x1",
+            )
+            == 0.0
+        )
 
     def test_open_number_extraction(self) -> None:
         preds = parse_open_response("So the result is 14.")
@@ -301,6 +354,16 @@ class TestMathVistaOffline:
             choices=["3/11", "8/11", "6/11", "3/5"],
             precision=None,
             target="8/11",
+        )
+
+    def test_mc_whitespace_does_not_index_last_choice(self) -> None:
+        assert not math_vista_score_offline(
+            "   ",
+            question_type="multi_choice",
+            answer_type="text",
+            choices=["3/11", "8/11", "6/11", "3/5"],
+            precision=None,
+            target="3/5",
         )
 
     def test_integer(self) -> None:
