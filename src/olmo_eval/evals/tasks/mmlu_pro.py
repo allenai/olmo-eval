@@ -247,20 +247,21 @@ def _extract_cot_letter(text: str) -> str:
 # The lead-in of a final answer statement, up to where the answer starts: "the answer
 # is", "Answer:", or a LaTeX box.
 _ANSWER_LEAD_IN = re.compile(
-    r"(?:(?i:\banswer\s+is\b:?|\banswer\s*:)[^\S\n]*|\\boxed\{\s*(?:\\text\{\s*)?)"
+    r"(?:(?i:\banswer\s+is\b:?|\banswer\s*:)\s*|\\boxed\{\s*(?:\\text\{\s*)?)"
 )
 # Joins are matched in any case ("C OR E"); the choice letters stay uppercase.
 _JOIN = r"(?:,\s*(?i:and|or)\b|,|/|&|\b(?i:and|or)\b)"
 # A choice letter standing alone, with any emphasis or parentheses around it.
 _CHOICE = r"[*_(]*(?<![A-Za-z])[A-J](?![A-Za-z0-9])[*_)]*"
-_CHOICE_LETTER = re.compile(r"(?<![A-Za-z])[A-J](?![A-Za-z0-9])")
-_PARENTHESIZED_CHOICE = r"[*_]*\([A-J]\)[*_]*"
+_CHOICE_LETTER = re.compile(r"(?<![A-Za-z])[A-Ja-j](?![A-Za-z0-9])")
+_PARENTHESIZED_CHOICE = r"[*_]*\([A-Ja-j]\)[*_]*"
 # Several choices given as one answer. Parenthesized letters joined together are a list
 # wherever the sentence goes next ("(I) and (J) are both right"). Bare letters are a list
 # only when the statement ends with them, so that "C, I believe" and "A and I am sure"
 # stay single answers.
 _SEVERAL_CHOICES = re.compile(
-    rf"{_PARENTHESIZED_CHOICE}(?:\s*{_JOIN}\s*{_PARENTHESIZED_CHOICE})+"
+    rf"\(\s*[A-Ja-j](?:\s*{_JOIN}\s*[A-Ja-j])+\s*\)"
+    rf"|{_PARENTHESIZED_CHOICE}(?:\s*{_JOIN}\s*{_PARENTHESIZED_CHOICE})+"
     rf"|{_CHOICE}(?:\s*{_JOIN}\s*{_CHOICE})+(?=[^\S\n]*(?:[.!}}\]]|\\\)|\n|$))"
 )
 
@@ -280,7 +281,7 @@ def names_several_choices(text: str) -> bool:
     if choices is None:
         return False
     # Only the choice letters count: the "A" and "D" of an uppercase "AND" are not choices.
-    return len(set(_CHOICE_LETTER.findall(choices.group(0)))) > 1
+    return len(set(_CHOICE_LETTER.findall(choices.group(0).upper()))) > 1
 
 
 def _extract_cot_answer_v3(text: str) -> ExtractedAnswer:

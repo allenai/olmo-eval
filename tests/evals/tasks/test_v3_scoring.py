@@ -89,6 +89,10 @@ class TestMMLUProSeveralLetters:
         ("text", "several"),
         [
             ("Therefore, the answer is (C, E).", True),
+            ("The answer is (C, E) because both satisfy it.", True),
+            ("The answer is (c, e).", True),
+            ("The answer is (c, C).", False),
+            ("Answer:\nC or E.", True),
             ("Therefore, the answer is (I) and (J)", True),
             ("**Therefore, the answer is (A), (C), and (J).**", True),
             ("The answer is (A or B)", True),
@@ -191,6 +195,7 @@ class TestHLEStatedConfidence:
             ("With 95% confidence the bound holds.\nAnswer: 4", False),
             ("The bound holds with 95% confidence.\nAnswer: 4", False),
             ("The confidence in this result is strong.\nAnswer: 42", False),
+            ("We use a confidence level of 95% to compute the interval.\nAnswer: 4", False),
             ("The final answer is \\boxed{2}", False),
             ("Answer: 42\nConfidence: high", False),
             # A statistic, not how sure the model is.
@@ -240,6 +245,23 @@ class TestHLEStatedConfidence:
         assert metrics["calibration_error_stated"] == pytest.approx(0.4)
         assert metrics["confidence_stated_rate"] == pytest.approx(1 / 4)
         assert "calibration_error_all_bins" not in metrics
+        rate = next(m for m in task.config.metrics if m.name == "confidence_stated_rate")
+        assert rate.compute_instance(scored[0]) == 1.0
+        assert rate.compute_instance(scored[1]) == 0.0
+
+    @pytest.mark.anyio
+    async def test_a_judge_that_misses_stated_confidence_is_retried(self, monkeypatch):
+        task = get_task("hle:text:verified:v3")
+        judge, calls = scripted_judge(
+            "correct: yes", "correct: yes\nconfidence: 150%", "correct: yes\nconfidence: 60%"
+        )
+        use_judge(monkeypatch, judge)
+        response = _response(self._instance(), ("x</think>Answer: 42\nConfidence: 60%", OPEN))
+
+        scored = await _score(task, [response])
+
+        assert len(calls) == 3
+        assert _metrics(task, scored)["calibration_error_stated"] == pytest.approx(0.4)
 
     @pytest.mark.anyio
     async def test_calibration_is_left_out_when_no_output_states_a_confidence(self, monkeypatch):

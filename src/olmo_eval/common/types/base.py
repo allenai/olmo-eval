@@ -253,7 +253,8 @@ class ContextFit:
 #: ``LMOutput.metadata`` key saying whether the prompt a provider rendered ends by opening
 #: a ``<think>`` trace, so that the generation starts inside the trace and carries no
 #: opening tag. True when it does; None when the provider tried to find out and could
-#: not; absent when it does not, or for a provider that does not look.
+#: not; False when the prompt was checked and does not open one. An absent key means
+#: no record was requested or the provider does not supply one.
 PROMPT_OPENS_THINK_KEY = "prompt_opens_think"
 
 #: ``LMOutput.metadata`` key saying whether a trace the prompt opened was closed, from

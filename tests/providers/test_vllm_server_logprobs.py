@@ -1,5 +1,6 @@
 """Unit tests for VLLMServerProvider completion and logprobs behavior."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -351,6 +352,9 @@ class TestVLLMServerProviderLogprobs:
         del provider._get_think_close_ids
         assert isinstance(provider, VLLMServerProvider)
         provider.chat_template_kwargs = None
+        provider._think_close_ids = None
+        provider._think_close_lookup_lock = asyncio.Lock()
+        provider._think_close_lookup = None
         return provider
 
     @pytest.mark.anyio
@@ -368,7 +372,7 @@ class TestVLLMServerProviderLogprobs:
     ):
         provider = self._unstubbed(provider)
         provider.chat_template_kwargs = {"enable_thinking": True}
-        tokenized = {"tokens": list(range(20)), "token_strs": ["<", "think", ">", "Ċ"]}
+        tokenized = {"tokens": list(range(20)), "token_strs": ["token"] * 20}
         posted = []
         messages = [
             {"role": "system", "content": "Be brief."},
@@ -387,6 +391,7 @@ class TestVLLMServerProviderLogprobs:
         assert posted[0][1]["tools"] == tools
         assert posted[0][1]["chat_template_kwargs"] == {"enable_thinking": True}
         assert posted[0][1]["add_generation_prompt"] is True
+        assert posted[0][1]["return_token_strs"] is True
         assert posted[1][1]["tokens"] == list(range(4, 20))
 
     @pytest.mark.anyio
@@ -396,7 +401,10 @@ class TestVLLMServerProviderLogprobs:
 
         def tokenize(payload):
             thinking = payload["messages"][0]["role"] != "system"
-            return {"tokens": [1, 2, 3] if thinking else [1, 2, 4]}
+            return {
+                "tokens": [1, 2, 3] if thinking else [1, 2, 4],
+                "token_strs": ["<user>", "Ċ", "<think>" if thinking else "assistant"],
+            }
 
         def detokenize(payload):
             return {"prompt": "<think>\n" if payload["tokens"][-1] == 3 else "assistant\n"}
@@ -417,6 +425,11 @@ class TestVLLMServerProviderLogprobs:
             (["not", "a", "dict"], {"prompt": "<think>"}),
             ({"tokens": [1, 2]}, {}),
             ({"tokens": [1, 2]}, ["not", "a", "dict"]),
+            ({"tokens": [1, 2]}, {"prompt": "assistant"}),
+            (
+                {"tokens": [1, 2, 3], "token_strs": ["assistant", "<think>", "Ċ"]},
+                {"prompt": "assistant\n"},
+            ),
         ],
     )
     async def test_an_unusable_reply_leaves_the_prompt_unknown(
@@ -452,6 +465,45 @@ class TestVLLMServerProviderLogprobs:
             assert await provider._get_think_close_ids() is None
 
         assert "thinking_prefilled=auto" in caplog.text
+
+    @pytest.mark.anyio
+    async def test_a_failed_closing_tag_lookup_is_shared_then_retried(self, provider):
+        provider = self._unstubbed(provider)
+        started = asyncio.Event()
+        release = asyncio.Event()
+        posted = []
+
+        async def post(url, json):
+            posted.append((url, json))
+            if len(posted) == 1:
+                started.set()
+                await release.wait()
+                raise httpx.ReadTimeout("timed out")
+            return MagicMock(json=MagicMock(return_value={"tokens": [9]}))
+
+        client = AsyncMock()
+        client.__aenter__.return_value.post = post
+        with patch(
+            "olmo_eval.inference.providers.vllm_server.httpx.AsyncClient", return_value=client
+        ):
+            first = asyncio.create_task(provider._get_think_close_ids())
+            await started.wait()
+            second = asyncio.create_task(provider._get_think_close_ids())
+            cancelled = asyncio.create_task(provider._get_think_close_ids())
+            await asyncio.sleep(0)
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            release.set()
+
+            assert await asyncio.gather(first, second) == [None, None]
+            assert len(posted) == 1
+            assert await asyncio.gather(
+                provider._get_think_close_ids(), provider._get_think_close_ids()
+            ) == [[9], [9]]
+            assert await provider._get_think_close_ids() == [9]
+
+        assert len(posted) == 2
 
     @pytest.mark.anyio
     async def test_the_closing_tag_ids_are_asked_once(self, provider):
@@ -607,7 +659,7 @@ class TestVLLMServerProviderLogprobs:
         assert "think_closed" not in outputs[0].metadata
 
     @pytest.mark.anyio
-    async def test_chat_outputs_are_unmarked_when_the_prompt_opens_no_trace(self, provider):
+    async def test_chat_outputs_explicitly_record_when_the_prompt_opens_no_trace(self, provider):
         provider.chat_template_kwargs = None
         client = MagicMock()
         client.chat.completions.create = AsyncMock(return_value=self._make_chat_response())
@@ -619,7 +671,7 @@ class TestVLLMServerProviderLogprobs:
 
         outputs = await provider._generate_chat(client, request, SamplingParams(max_tokens=4))
 
-        assert "prompt_opens_think" not in outputs[0].metadata
+        assert outputs[0].metadata["prompt_opens_think"] is False
         assert "think_closed" not in outputs[0].metadata
         provider._get_think_close_ids.assert_not_awaited()
 
@@ -708,6 +760,11 @@ class TestVLLMServerProviderLogprobs:
         # Read from the completion's own token strings.
         assert opened[0].metadata["think_closed"] is False
         assert "prompt_opens_think" not in plain[0].metadata
+
+        recorded = await provider._generate_completion(
+            client, LMRequest(RequestType.COMPLETION, prompt="Q", record_thinking=True), params
+        )
+        assert recorded[0].metadata["prompt_opens_think"] is False
 
     @pytest.mark.anyio
     async def test_chat_usage_is_not_attributed_to_each_of_several_choices(self, provider):
