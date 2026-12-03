@@ -7,7 +7,6 @@ import atexit
 import concurrent.futures
 import contextlib
 import time
-import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -18,7 +17,7 @@ from olmo_eval.common.logging import configure_worker_logging
 
 from .config import Capability, SandboxConfig, SandboxMode
 from .errors import SandboxInfrastructureError
-from .executor import SandboxExecutor
+from .executor import SandboxExecutor, _get_modal_app_name
 
 _MAX_SANDBOX_START_WORKERS = 16
 _ResultT = TypeVar("_ResultT")
@@ -167,7 +166,7 @@ class SandboxManager:
 
         # Generate shared Modal app name if any config uses Modal
         if any(c.mode == SandboxMode.MODAL for c in self._configs):
-            self._modal_app_name = f"swerex-{uuid.uuid4().hex[:12]}"
+            self._modal_app_name = _get_modal_app_name()
             self._logger.info(f"Using Modal app: {self._modal_app_name}")
 
     async def start(self) -> None:

@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
@@ -103,14 +104,50 @@ async def _run_with_progress(
 
 
 def _env_modal_sandbox_kwargs() -> dict[str, Any] | None:
-    """Modal sandbox kwargs (cpu, memory, ...) from OLMO_MODAL_SANDBOX_KWARGS, as JSON."""
+    """Modal sandbox kwargs (cpu, memory, ...) from OLMO_MODAL_SANDBOX_KWARGS, as JSON.
+
+    ``cpu`` and ``memory`` may each be a ``[request, limit]`` pair. Modal reserves and bills
+    the request (and any usage above it) and caps the sandbox at the limit. Modal accepts the
+    pair only as a tuple and silently ignores a list, so a pair is converted here and checked.
+    """
     raw = os.environ.get("OLMO_MODAL_SANDBOX_KWARGS")
-    return json.loads(raw) if raw else None
+    if not raw:
+        return None
+    kwargs = json.loads(raw)
+    if not isinstance(kwargs, dict):
+        return kwargs or None  # JSON null: unset, as before
+    for key in ("cpu", "memory"):
+        value = kwargs.get(key)
+        if isinstance(value, list):
+            numbers = len(value) == 2 and all(
+                isinstance(x, (int, float)) and not isinstance(x, bool) for x in value
+            )
+            # Memory is in MiB and Modal takes integers: refuse a fraction rather than truncate it.
+            if (
+                not numbers
+                or not 0 < value[0] <= value[1]
+                or (key == "memory" and not all(float(x).is_integer() for x in value))
+            ):
+                raise ValueError(
+                    f"OLMO_MODAL_SANDBOX_KWARGS {key} must be a number or a [request, limit] pair "
+                    f"with 0 < request <= limit (memory in whole MiB), got {value!r}"
+                )
+            kind = float if key == "cpu" else int
+            kwargs[key] = (kind(value[0]), kind(value[1]))
+    return kwargs
+
+
+_APP_PREFIX_RE = re.compile(r"[^A-Za-z0-9-]+")
 
 
 def _get_modal_app_name() -> str:
-    """Generate unique Modal app name to avoid conflicts between concurrent runs."""
-    return f"swerex-{uuid.uuid4().hex[:12]}"
+    """Generate unique Modal app name to avoid conflicts between concurrent runs.
+
+    OLMO_MODAL_APP_PREFIX (e.g. the cell name) replaces the ``swerex`` prefix, so that billing
+    reports, which list each app by name, can attribute sandbox cost to the run.
+    """
+    prefix = _APP_PREFIX_RE.sub("-", os.environ.get("OLMO_MODAL_APP_PREFIX", "")).strip("-")[:48]
+    return f"{prefix or 'swerex'}-{uuid.uuid4().hex[:12]}"
 
 
 class SandboxExecutor:
