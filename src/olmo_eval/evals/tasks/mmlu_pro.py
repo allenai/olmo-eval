@@ -249,10 +249,10 @@ def _extract_cot_letter(text: str) -> str:
 _ANSWER_LEAD_IN = re.compile(
     r"(?:(?i:\banswer\s+is\b:?|\banswer\s*:)\s*|\\boxed\{\s*(?:\\text\{\s*)?)"
 )
-# Joins are matched in any case ("C OR E"); the choice letters stay uppercase.
+# Joins ("C OR E") and choice letters ("c or e") can use either case.
 _JOIN = r"(?:,\s*(?i:and|or)\b|,|/|&|\b(?i:and|or)\b)"
 # A choice letter standing alone, with any emphasis or parentheses around it.
-_CHOICE = r"[*_(]*(?<![A-Za-z])[A-J](?![A-Za-z0-9])[*_)]*"
+_CHOICE = r"[*_(]*(?<![A-Za-z])[A-Ja-j](?![A-Za-z0-9])[*_)]*"
 _CHOICE_LETTER = re.compile(r"(?<![A-Za-z])[A-Ja-j](?![A-Za-z0-9])")
 _PARENTHESIZED_CHOICE = r"[*_]*\([A-Ja-j]\)[*_]*"
 # Several choices given as one answer. Parenthesized letters joined together are a list
