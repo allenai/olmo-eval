@@ -35,3 +35,25 @@ def test_app_prefix(monkeypatch):
     assert name.startswith("h290-c18-swe-r0-") and len(name) <= 61
     monkeypatch.delenv("OLMO_MODAL_APP_PREFIX")
     assert executor._get_modal_app_name().startswith("swerex-")
+
+
+def test_fractional_memory_refused(monkeypatch):
+    monkeypatch.setenv("OLMO_MODAL_SANDBOX_KWARGS", '{"memory": [0.25, 0.75]}')
+    with pytest.raises(ValueError):
+        executor._env_modal_sandbox_kwargs()
+
+
+def test_json_null_is_unset(monkeypatch):
+    monkeypatch.setenv("OLMO_MODAL_SANDBOX_KWARGS", "null")
+    assert executor._env_modal_sandbox_kwargs() is None
+
+
+def test_manager_uses_the_app_prefix(monkeypatch):
+    from olmo_eval.harness.sandbox.config import SandboxConfig, SandboxMode
+    from olmo_eval.harness.sandbox.manager import SandboxManager
+
+    monkeypatch.setenv("OLMO_MODAL_APP_PREFIX", "h290-cell")
+    manager = SandboxManager(
+        [SandboxConfig(image="python:3.11-slim", mode=SandboxMode.MODAL)], owner="t"
+    )
+    assert manager._modal_app_name.startswith("h290-cell-")

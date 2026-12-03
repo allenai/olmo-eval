@@ -114,18 +114,25 @@ def _env_modal_sandbox_kwargs() -> dict[str, Any] | None:
     if not raw:
         return None
     kwargs = json.loads(raw)
-    for key, kind in (("cpu", float), ("memory", int)):
+    if not isinstance(kwargs, dict):
+        return kwargs or None  # JSON null: unset, as before
+    for key in ("cpu", "memory"):
         value = kwargs.get(key)
         if isinstance(value, list):
+            numbers = len(value) == 2 and all(
+                isinstance(x, (int, float)) and not isinstance(x, bool) for x in value
+            )
+            # Memory is in MiB and Modal takes integers: refuse a fraction rather than truncate it.
             if (
-                len(value) != 2
-                or not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in value)
+                not numbers
                 or not 0 < value[0] <= value[1]
+                or (key == "memory" and not all(float(x).is_integer() for x in value))
             ):
                 raise ValueError(
                     f"OLMO_MODAL_SANDBOX_KWARGS {key} must be a number or a [request, limit] pair "
-                    f"with 0 < request <= limit, got {value!r}"
+                    f"with 0 < request <= limit (memory in whole MiB), got {value!r}"
                 )
+            kind = float if key == "cpu" else int
             kwargs[key] = (kind(value[0]), kind(value[1]))
     return kwargs
 
