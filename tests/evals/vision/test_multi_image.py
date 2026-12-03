@@ -66,6 +66,8 @@ class TestMultiImageMcScore:
         out_valid = LMOutput(text="A")
         assert scorer.score(inst, out_empty) == 0.0
         assert out_empty.metadata["answer_format_correct"] == 0.0
+        # An empty prediction never matches, even against a row with no gold letter.
+        assert multi_image_mc_score("", "", self.OPTIONS, stable_id="row-1") == 0.0
         scorer.score(inst, out_guess)
         assert out_guess.metadata["answer_format_correct"] == 0.0
         assert scorer.score(inst, out_valid) == 1.0

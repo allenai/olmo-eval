@@ -142,7 +142,12 @@ def mmmu_pro_score(
     *,
     example_id: str = "",
 ) -> float:
-    """1.0 if the parsed option letter matches the gold answer, else 0.0."""
+    """1.0 if the parsed option letter matches the gold answer, else 0.0.
+
+    An empty response scores 0.0; the official parser would take a seeded guess for it.
+    """
+    if not (response or "").strip():
+        return 0.0
     index2ans, all_choices = get_multi_choice_info(options)
     seed = zlib.crc32(str(example_id).encode())
     parsed = parse_multi_choice_response(response or "", all_choices, index2ans, seed=seed)

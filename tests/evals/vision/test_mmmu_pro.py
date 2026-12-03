@@ -60,6 +60,11 @@ class TestParseMultiChoiceResponse:
         assert mmmu_pro_score("Answer: B", _OPTS10, "B", example_id="x") == 1.0
         assert mmmu_pro_score("Answer: A", _OPTS10, "B", example_id="x") == 0.0
 
+    def test_empty_response_scores_zero_for_every_gold(self) -> None:
+        for gold in _CHOICES:
+            assert mmmu_pro_score("", _OPTS10, gold, example_id="x") == 0.0
+            assert mmmu_pro_score(" \n", _OPTS10, gold, example_id="x") == 0.0
+
 
 class TestPromptsAndImageOrder:
     def test_replace_images_tokens_shuffled(self) -> None:

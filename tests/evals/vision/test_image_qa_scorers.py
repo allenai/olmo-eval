@@ -324,6 +324,9 @@ class TestMmmuParsing:
             options=["moon", "sun", "earth", "mars"],
         )
         assert score == 1.0
+        options = ["moon", "sun", "earth", "mars"]
+        for gold in ("", "A", "B"):
+            assert mmmu_score(gold, "", question_type="multiple-choice", options=options) == 0.0
 
     def test_mmmu_score_open(self) -> None:
         assert mmmu_score(["14"], "The answer is 14", question_type="open", options=[]) == 1.0

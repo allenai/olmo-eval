@@ -279,7 +279,8 @@ def _score_mmmu(
         parsed_pred, valid = parse_multi_choice_response_with_status(
             response, all_choices, index2ans, stable_id=stable_id
         )
-        return float(eval_multi_choice(target, parsed_pred)), parsed_pred or None, valid
+        correct = bool(parsed_pred) and eval_multi_choice(target, parsed_pred)
+        return float(correct), parsed_pred or None, valid
     parsed_open = parse_open_response(response)
     return float(eval_open(target, parsed_open)), None, bool(response.strip())
 
@@ -291,5 +292,8 @@ def mmmu_score(
     options: list[str],
     stable_id: str | None = None,
 ) -> float:
-    """Score one MMMU example following the official protocol."""
+    """Score one MMMU example following the official protocol.
+
+    One departure: an empty response scores 0 where the official code takes a random guess.
+    """
     return _score_mmmu(target, response, question_type, options, stable_id=stable_id)[0]

@@ -55,7 +55,7 @@ def _score_multi_image_mc(
     parsed_pred, valid = parse_multi_choice_response_with_status(
         pred, all_choices, index2ans, stable_id=stable_id
     )
-    return float(target == parsed_pred), parsed_pred, valid
+    return float(bool(parsed_pred) and target == parsed_pred), parsed_pred, valid
 
 
 def multi_image_mc_score(
