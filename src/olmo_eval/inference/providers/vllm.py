@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import re
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from olmo_eval.common.debug import is_debug_provider, is_debug_requests
@@ -139,6 +140,28 @@ def _raw_visible_prefix(raw: str, visible: str, special_tokens: list[str]) -> st
     return raw[: position + remaining]
 
 
+def rewrite_reasoning_markers(
+    token_ids: Sequence[int], tokenizer: Any, open_id: int, close_id: int
+) -> str:
+    """Decode ``token_ids``, spelling the two reasoning markers ``<think>`` and ``</think>``.
+
+    Every other run of ids decodes as vLLM's default does, skipping special tokens.
+    """
+    parts: list[str] = []
+    run: list[int] = []
+    for token_id in token_ids:
+        if token_id in (open_id, close_id):
+            if run:
+                parts.append(tokenizer.decode(run, skip_special_tokens=True))
+                run = []
+            parts.append("<think>" if token_id == open_id else "</think>")
+        else:
+            run.append(token_id)
+    if run:
+        parts.append(tokenizer.decode(run, skip_special_tokens=True))
+    return "".join(parts)
+
+
 class VLLMProvider(InferenceProvider):
     """Provider using vLLM for high-throughput inference."""
 
@@ -166,6 +189,19 @@ class VLLMProvider(InferenceProvider):
                 before initializing vLLM.
             **engine_kwargs: Additional arguments passed to vLLM LLM engine.
         """
+        # Extra arguments for the tokenizer's chat template (e.g. {"enable_thinking": True} or
+        # {"reasoning_effort": "high"}), applied to every chat prompt. vLLM's LLM rejects unknown
+        # arguments, so take it, and the runner's startup_timeout, out before building the engine.
+        self._chat_template_kwargs = dict(engine_kwargs.pop("chat_template_kwargs", None) or {})
+        engine_kwargs.pop("startup_timeout", None)
+        # A model whose reasoning sits between two special tokens other than <think> and </think>
+        # (Gemma 4: "<|channel>" and "<channel|>") names them here, as [open, close]; generated
+        # text then carries <think> and </think> in their place, so reasoning is handled as usual.
+        markers = engine_kwargs.pop("reasoning_markers", None)
+        self._reasoning_markers: tuple[str, str] | None = tuple(markers) if markers else None
+        if self._reasoning_markers is not None and len(self._reasoning_markers) != 2:
+            raise ValueError("reasoning_markers takes two tokens: [open, close]")
+
         # Set vLLM logging level - DEBUG if OLMO_EVAL_DEBUG_PROVIDER=1, otherwise WARNING
         if is_debug_provider():
             os.environ["VLLM_LOGGING_LEVEL"] = "DEBUG"
@@ -305,6 +341,7 @@ class VLLMProvider(InferenceProvider):
                 list(request.messages),
                 tokenize=False,
                 add_generation_prompt=True,
+                **self._chat_template_kwargs,
             )
 
         return request.prompt
@@ -392,6 +429,12 @@ class VLLMProvider(InferenceProvider):
         # The default decode skips special tokens, so a special ``</think>`` shows only
         # in the generated ids.
         close_token_id = think_close_token_id(tokenizer)
+        marker_ids: tuple[int, int] | None = None
+        if self._reasoning_markers is not None:
+            ids = tuple(tokenizer.convert_tokens_to_ids(token) for token in self._reasoning_markers)
+            if any(i is None or i == getattr(tokenizer, "unk_token_id", None) for i in ids):
+                raise ValueError(f"reasoning_markers {self._reasoning_markers} are not tokens")
+            marker_ids = (ids[0], ids[1])
         results: list[list[LMOutput]] = []
         for output, (_, cut_tokens), prompt, request in zip(
             outputs, fitted, prompt_strs, requests, strict=True
@@ -437,14 +480,20 @@ class VLLMProvider(InferenceProvider):
                     metadata[CONTEXT_CUT_TOKENS_KEY] = cut_tokens
                 if opens_think or request.record_thinking:
                     metadata[PROMPT_OPENS_THINK_KEY] = opens_think
+                text = completion.text
+                if marker_ids is not None and not isinstance(
+                    getattr(completion, "stop_reason", None), str
+                ):
+                    # A stop string matches the visible decode, so leave such outputs as returned.
+                    text = rewrite_reasoning_markers(completion.token_ids, tokenizer, *marker_ids)
                 if opens_think:
-                    closed = think_closed(completion.text, completion.token_ids, close_token_id)
+                    closed = think_closed(text, completion.token_ids, close_token_id)
                     if closed is not None:
                         metadata[THINK_CLOSED_KEY] = closed
 
                 request_outputs.append(
                     LMOutput(
-                        text=completion.text,
+                        text=text,
                         logprobs=logprobs,
                         metadata=metadata,
                     )
