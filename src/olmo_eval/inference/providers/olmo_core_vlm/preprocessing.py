@@ -155,6 +155,19 @@ def uses_bidirectional_image_attention(info: MultimodalCheckpointInfo, prompt_fo
     return info.model_config.get("bidirectional_image_attention") is True
 
 
+def uses_per_image_layout(info: MultimodalCheckpointInfo) -> bool:
+    """Whether the checkpoint trained with OLMo-core's per-image input layout.
+
+    OLMo-core builds with ``MultimodalLM.embed_and_splice`` add image features to the token
+    embeddings before ``embed_scale`` and ``embedding_norm``, confine bidirectional image
+    attention to each image, and flatten transparent images onto white; they record
+    ``bidirectional_image_attention`` on ``model``. Earlier builds add image features after the
+    scale and norm, let every image token of a prompt attend to every other one, and drop the
+    alpha channel, so their checkpoints must keep that layout at evaluation.
+    """
+    return "bidirectional_image_attention" in info.model_config
+
+
 def trains_in_bfloat16(info: MultimodalCheckpointInfo) -> bool:
     """Whether the checkpoint's language model is an OLMoDDP model.
 

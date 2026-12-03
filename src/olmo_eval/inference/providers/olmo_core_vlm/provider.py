@@ -190,6 +190,7 @@ class OlmoCoreVLMProvider(InferenceProvider):
             bidirectional_image_attention = preprocessing.uses_bidirectional_image_attention(
                 self.checkpoint_info, prompt_format
             )
+        self.per_image_layout = preprocessing.uses_per_image_layout(self.checkpoint_info)
         bf16_checkpoint = preprocessing.trains_in_bfloat16(self.checkpoint_info)
         if dtype == "auto":
             dtype = "bfloat16" if bf16_checkpoint else "float32"
@@ -441,7 +442,11 @@ class OlmoCoreVLMProvider(InferenceProvider):
         # mm_olmo crops every image of a multi-image prompt to a smaller budget.
         max_crops = self.max_crops if len(images) <= 1 else self.max_multi_image_crops
         for image in images:
-            image = self._to_rgb_white_bg(image)
+            # Earlier checkpoints trained on a plain RGB conversion, which drops the alpha channel.
+            if self.per_image_layout:
+                image = self._to_rgb_white_bg(image)
+            elif hasattr(image, "mode") and image.mode != "RGB":
+                image = image.convert("RGB")
             crops, pooling, grid = preprocess_image_molmo2(
                 image,
                 self.param_dtype,
@@ -603,16 +608,29 @@ class OlmoCoreVLMProvider(InferenceProvider):
     def _embed_with_images(
         self, ids: torch.Tensor, entries: list[tuple[list[int], Any, Any, int]]
     ) -> tuple[torch.Tensor, bool]:
-        """Embed ``ids``, splice image features, then apply ``embed_scale`` and ``embedding_norm``.
+        """Embed ``ids`` and splice image features in the order the checkpoint trained with.
 
-        Delegates to ``MultimodalLM.embed_and_splice`` when available so prefill matches
-        training exactly; falls back to the same lookup → splice → scale → norm sequence on older
-        OLMo-core builds or test stubs.
+        Per-image-layout checkpoints splice before ``embed_scale`` and ``embedding_norm``,
+        through ``MultimodalLM.embed_and_splice`` when the installed OLMo-core has it. Earlier
+        checkpoints splice after the scale and norm.
         """
         import torch
 
         row_features = self._encode_prompt_features(ids, entries)
         any_images = bool(row_features)
+
+        def add_image_features(h: torch.Tensor) -> torch.Tensor:
+            if not any_images:
+                return h
+            h = h.clone()
+            for row, features in row_features:
+                is_patch = ids[row] == self.image_patch_token_id
+                h[row, is_patch] = h[row, is_patch] + features.to(h.dtype)
+            return h
+
+        if not self.per_image_layout:
+            return add_image_features(self._embed(ids)), any_images
+
         embed_and_splice = getattr(self.model, "embed_and_splice", None)
         if callable(embed_and_splice):
             all_features = (
@@ -620,12 +638,7 @@ class OlmoCoreVLMProvider(InferenceProvider):
             )
             return embed_and_splice(ids, all_features), any_images
 
-        h = self._embed_raw(ids)
-        if any_images:
-            h = h.clone()
-            for row, features in row_features:
-                is_patch = ids[row] == self.image_patch_token_id
-                h[row, is_patch] = h[row, is_patch] + features.to(h.dtype)
+        h = add_image_features(self._embed_raw(ids))
         if self.model.lm.embed_scale is not None:
             h = h * self.model.lm.embed_scale
         if self.model.lm.embedding_norm is not None:
@@ -637,7 +650,9 @@ class OlmoCoreVLMProvider(InferenceProvider):
 
         Starts a new span both on text→image transitions and on every ``<low_res_im_start>``
         boundary so even back-to-back images without intervening text never merge into one
-        bidirectional span or inflate SSMax visible lengths.
+        bidirectional span or inflate SSMax visible lengths. Checkpoints from before the
+        per-image layout trained with all image tokens of a prompt attending to each other, so
+        for them every image token gets span 1.
         """
         import torch
         import torch.nn.functional as F
@@ -646,6 +661,8 @@ class OlmoCoreVLMProvider(InferenceProvider):
             self.image_structural_token_ids, dtype=torch.long, device=self.device
         )
         is_image = torch.isin(ids, structural)  # pad_id is never a structural token
+        if not self.per_image_layout:
+            return is_image.long()
         starts = is_image & ~F.pad(is_image[:, :-1], (1, 0), value=False)
         low_res_start_id = getattr(self, "low_res_im_start_id", None)
         if low_res_start_id is not None:
@@ -660,7 +677,9 @@ class OlmoCoreVLMProvider(InferenceProvider):
         ).unsqueeze(1)
 
     def _lm_accepts_image_span_ids(self) -> bool:
-        """Whether ``self.model.lm`` accepts ``image_span_ids`` for SSMax span scaling."""
+        """Whether to pass ``image_span_ids`` to ``self.model.lm`` for SSMax span scaling."""
+        if not self.per_image_layout:
+            return False
         cached: bool | None = getattr(self, "_cached_accepts_image_span_ids", None)
         if cached is not None:
             return cached
