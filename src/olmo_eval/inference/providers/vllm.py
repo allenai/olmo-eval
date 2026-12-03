@@ -393,7 +393,9 @@ class VLLMProvider(InferenceProvider):
         # in the generated ids.
         close_token_id = think_close_token_id(tokenizer)
         results: list[list[LMOutput]] = []
-        for output, (_, cut_tokens), prompt in zip(outputs, fitted, prompt_strs, strict=True):
+        for output, (_, cut_tokens), prompt, request in zip(
+            outputs, fitted, prompt_strs, requests, strict=True
+        ):
             # The generation starts inside a trace the prompt opened, with no opening tag.
             opens_think = prompt_opens_think(prompt)
             request_outputs: list[LMOutput] = []
@@ -433,8 +435,9 @@ class VLLMProvider(InferenceProvider):
                     metadata["text_with_special_tokens"] = raw_text
                 if cut_tokens:
                     metadata[CONTEXT_CUT_TOKENS_KEY] = cut_tokens
+                if opens_think or request.record_thinking:
+                    metadata[PROMPT_OPENS_THINK_KEY] = opens_think
                 if opens_think:
-                    metadata[PROMPT_OPENS_THINK_KEY] = True
                     closed = think_closed(completion.text, completion.token_ids, close_token_id)
                     if closed is not None:
                         metadata[THINK_CLOSED_KEY] = closed

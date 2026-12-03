@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Sequence
 from dataclasses import replace
@@ -419,7 +420,8 @@ class VLLMServerProvider(InferenceProvider):
         # ``</think>``; both are asked of the server and kept.
         self._prompt_tail_opens_think: dict[tuple[int, ...], bool] = {}
         self._think_close_ids: list[int] | None = None
-        self._think_close_ids_asked = False
+        self._think_close_lookup_lock = asyncio.Lock()
+        self._think_close_lookup: asyncio.Task[list[int] | None] | None = None
         self._server: VLLMServerProcess | None = None  # type: ignore[possibly-unresolved-reference]
         if max_model_len is not None and max_model_len <= 0:
             raise ValueError("max_model_len must be positive when set")
@@ -949,15 +951,15 @@ class VLLMServerProvider(InferenceProvider):
         stop_sequences: list[str] | None,
         finish_reason: str | None = None,
         num_choices: int = 1,
-        opens_think: bool = False,
+        opens_think: bool | None = None,
         close_ids: Sequence[int] | None = None,
     ) -> LMOutput:
         """Create a standardized LMOutput from completion response payloads."""
         metadata = self._completion_usage_metadata(usage, num_choices)
         metadata["finish_reason"] = finish_reason
+        if opens_think is not None:
+            metadata[PROMPT_OPENS_THINK_KEY] = opens_think
         if opens_think:
-            # The generation starts inside the trace the prompt opened.
-            metadata[PROMPT_OPENS_THINK_KEY] = True
             payload_tokens = (
                 logprobs_payload.get("tokens")
                 if isinstance(logprobs_payload, dict)
@@ -1018,7 +1020,7 @@ class VLLMServerProvider(InferenceProvider):
         if stop_sequences:
             kwargs["stop"] = stop_sequences
         # Asked of the server only for a task that reads the record.
-        opens_think = request.record_thinking and prompt_opens_think(request.prompt or "")
+        opens_think = prompt_opens_think(request.prompt or "") if request.record_thinking else None
         close_ids = await self._get_think_close_ids() if opens_think else None
         truncate_prompt_tokens, truncation_side = self._get_prompt_truncation(params)
         if truncate_prompt_tokens is not None:
@@ -1131,6 +1133,7 @@ class VLLMServerProvider(InferenceProvider):
             "model": self._request_model_name,
             "messages": messages,
             "add_generation_prompt": True,
+            "return_token_strs": True,
         }
         if tools:
             payload["tools"] = tools
@@ -1143,7 +1146,8 @@ class VLLMServerProvider(InferenceProvider):
             async with httpx.AsyncClient(timeout=30.0) as http_client:
                 response = await http_client.post(f"{base_url}/tokenize", json=payload)
                 response.raise_for_status()
-                tokens = response.json()["tokens"]
+                tokenized = response.json()
+                tokens = tokenized["tokens"]
                 if not isinstance(tokens, list) or not tokens:
                     raise ValueError("the server returned no prompt tokens")
                 tail = tuple(tokens[-16:])
@@ -1156,7 +1160,14 @@ class VLLMServerProvider(InferenceProvider):
                     text = response.json()["prompt"]
                     if not isinstance(text, str):
                         raise ValueError("the server returned no detokenized text")
-                    cache[tail] = prompt_opens_think(text)
+                    opens = prompt_opens_think(text)
+                    if not opens:
+                        token_strs = tokenized.get("token_strs")
+                        if not isinstance(token_strs, list) or len(token_strs) != len(tokens):
+                            raise ValueError("the server returned no aligned prompt token strings")
+                        if token_strs[-len(tail) :].count("<think>") > text.count("<think>"):
+                            raise ValueError("detokenizing the prompt dropped a <think> token")
+                    cache[tail] = opens
                 return cache[tail]
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
             if not self.__dict__.get("_prompt_tail_error_logged"):
@@ -1170,9 +1181,16 @@ class VLLMServerProvider(InferenceProvider):
             return None
 
     async def _get_think_close_ids(self) -> list[int] | None:
-        """The token ids the server's tokenizer gives ``</think>``, asked once; None if unknown."""
-        if self.__dict__.get("_think_close_ids_asked"):
-            return self.__dict__.get("_think_close_ids")
+        """Share an in-flight lookup, keeping the result only if the server answered."""
+        async with self._think_close_lookup_lock:
+            if self._think_close_ids is not None:
+                return self._think_close_ids
+            if self._think_close_lookup is None or self._think_close_lookup.done():
+                self._think_close_lookup = asyncio.create_task(self._lookup_think_close_ids())
+            lookup = self._think_close_lookup
+        return await asyncio.shield(lookup)
+
+    async def _lookup_think_close_ids(self) -> list[int] | None:
         base_url = self.base_url.rstrip("/").removesuffix("/v1")
         ids: list[int] | None = None
         try:
@@ -1187,12 +1205,17 @@ class VLLMServerProvider(InferenceProvider):
                 )
                 response.raise_for_status()
                 tokens = response.json()["tokens"]
-                if isinstance(tokens, list) and tokens and all(isinstance(t, int) for t in tokens):
-                    ids = tokens
+                if (
+                    not isinstance(tokens, list)
+                    or not tokens
+                    or any(type(t) is not int for t in tokens)
+                ):
+                    raise ValueError("the server returned no valid closing-tag token ids")
+                ids = tokens
         except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
             logger.warning("Could not tokenize %s on the server: %s", THINK_CLOSE, exc)
-        self._think_close_ids = ids
-        self._think_close_ids_asked = True
+        if ids is not None:
+            self._think_close_ids = ids
         return ids
 
     async def _count_tokens(self, payload: dict[str, Any]) -> int | None:
@@ -1316,8 +1339,8 @@ class VLLMServerProvider(InferenceProvider):
             metadata: dict[str, Any] = {"finish_reason": getattr(choice, "finish_reason", None)}
 
             metadata.update(self._completion_usage_metadata(usage, len(response.choices)))
-            if opens_think is None:
-                metadata[PROMPT_OPENS_THINK_KEY] = None
+            if request.record_thinking:
+                metadata[PROMPT_OPENS_THINK_KEY] = opens_think
 
             logprobs_data = getattr(choice, "logprobs", None)
             if logprobs_data and hasattr(logprobs_data, "content") and logprobs_data.content:
@@ -1341,8 +1364,6 @@ class VLLMServerProvider(InferenceProvider):
                 )
 
             if opens_think:
-                # The generation starts inside the trace the prompt opened.
-                metadata[PROMPT_OPENS_THINK_KEY] = True
                 closed = server_think_closed(
                     text,
                     token_ids=_choice_token_ids(choice),
