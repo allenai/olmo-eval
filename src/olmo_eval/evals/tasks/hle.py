@@ -72,7 +72,7 @@ Metrics:
 - ``calibration_error_stated`` and ``confidence_stated_rate``, in the ``v3`` variants
   (``hle:text:verified:v3``) in place of ``calibration_error_all_bins``: the same RMS
   calibration error, over only the outputs whose response states a confidence, and the
-  share of judged outputs that do. ``calibration_error_all_bins`` counts every output
+  share of scored outputs that do. ``calibration_error_all_bins`` counts every output
   without one at 100%: a response cut off at the token limit, and a finished answer
   with no confidence line. Where those are common it reports little more than one
   minus the accuracy. Each output's ``judge_result`` records ``confidence_stated``.
@@ -95,6 +95,7 @@ import math
 import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, ClassVar
 
 from olmo_eval.common.metrics import Metric
@@ -213,18 +214,21 @@ class JudgeVerdict:
     extracted_final_answer: str | None
 
 
-def parse_judge_reply(raw: str) -> JudgeVerdict | None:
+def parse_judge_reply(raw: str, *, require_confidence: bool = False) -> JudgeVerdict | None:
     """Read the verdict, confidence, and extracted answer from a judge reply.
 
-    Returns None when no ``correct:`` verdict parses. A missing confidence counts as
-    100%, which is what the judge prompt tells the judge to report when the response
-    states none. Confidence is returned on a 0-1 scale.
+    Returns None when no ``correct:`` verdict parses, or when a requested confidence
+    is missing or outside the 0–100 range. Otherwise a missing confidence counts as
+    100%, the judge prompt's default when the response states none. Confidence is
+    returned on a 0-1 scale.
     """
     verdicts = list(_CORRECT_FIELD.finditer(raw))
     if not verdicts:
         return None
     confidences = list(_CONFIDENCE_FIELD.finditer(raw))
     confidence = float(confidences[-1].group(1)) if confidences else 100.0
+    if require_confidence and (not confidences or not 0.0 <= confidence <= 100.0):
+        return None
     answers = list(_EXTRACTED_ANSWER_FIELD.finditer(raw))
     return JudgeVerdict(
         correct=verdicts[-1].group(1).lower() == "yes",
@@ -322,7 +326,8 @@ _STATISTICAL = r"(?:\s+(?:intervals?|bounds?|bands?|limits?|regions?)\b)"
 #: confident that the mean lies in the interval" counts as stated.
 _QUALIFIER = r"(?:(?:very\s+)?(?:high|low|moderate|medium)\s*)?"
 _STATED_CONFIDENCE = re.compile(
-    r"(?i)"
+    r"(?im)"
+    r"(?:^\s*|(?<=[(:.!?])\s*|\b(?:my|our)\s+|(?=confidence[\s*_]*:))[*_#]*"
     rf"\bconfidence\b(?!{_STATISTICAL})(?:\s+(?:level|score))?"
     rf"[\s*_:=\-–—]*(?:is\s+)?{_QUALIFIER}"
     r"[\s*_:=\-–—({\[]*(?:of\s+|at\s+)?(?:about\s+|around\s+|approximately\s+|~\s*)?\d"
@@ -396,7 +401,7 @@ class HLEStatedCalibrationErrorMetric(Metric):
 
 @dataclass(frozen=True)
 class HLEConfidenceStatedRateMetric(Metric):
-    """Share of judged outputs that stated a confidence, the ones calibration is read from."""
+    """Share of scored outputs that stated a confidence, the ones calibration is read from."""
 
     name: str = "confidence_stated_rate"
     scorer: type[Scorer] | Scorer = HLEScorer
@@ -404,6 +409,10 @@ class HLEConfidenceStatedRateMetric(Metric):
     def compute(self, responses: Sequence[Response]) -> float:
         confidences, _, total = _stated_confidences(responses)
         return len(confidences) / total if total else 0.0
+
+    def compute_instance(self, response: Response) -> float | None:
+        confidences, _, total = _stated_confidences([response])
+        return len(confidences) / total if total else None
 
     def supports_scorer_fallback(self) -> bool:
         return False
@@ -500,26 +509,33 @@ class _HLE(JudgedTask):
         answer = self._judged_answer(output)
         truncated = is_truncated(output)
         judge_result: dict[str, Any] = {"scorer": HLE_SCORER_NAME, "truncated": truncated}
-        if truncated or not answer:
+        no_final_response = truncated or not answer
+        confidence_stated = False
+        if any(
+            isinstance(m, HLEStatedCalibrationErrorMetric | HLEConfidenceStatedRateMetric)
+            for m in self.config.metrics
+        ):
+            confidence_stated = not no_final_response and states_confidence(answer)
+            judge_result["confidence_stated"] = confidence_stated
+        if no_final_response:
             # Nothing finished to grade. Score it wrong at 100% confidence, as the judge
             # prompt directs for a response that states no confidence.
             verdict = JudgeVerdict(correct=False, confidence=1.0, extracted_final_answer=None)
-            judge_result["no_final_response"] = no_final_response = True
+            judge_result["no_final_response"] = True
         else:
-            no_final_response = False
             prompt = HLE_JUDGE_PROMPT.format(
                 question=response.instance.question,
                 response=answer,
                 correct_answer=response.instance.gold_answer or "",
             )
             verdict = await self._judge_output(
-                output, judge, prompt, parse_judge_reply, judge_result
+                output,
+                judge,
+                prompt,
+                partial(parse_judge_reply, require_confidence=confidence_stated),
+                judge_result,
             )
 
-        if any(isinstance(m, HLEStatedCalibrationErrorMetric) for m in self.config.metrics):
-            # For the ``v3`` metrics: False when the confidence below is the 100% that a
-            # missing one is read as.
-            judge_result["confidence_stated"] = not no_final_response and states_confidence(answer)
         judge_result.update(
             correct=verdict.correct,
             confidence=verdict.confidence,
