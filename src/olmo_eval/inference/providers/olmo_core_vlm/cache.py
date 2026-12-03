@@ -434,10 +434,19 @@ def _cached_attention_class(base: type) -> type:
     import torch
 
     class CachedAttention(base):  # type: ignore[misc, valid-type]
-        def _apply_scalable_softmax(self, q, cu_doc_lens):
+        def _apply_scalable_softmax(
+            self, q, cu_doc_lens=None, *, position_ids=None, image_span_ids=None
+        ):
             manager = self.kv_cache_manager
             if not self.scalable_softmax or manager is None:
-                return super()._apply_scalable_softmax(q, cu_doc_lens)
+                if position_ids is None and image_span_ids is None:
+                    return super()._apply_scalable_softmax(q, cu_doc_lens)
+                return super()._apply_scalable_softmax(
+                    q,
+                    cu_doc_lens=cu_doc_lens,
+                    position_ids=position_ids,
+                    image_span_ids=image_span_ids,
+                )
             if cu_doc_lens is not None:
                 raise NotImplementedError(
                     "Cached Scalable-Softmax doesn't support intra-document masking"
@@ -452,6 +461,17 @@ def _cached_attention_class(base: type) -> type:
                     visible - manager.cache_leftpad.to(device=q.device, dtype=torch.long)[:, None]
                 )
             visible = visible.clamp_min(1).expand(q.shape[0], -1)  # pad-slot queries: any value
+            if image_span_ids is not None:
+                span_ids = image_span_ids.to(device=q.device, dtype=torch.long)
+                max_span = int(span_ids.max().item()) if span_ids.numel() > 0 else 0
+                if max_span > 0:
+                    span_max = torch.zeros(
+                        q.shape[0], max_span + 1, device=q.device, dtype=visible.dtype
+                    )
+                    span_max = span_max.scatter_reduce(
+                        1, span_ids, visible, reduce="amax", include_self=True
+                    )
+                    visible = torch.where(span_ids > 0, span_max.gather(1, span_ids), visible)
             scale = visible.log().to(q.dtype).unsqueeze(-1)
             scale = scale * self.ssmax_scale.to(q.dtype).view(1, 1, -1)
             return q * scale.unsqueeze(-1)
