@@ -294,8 +294,8 @@ make_suite(
 )
 
 _V2_NOTE = (
-    " Reads each task through the variant that scores an unfinished reasoning trace as no "
-    "answer; not comparable task for task with the suite it is a version of."
+    " Scores unfinished reasoning traces as unanswered. The MMLU-Pro v3 rows reject "
+    "answers that name several choices."
 )
 
 make_suite(
@@ -319,6 +319,8 @@ make_suite(
     ),
     aggregation=AggregationStrategy.NONE,
     description=(
-        "Olmo 3.5 Small post-training test set (the tracker's Publish column), v2." + _V2_NOTE
+        "Olmo 3.5 Small post-training test set (the tracker's Publish column), v2."
+        + _V2_NOTE
+        + " HLE v3 computes calibration using only answers that state a confidence."
     ),
 )
