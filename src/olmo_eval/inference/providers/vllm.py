@@ -165,6 +165,10 @@ def rewrite_reasoning_markers(
 class VLLMProvider(InferenceProvider):
     """Provider using vLLM for high-throughput inference."""
 
+    # Defaults for providers built without __init__ (tests); __init__ sets both from its kwargs.
+    _chat_template_kwargs: dict[str, Any] = {}  # noqa: RUF012 - read only
+    _reasoning_markers: tuple[str, str] | None = None
+
     supports_rolling_logprobs = True
 
     def __init__(
@@ -198,8 +202,10 @@ class VLLMProvider(InferenceProvider):
         # (Gemma 4: "<|channel>" and "<channel|>") names them here, as [open, close]; generated
         # text then carries <think> and </think> in their place, so reasoning is handled as usual.
         markers = engine_kwargs.pop("reasoning_markers", None)
-        self._reasoning_markers: tuple[str, str] | None = tuple(markers) if markers else None
-        if self._reasoning_markers is not None and len(self._reasoning_markers) != 2:
+        self._reasoning_markers = (
+            (markers[0], markers[1]) if markers and len(markers) == 2 else None
+        )
+        if markers and self._reasoning_markers is None:
             raise ValueError("reasoning_markers takes two tokens: [open, close]")
 
         # Set vLLM logging level - DEBUG if OLMO_EVAL_DEBUG_PROVIDER=1, otherwise WARNING
