@@ -245,3 +245,90 @@ def test_qa_closedbook_asks_the_question_without_the_documents():
     assert get_task("ruler_qa_1__4096:v2").process_doc(doc).question == doc["input"]
     with pytest.raises(Exception):
         get_task("ruler_niah_s_1__4096:closedbook")
+
+
+def _qa_doc(gold_last: bool = False) -> dict:
+    docs = ["Bayeux is a town.", "Normandy is in France.", "Rouen is a city."]
+    if gold_last:
+        docs = [docs[0], docs[2], docs[1]]
+    context = "\n\n".join(f"Document {i}:\n{t}" for i, t in enumerate(docs, 1))
+    return {
+        "input": (
+            "Answer the question based on the given documents.\n\nThe following are given "
+            f"documents.\n\n{context}\n\nAnswer the question based on the given documents.\n\n"
+            "Question: In what country is Normandy located? Answer:"
+        ),
+        "context": context,
+        "question": "In what country is Normandy located?",
+        "outputs": ["France"],
+        "index": 0,
+    }
+
+
+def _qa_gold_index(monkeypatch, docs: list[int]) -> None:
+    import hashlib
+
+    from olmo_eval.data.ruler_loader import RULER_DATA_REVISION
+    from olmo_eval.evals.tasks import ruler_ablations
+
+    question = hashlib.sha1(b"In what country is Normandy located?").hexdigest()[:12]
+    index = {
+        "ruler_data_revision": RULER_DATA_REVISION,
+        "gold": {"qa_1/4096/0": {"docs": docs, "question": question}},
+    }
+    monkeypatch.setattr(ruler_ablations, "_qa_gold_index", lambda: index)
+
+
+@pytest.mark.parametrize("gold_last", [False, True])
+def test_qa_nogold_drops_the_gold_document_and_renumbers(monkeypatch, gold_last):
+    _qa_gold_index(monkeypatch, [3 if gold_last else 2])
+    doc = _qa_doc(gold_last)
+
+    instance = get_task("ruler_qa_1__4096:nogold").process_doc(doc)
+
+    assert "Normandy is in France" not in instance.question
+    assert "Document 1:\nBayeux is a town.\n\nDocument 2:\nRouen is a city.\n\nAnswer the" in (
+        instance.question
+    )
+    assert "Document 3" not in instance.question
+    assert instance.metadata["dropped_gold_docs"] == [3 if gold_last else 2]
+    assert instance.metadata["answer_in_remaining_docs"] is False
+    assert get_task("ruler_qa_1__4096:v2").process_doc(doc).question == doc["input"]
+
+
+def test_qa_nogold_flags_an_answer_left_in_another_document(monkeypatch):
+    _qa_gold_index(monkeypatch, [2])
+    doc = _qa_doc()
+    doc["context"] = doc["context"].replace("Rouen is a city.", "Rouen is in France, too.")
+    doc["input"] = doc["input"].replace("Rouen is a city.", "Rouen is in France, too.")
+
+    instance = get_task("ruler_qa_1__4096:nogold").process_doc(doc)
+
+    assert instance.metadata["answer_in_remaining_docs"] is True
+
+
+def test_qa_nogold_refuses_a_row_it_has_no_gold_for(monkeypatch):
+    _qa_gold_index(monkeypatch, [2])
+    doc = _qa_doc()
+    doc["question"] = "Some other question?"
+    with pytest.raises(ValueError, match="not the one"):
+        get_task("ruler_qa_1__4096:nogold").process_doc(doc)
+    with pytest.raises(Exception):
+        get_task("ruler_niah_s_1__4096:nogold")
+
+
+def test_the_qa_gold_index_covers_every_instance_once():
+    from olmo_eval.data.ruler_loader import RULER_DATA_REVISION
+    from olmo_eval.evals.tasks.ruler_ablations import _qa_gold_index
+
+    index = _qa_gold_index()
+    assert index["ruler_data_revision"] == RULER_DATA_REVISION
+    keys = {
+        f"{t}/{n}/{i}"
+        for t in ("qa_1", "qa_2")
+        for n in (4096, 8192, 16384, 32768, 65536, 131072)
+        for i in range(100)
+    }
+    assert set(index["gold"]) == keys
+    assert {len(e["docs"]) for k, e in index["gold"].items() if k.startswith("qa_1")} == {1}
+    assert {len(e["docs"]) for k, e in index["gold"].items() if k.startswith("qa_2")} == {2}

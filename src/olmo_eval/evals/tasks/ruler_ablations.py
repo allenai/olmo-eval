@@ -15,15 +15,23 @@ Every rewrite is deterministic in the instance index and checked: the gold must 
 top 3 of the whole text, or the instance raises.
 
 VT (``vt_ablation`` task setting) varies what precedes the question; see ``vt_prompt``.
+
+QA (``drop_gold`` task setting, ``:nogold``): the instance's gold documents are removed and
+the remaining documents renumbered 1..n; see ``qa_drop_gold``. A model that still answers
+found the answer elsewhere: in another document that happens to contain it, or in its weights.
 """
 
 from __future__ import annotations
 
+import functools
+import hashlib
+import json
 import random
 import re
 import string
 from collections import Counter
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 FWE_WORD = re.compile(r"\b[a-z]{6}\b")
@@ -181,3 +189,71 @@ def vt_prompt(question: str, example: str, variant: str, redraw) -> str:
         q = question.rfind("Question:")
         return question[:q] + ex + "\n\n" + question[q:]
     return ex + "\n\n" + question
+
+
+#: Gold documents of each RULER QA instance (scripts/internal/build_ruler_qa_gold_docs.py).
+QA_GOLD_DOCS = Path(__file__).with_name("ruler_qa_gold_docs.json")
+QA_DOCUMENT = re.compile(r"Document (\d+):\n")
+
+
+@functools.cache
+def _qa_gold_index() -> dict[str, Any]:
+    return json.loads(QA_GOLD_DOCS.read_text())
+
+
+def _qa_normalize(s: str) -> str:
+    """The QA scorer's normalization (ruler._normalize_answer), for the leak check."""
+    s = "".join(ch for ch in s.lower() if ch not in string.punctuation)
+    s = re.sub(r"\b(a|an|the)\b", " ", s)
+    return " ".join(s.split())
+
+
+def qa_drop_gold(doc: dict[str, Any], task_type: str, length: int, index: int) -> dict[str, Any]:
+    """A QA data row without its gold documents, the rest renumbered 1..n.
+
+    The row gains ``dropped_gold_docs`` (the removed documents' original numbers) and
+    ``answer_in_remaining_docs`` (whether a gold answer, normalized as the scorer does, is
+    still a substring of a remaining document).
+    """
+    from olmo_eval.data.ruler_loader import RULER_DATA_REVISION
+
+    index_data = _qa_gold_index()
+    if index_data["ruler_data_revision"] != RULER_DATA_REVISION:
+        raise ValueError(
+            "ruler_qa_gold_docs.json was built for another allenai/ruler_data revision"
+        )
+    key = f"{task_type}/{length}/{doc.get('index', index)}"
+    entry = index_data["gold"].get(key)
+    if entry is None:
+        raise ValueError(f"{key}: no gold documents recorded")
+    if hashlib.sha1(str(doc.get("question", "")).encode()).hexdigest()[:12] != entry["question"]:
+        raise ValueError(f"{key}: the row's question is not the one the gold index was built from")
+    context = doc["context"]
+    parts = QA_DOCUMENT.split(context)
+    head, numbers, texts = parts[0], [int(n) for n in parts[1::2]], parts[2::2]
+    if numbers != list(range(1, len(numbers) + 1)):
+        raise ValueError(f"{key}: documents are not numbered 1..n")
+    gold = set(entry["docs"])
+    if not gold or not gold <= set(numbers):
+        raise ValueError(f"{key}: gold documents {sorted(gold)} not among 1..{len(numbers)}")
+    # Each document keeps its text; the separators after them keep their positions, so the
+    # last document still ends the context without one.
+    seps = [t[len(t.rstrip()) :] for t in texts]
+    kept = [t.rstrip() for n, t in zip(numbers, texts, strict=True) if n not in gold]
+    if not kept:
+        raise ValueError(f"{key}: no documents left once the gold ones are removed")
+    seps = seps[: len(kept) - 1] + seps[-1:]
+    new_context = head + "".join(
+        f"Document {i}:\n{t}{sep}" for i, (t, sep) in enumerate(zip(kept, seps, strict=True), 1)
+    )
+    if doc["input"].count(context) != 1:
+        raise ValueError(f"{key}: the context does not occur exactly once in the input")
+    answers = [_qa_normalize(str(a)) for a in (doc.get("outputs") or doc.get("answer") or [])]
+    leak = any(a and a in _qa_normalize(t) for a in answers for t in kept)
+    return {
+        **doc,
+        "input": doc["input"].replace(context, new_context, 1),
+        "context": new_context,
+        "dropped_gold_docs": sorted(gold),
+        "answer_in_remaining_docs": leak,
+    }

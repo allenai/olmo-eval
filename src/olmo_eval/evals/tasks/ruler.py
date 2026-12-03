@@ -20,7 +20,13 @@ from dataclasses import dataclass, replace
 from typing import Any, cast
 
 from olmo_eval.common.formatters import ChatFormatter, PPLFormatter
-from olmo_eval.evals.tasks.ruler_ablations import VT_VARIANTS, fwe_ablate, fwe_variants, vt_prompt
+from olmo_eval.evals.tasks.ruler_ablations import (
+    VT_VARIANTS,
+    fwe_ablate,
+    fwe_variants,
+    qa_drop_gold,
+    vt_prompt,
+)
 from olmo_eval.common.metrics import Metric, RecallMetric
 from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.types import (
@@ -177,6 +183,8 @@ class RulerTask(Task):
         settings = self.config.task_settings or {}
         if fwe_variant := settings.get("fwe_ablation"):
             doc = fwe_ablate(doc, fwe_variant, index)
+        if settings.get("drop_gold"):
+            doc = qa_drop_gold(doc, self.task_type, self.context_size, index)
         # Build the context by formatting the user template
         context_fields = dict(doc)
         if "context" not in context_fields:
@@ -246,6 +254,9 @@ class RulerTask(Task):
         }
         if isinstance(answer, list):
             metadata["all_gold_answers"] = answer
+        for field in ("dropped_gold_docs", "answer_in_remaining_docs"):
+            if field in doc:
+                metadata[field] = doc[field]
         haystack = doc.get("context")
         if self.scores_overflow_zero and isinstance(haystack, str) and haystack:
             start = question.find(haystack)
@@ -496,6 +507,10 @@ CLOSED_BOOK_INSTRUCTION = "Answer the question based on the given documents."
 #: Task types with a `:closedbook`: `:v2` with the documents left out.
 RULER_CLOSED_BOOK = ("qa_1", "qa_2")
 
+#: Task types with a `:nogold`: `:v2` with the instance's gold documents removed (an
+#: ablation: does the score come from the gold documents?); see ruler_ablations.qa_drop_gold.
+RULER_NO_GOLD = ("qa_1", "qa_2")
+
 #: Task types with a `:v3`: `:v2` plus the data row's worked example before the input,
 #: re-drawn per instance (`:v3_fixed`: the data's one example, kept for an ablation).
 RULER_V3_PREPEND_EXAMPLE = ("vt",)
@@ -564,5 +579,13 @@ for _task_name, _task_config in RULER_TASKS.items():
             f"ruler_{_task_name}",
             "closedbook",
             task_settings={**_v2_settings, "closed_book": True},
+            **_v2_sampling,
+        )
+    # `:nogold` (QA only): `:v2` without the gold documents, see RULER_NO_GOLD.
+    if _v2_type in RULER_NO_GOLD:
+        register_variant(
+            f"ruler_{_task_name}",
+            "nogold",
+            task_settings={**_v2_settings, "drop_gold": True},
             **_v2_sampling,
         )
