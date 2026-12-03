@@ -1,12 +1,15 @@
-from collections.abc import Iterator
+import re
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
 
 from olmo_eval.common.formatters import ChatFormatter
 from olmo_eval.common.metrics import AccuracyMetric, PassAtKMetric
 from olmo_eval.common.scorers import MinervaMathScorer
-from olmo_eval.common.types import Instance, SamplingParams, Split
+from olmo_eval.common.types import Instance, LMOutput, Response, SamplingParams, Split
 from olmo_eval.data import DataLoader, DataSource
+from olmo_eval.evals.extract.math import minerva_is_equiv
+from olmo_eval.evals.extract.reasoning import visible_answer
 from olmo_eval.evals.tasks.common import register, register_variant
 from olmo_eval.evals.tasks.minerva_math import FINAL_ANSWER_OVERRIDES, MinervaMathTask
 
@@ -47,6 +50,93 @@ _RLZERO_SAMPLING = SamplingParams(
     top_p=0.95,
     num_samples=32,
 )
+
+# A grouped number is a single value even though it contains commas.
+_GROUPED_NUMBER = re.compile(r"(?<![\d.])\d{1,3}(?:,\d{3})+(?!\d)")
+_DELIMITERS = re.compile(r"\\[{},]|[{},()\[\]]")
+_CLOSERS = {"{": "}", "(": ")", "[": "]"}
+_BOX_TOKENS = re.compile(r"(?P<box>\\(?:boxed|fbox)\s*\{)|\\[{}]|[{}]")
+_BOX_SEPARATOR = re.compile(
+    r"(?:[\s$,;]|\\(?:[\[\](),;!]|quad\b|qquad\b)|\band\b|\\text\{\s*and\s*\})*",
+    re.IGNORECASE,
+)
+
+
+def _split_answer_values(answer: str) -> list[str]:
+    """Split a comma-separated list outside of nested LaTeX groups."""
+    answer = _GROUPED_NUMBER.sub(lambda match: match[0].replace(",", ""), answer)
+    closers: list[str] = []
+    values: list[str] = []
+    start = 0
+    for match in _DELIMITERS.finditer(answer):
+        delimiter = match[0]
+        if delimiter in _CLOSERS:
+            closers.append(_CLOSERS[delimiter])
+        elif delimiter in _CLOSERS.values():
+            if not closers or closers.pop() != delimiter:
+                return []
+        elif delimiter == "," and not closers:
+            values.append(answer[start : match.start()].strip())
+            start = match.end()
+    values.append(answer[start:].strip())
+    return values if not closers and all(values) else []
+
+
+def _final_boxed_values(output: LMOutput) -> list[str]:
+    """Read the last group of boxes joined by math punctuation or 'and'."""
+    text = visible_answer(output.text, output.metadata)
+    boxes: list[str] = []
+    start = end = depth = 0
+    for token in _BOX_TOKENS.finditer(text):
+        if token.group("box"):
+            if depth == 0:
+                if not _BOX_SEPARATOR.fullmatch(text, end, token.start()):
+                    boxes.clear()
+                start = token.end()
+            depth += 1
+        elif depth and token[0] == "{":
+            depth += 1
+        elif depth and token[0] == "}":
+            depth -= 1
+            if depth == 0:
+                boxes.append(text[start : token.start()])
+                end = token.end()
+
+    if depth:
+        return []
+    values: list[str] = []
+    for box in boxes:
+        parts = _split_answer_values(box)
+        if not parts:
+            return []
+        values.extend(parts)
+    return values
+
+
+@dataclass(frozen=True)
+class HMMTAnswerListScorer(MinervaMathScorer):
+    """Require one match for every member of a multi-value final answer."""
+
+    name: str = "hmmt_answer_list"
+
+    def process_score(self, instance: Instance, output: LMOutput) -> float:
+        remaining = _split_answer_values(str(instance.gold_answer or ""))
+        if len(remaining) < 2:
+            return super().process_score(instance, output)
+
+        values = output.extracted_answer
+        if not isinstance(values, list):
+            values = _final_boxed_values(output)
+        if len(values) != len(remaining):
+            return 0.0
+        for value in values:
+            for index, gold in enumerate(remaining):
+                if value == gold or minerva_is_equiv(value, gold, strict=True):
+                    remaining.pop(index)
+                    break
+            else:
+                return 0.0
+        return 1.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +198,19 @@ class HMMTTask(MinervaMathTask):
 
     years: tuple[int, ...] | None = None
     seasons: tuple[str, ...] | None = None
+
+    def _extract_answers(self, responses: Sequence[Response]) -> None:
+        if all(metric.scorer is not HMMTAnswerListScorer for metric in self.config.metrics):
+            super()._extract_answers(responses)
+            return
+
+        for response in responses:
+            gold = _split_answer_values(str(response.instance.gold_answer or ""))
+            for output in response.outputs:
+                if len(gold) > 1:
+                    output.extracted_answer = _final_boxed_values(output)
+                else:
+                    output.extracted_answer = self.extract_answer(output)
 
     @property
     def instances(self) -> Iterator[Instance]:
@@ -271,3 +374,16 @@ for _task_name in ("hmmt_nov_2025", "hmmt_feb_2026"):
         "16k",
         sampling_params=_PASS_AT_32_16K_SAMPLING,
     )
+
+# Keep the complete-answer scoring under its own task hash.
+_COMPLETE_ANSWER_METRICS = {
+    key: replace(metric, scorer=HMMTAnswerListScorer) for key, metric in _PASS_AT_8_METRICS.items()
+}
+register_variant(
+    "hmmt_feb_2025",
+    "pass_at_8_t10_32k_v2",
+    formatter=_PASS_AT_32_FORMATTER,
+    metrics=tuple(_COMPLETE_ANSWER_METRICS.values()),
+    primary_metric=_COMPLETE_ANSWER_METRICS["k1"],
+    sampling_params=replace(_PASS_AT_8_SAMPLING, temperature=1.0),
+)

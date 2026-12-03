@@ -2,8 +2,15 @@
 
 import pytest
 
+from olmo_eval.common.execution import (
+    ProcessPoolManager,
+    ProcessScoringPoolConfig,
+    ScoringContext,
+)
+from olmo_eval.common.types import PROMPT_OPENS_THINK_KEY, THINK_CLOSED_KEY, LMOutput, Response
 from olmo_eval.data import DataSource
 from olmo_eval.evals.tasks.common import get_task, list_tasks
+from olmo_eval.runners.io.builders import build_predictions
 
 
 @pytest.fixture(autouse=True)
@@ -19,6 +26,26 @@ _DATASETS_BY_TASK = {
     "hmmt_nov_2025": "MathArena/hmmt_nov_2025",
     "hmmt_feb_2026": "MathArena/hmmt_feb_2026",
 }
+_HMMT_2025 = "hmmt_feb_2025:pass_at_8_t10_32k"
+_HMMT_2025_V2 = _HMMT_2025 + "_v2"
+_ROOT_A = r"\frac{-1+\sqrt{17}}{2}"
+_ROOT_B = r"\frac{-1-\sqrt{17}}{2}"
+
+
+def _box(value: str) -> str:
+    return rf"$\boxed{{{value}}}$"
+
+
+def _quadratic(task):
+    instance = task.process_doc(
+        {
+            "problem_idx": 10,
+            "problem": "Find both real roots of $t^2+t-4$.",
+            "answer": f"{_ROOT_A}, {_ROOT_B}",
+        }
+    )
+    assert instance is not None
+    return instance
 
 
 class TestHMMTRegistration:
@@ -136,3 +163,92 @@ class TestHMMTProcessDoc:
         )
 
         assert rejected is None
+
+
+def test_hmmt_v2_preserves_sampling_and_metric_names():
+    base = get_task(_HMMT_2025).config
+    v2 = get_task(_HMMT_2025_V2).config
+    assert v2.data_source == base.data_source
+    assert v2.formatter == base.formatter
+    assert v2.sampling_params == base.sampling_params
+    assert v2.primary_metric.name == base.primary_metric.name == "pass_at_1"
+    assert [metric.name for metric in v2.metrics] == [metric.name for metric in base.metrics]
+    assert all(metric.scorer is v2.primary_metric.scorer for metric in v2.metrics)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        (_ROOT_A, _ROOT_B, 1.0),
+        (_ROOT_B, _ROOT_A, 1.0),
+        (r"-\frac{1+\sqrt{17}}{2}", _ROOT_A, 1.0),
+        (_ROOT_A, "99", 0.0),
+        ("99", _ROOT_A, 0.0),
+        (_ROOT_A, _ROOT_A, 0.0),
+        (_ROOT_A, _ROOT_B + "=", 0.0),
+    ],
+)
+@pytest.mark.parametrize("separate", [False, True])
+def test_hmmt_v2_matches_each_final_value(first, second, expected, separate):
+    task = get_task(_HMMT_2025_V2)
+    instance = _quadratic(task)
+    text = f"{_box(first)}, {_box(second)}" if separate else _box(f"{first}, {second}")
+    output = LMOutput(text=text)
+    output.extracted_answer = task.extract_answer(output)
+    assert task.config.metrics[0].scorer().process_score(instance, output) == expected
+
+
+@pytest.mark.anyio
+async def test_hmmt_v2_scores_and_saves_only_the_final_box_group():
+    task = get_task(_HMMT_2025_V2)
+    instance = _quadratic(task)
+    a, b = _box(_ROOT_A), _box(_ROOT_B)
+    outputs = [
+        LMOutput(text=f"I tried {_box('99')}. Finally, {a} and {b}."),
+        LMOutput(text=f"First {b}. The answer is {a}."),
+        LMOutput(text=f"{a}, {b}, {_box('99')}."),
+        LMOutput(text=f"{a} and {b}, \\boxed{{"),
+        LMOutput(
+            text=f"{a}, {b}", metadata={PROMPT_OPENS_THINK_KEY: True, THINK_CLOSED_KEY: False}
+        ),
+        LMOutput(text=f"<think>{a}, {b}</think>\n{a}"),
+    ]
+    response = Response(instance, task.format_request(instance), outputs)
+    pool = ProcessPoolManager({"cpu": ProcessScoringPoolConfig(workers=1)})
+    try:
+        scored = await task.score_responses([response], ScoringContext(process_pool_manager=pool))
+    finally:
+        pool.shutdown()
+
+    predictions = build_predictions(scored, task.config.metrics)[0]["model_output"]
+    assert [prediction["extracted_answer"] for prediction in predictions] == [
+        [_ROOT_A, _ROOT_B],
+        [_ROOT_A],
+        [_ROOT_A, _ROOT_B, "99"],
+        [],
+        [],
+        [_ROOT_A],
+    ]
+    scorer = task.config.metrics[0].scorer().name
+    assert [output.metadata[f"score:{scorer}"] for output in outputs] == [1, 0, 0, 0, 0, 0]
+
+
+@pytest.mark.parametrize(
+    ("gold", "text"),
+    [
+        (r"\frac{1}{2}", _box("0.5")),
+        (r"\frac{1}{2}", _box("0.6")),
+        ("1,000", _box("1000")),
+        ("(1,2)", _box("(1,2)")),
+    ],
+)
+def test_hmmt_v2_keeps_scalar_scoring(gold, text):
+    scores = []
+    for spec in (_HMMT_2025, _HMMT_2025_V2):
+        task = get_task(spec)
+        instance = task.process_doc({"problem": "Find the value.", "answer": gold})
+        assert instance is not None
+        output = LMOutput(text=text)
+        output.extracted_answer = task.extract_answer(output)
+        scores.append(task.config.metrics[0].scorer().process_score(instance, output))
+    assert scores[0] == scores[1]
