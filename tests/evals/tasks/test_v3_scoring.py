@@ -138,7 +138,12 @@ class TestMMLUProSeveralLetters:
     @pytest.mark.anyio
     @pytest.mark.parametrize(
         "answer",
-        ["Therefore, the answer is (C, E).", "Answer: C OR E.", "The answer is: E or C."],
+        [
+            "Therefore, the answer is (C, E).",
+            "Answer: C OR E.",
+            "The answer is: E or C.",
+            "Answer: c or e.",
+        ],
     )
     async def test_several_letters_are_no_answer_in_v3_only(self, answer):
         def response() -> Response:
@@ -153,7 +158,7 @@ class TestMMLUProSeveralLetters:
         assert new[0].outputs[0].extracted_answer is None
         assert new[0].outputs[0].metadata["answer_format_correct"] == 0.0
         # v2 reads one of the listed letters, as cot does.
-        assert old[0].outputs[0].extracted_answer in {"C", "E"}
+        assert old[0].outputs[0].extracted_answer.upper() in {"C", "E"}
 
     @pytest.mark.anyio
     async def test_single_answers_and_unfinished_traces_score_as_in_v2(self):
