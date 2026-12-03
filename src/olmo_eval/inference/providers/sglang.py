@@ -130,8 +130,13 @@ class SGLangProvider(InferenceProvider):
         enable_multimodal: bool = False,
         prompt_format: Literal["chat", "document"] = "chat",
         profile: str = "auto",
+        startup_timeout: float | None = None,
         **kwargs: Any,
     ) -> None:
+        # The runner reads startup_timeout from the provider config to extend its wait for workers
+        # to initialize (a slow weight load from network storage). The in-process engine has no
+        # startup timeout of its own, and sglang.Engine rejects unknown arguments, so drop it here.
+        del startup_timeout
         super().__init__(model_name)
         if prompt_format not in ("chat", "document"):
             raise ValueError("prompt_format must be 'chat' or 'document'")
