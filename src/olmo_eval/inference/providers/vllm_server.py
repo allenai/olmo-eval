@@ -331,6 +331,8 @@ class VLLMServerProvider(InferenceProvider):
     """
 
     supports_tools = True
+    #: Extra top-level chat request fields; a class default so instances built without __init__ work.
+    _request_extra_body: dict[str, Any] | None = None
 
     def __init__(
         self,
@@ -356,6 +358,7 @@ class VLLMServerProvider(InferenceProvider):
         completion_sentencepiece_cleanup: bool | None = None,
         enable_lora: bool = False,
         lora_modules: list[str] | None = None,
+        request_extra_body: dict[str, Any] | None = None,
         **server_kwargs: Any,
     ) -> None:
         """Initialize the provider.
@@ -394,6 +397,9 @@ class VLLMServerProvider(InferenceProvider):
             lora_modules: List of LoRA module paths to load (format: "module_name=/path/to/lora").
                 Only used if enable_lora is True (server mode). Raises an error if more than one
                 is passed.
+            request_extra_body: Extra top-level fields sent with every chat completion request
+                (e.g., {"reasoning_effort": "high"}, which vLLM's gpt-oss Harmony path reads from
+                the request rather than from chat_template_kwargs). Not a server CLI argument.
             **server_kwargs: Additional vLLM server arguments.
         """
         super().__init__(model_name)
@@ -402,6 +408,7 @@ class VLLMServerProvider(InferenceProvider):
         self.max_concurrency = max_concurrency
         self.max_retries = max_retries
         self.chat_template_kwargs = chat_template_kwargs
+        self._request_extra_body = dict(request_extra_body) if request_extra_body else None
         self._add_bos_token = add_bos_token
         self._prompt_logprobs = prompt_logprobs if prompt_logprobs is not None else 5
         self._completion_use_prompt_token_ids = bool(completion_use_prompt_token_ids)
@@ -1298,6 +1305,8 @@ class VLLMServerProvider(InferenceProvider):
         kwargs["logprobs"] = True
         kwargs["top_logprobs"] = 1
 
+        if self._request_extra_body:
+            extra_body.update(self._request_extra_body)
         # Pass chat_template_kwargs via extra_body for vLLM
         if self.chat_template_kwargs:
             extra_body["chat_template_kwargs"] = self.chat_template_kwargs

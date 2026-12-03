@@ -302,6 +302,23 @@ class TestVLLMServerProviderLogprobs:
         assert "extra_body" not in call_kwargs
 
     @pytest.mark.anyio
+    async def test_generate_chat_sends_request_extra_body(self, provider):
+        """request_extra_body fields go top-level in extra_body, beside chat_template_kwargs."""
+        provider.chat_template_kwargs = {"enable_thinking": True}
+        provider._request_extra_body = {"reasoning_effort": "high"}
+        client = MagicMock()
+        client.chat.completions.create = AsyncMock(return_value=self._make_chat_response())
+
+        request = LMRequest(
+            request_type=RequestType.CHAT, messages=[{"role": "user", "content": "Hi"}]
+        )
+        await provider._generate_chat(client, request, SamplingParams(max_tokens=16))
+
+        extra = client.chat.completions.create.call_args.kwargs["extra_body"]
+        assert extra["reasoning_effort"] == "high"
+        assert extra["chat_template_kwargs"] == {"enable_thinking": True}
+
+    @pytest.mark.anyio
     async def test_chat_logprobs_preserve_termination_and_usage(self, provider):
         provider.chat_template_kwargs = None
         response = self._make_chat_response()
