@@ -53,17 +53,21 @@ _RLZERO_SAMPLING = SamplingParams(
 
 # A grouped number is a single value even though it contains commas.
 _GROUPED_NUMBER = re.compile(r"(?<![\d.])\d{1,3}(?:,\d{3})+(?!\d)")
-_DELIMITERS = re.compile(r"\\[{},]|[{},()\[\]]")
+_ANSWER_JOIN = r"(?:\b(?:and|or)\b|\\text\{\s*(?:and|or)\s*\})"
+_DELIMITERS = re.compile(
+    r"\\[{},]|[{}()\[\]]|" rf"(?P<separator>,(?:\s*{_ANSWER_JOIN})?|{_ANSWER_JOIN})",
+    re.IGNORECASE,
+)
 _CLOSERS = {"{": "}", "(": ")", "[": "]"}
 _BOX_TOKENS = re.compile(r"(?P<box>\\(?:boxed|fbox)\s*\{)|\\[{}]|[{}]")
 _BOX_SEPARATOR = re.compile(
-    r"(?:[\s$,;]|\\(?:[\[\](),;!]|quad\b|qquad\b)|\band\b|\\text\{\s*and\s*\})*",
+    rf"(?:[\s$,;]|\\(?:[\[\](),;!]|quad\b|qquad\b)|{_ANSWER_JOIN})*",
     re.IGNORECASE,
 )
 
 
 def _split_answer_values(answer: str) -> list[str]:
-    """Split a comma-separated list outside of nested LaTeX groups."""
+    """Split a value list outside of nested LaTeX groups."""
     answer = _GROUPED_NUMBER.sub(lambda match: match[0].replace(",", ""), answer)
     closers: list[str] = []
     values: list[str] = []
@@ -75,7 +79,7 @@ def _split_answer_values(answer: str) -> list[str]:
         elif delimiter in _CLOSERS.values():
             if not closers or closers.pop() != delimiter:
                 return []
-        elif delimiter == "," and not closers:
+        elif match.group("separator") and not closers:
             values.append(answer[start : match.start()].strip())
             start = match.end()
     values.append(answer[start:].strip())
@@ -83,7 +87,7 @@ def _split_answer_values(answer: str) -> list[str]:
 
 
 def _final_boxed_values(output: LMOutput) -> list[str]:
-    """Read the last group of boxes joined by math punctuation or 'and'."""
+    """Read the last group of boxes joined by math punctuation, 'and' or 'or'."""
     text = visible_answer(output.text, output.metadata)
     boxes: list[str] = []
     start = end = depth = 0

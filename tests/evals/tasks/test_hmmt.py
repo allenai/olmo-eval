@@ -198,6 +198,20 @@ def test_hmmt_v2_matches_each_final_value(first, second, expected, separate):
     assert task.config.metrics[0].scorer().process_score(instance, output) == expected
 
 
+@pytest.mark.parametrize("separator", [" or ", r"\text{ or }", r", \text{and} "])
+@pytest.mark.parametrize("separate", [False, True])
+def test_hmmt_v2_accepts_value_lists_joined_by_conjunctions(separator, separate):
+    task = get_task(_HMMT_2025_V2)
+    instance = _quadratic(task)
+    if separate:
+        text = f"The roots are {_box(_ROOT_A)}{separator}{_box(_ROOT_B)}."
+    else:
+        text = _box(f"{_ROOT_A}{separator}{_ROOT_B}")
+    output = LMOutput(text=text)
+    output.extracted_answer = task.extract_answer(output)
+    assert task.config.metrics[0].scorer().process_score(instance, output) == 1.0
+
+
 @pytest.mark.anyio
 async def test_hmmt_v2_scores_and_saves_only_the_final_box_group():
     task = get_task(_HMMT_2025_V2)
