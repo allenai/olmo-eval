@@ -22,6 +22,11 @@ before verification. Generation is bounded only by the context window, so a
 very long reply can leave no room for later turns, which then score as
 unanswered. The ``:paper`` variant uses the paper's sampling, with 1,024
 tokens per reply.
+
+A variant named after one language in lower case (``multi_if:french``,
+``multi_if:hindi``, ...) runs only that language's conversations. Its
+``accuracy`` is the full task's accuracy for that language, and it composes
+with ``:paper`` (``multi_if:french:paper``).
 """
 
 from __future__ import annotations
@@ -42,7 +47,7 @@ from olmo_eval.common.types import (
 )
 from olmo_eval.data import DataSource
 from olmo_eval.evals.extract import extract_think_answer
-from olmo_eval.evals.tasks.common import Task, register, register_variant
+from olmo_eval.evals.tasks.common import Task, TaskConfig, register, register_variant
 
 _DATASET_PATH = "facebook/Multi-IF"
 _DATASET_REVISION = "0ab97ce0b45c7f57772e8ba2ac1616f4b00bd3aa"
@@ -59,6 +64,9 @@ LANGUAGES = (
 )
 
 _PRIMARY_METRIC = MultiIFAccuracy()
+_TURN_METRICS = tuple(
+    MultiIFAccuracy(name=f"turn_{turn}_accuracy", turn=turn) for turn in range(1, _MAX_TURNS + 1)
+)
 
 
 def _parse_turn(doc: dict[str, Any], turn: int) -> dict[str, Any] | None:
@@ -81,10 +89,7 @@ class MultiIF(Task):
     required_scaffold = "multi_turn_chat"
     metrics = (
         _PRIMARY_METRIC,
-        *(
-            MultiIFAccuracy(name=f"turn_{turn}_accuracy", turn=turn)
-            for turn in range(1, _MAX_TURNS + 1)
-        ),
+        *_TURN_METRICS,
         *(
             MultiIFAccuracy(name=f"{language.lower()}_accuracy", language=language)
             for language in LANGUAGES
@@ -99,6 +104,17 @@ class MultiIF(Task):
         top_p=0.95,
     )
 
+    def __init__(self, config: TaskConfig) -> None:
+        super().__init__(config)
+        language = (config.task_settings or {}).get("language")
+        if language is not None and language not in LANGUAGES:
+            raise ValueError(
+                f"{config.name}: task_settings['language'] must be one of "
+                f"{', '.join(LANGUAGES)}; got {language!r}"
+            )
+        #: The one language this run keeps, or None for every language.
+        self.language: str | None = language
+
     @property
     def instances(self) -> Iterator[Instance]:
         yield from self._load_instances_cached()
@@ -108,6 +124,8 @@ class MultiIF(Task):
         return RequestType.CHAT
 
     def process_doc(self, doc: dict[str, Any], index: int = 0) -> Instance | None:
+        if self.language is not None and doc["language"] != self.language:
+            return None
         turns = []
         for turn in range(1, _MAX_TURNS + 1):
             parsed = _parse_turn(doc, turn)
@@ -150,3 +168,13 @@ register_variant(
     "paper",
     sampling_params=SamplingParams(max_tokens=1024, temperature=0.6, top_p=0.9),
 )
+
+# One language at a time. The per-language metrics are dropped because only one
+# language is left, so the primary metric already is that language's accuracy.
+for _language in LANGUAGES:
+    register_variant(
+        "multi_if",
+        _language.lower(),
+        task_settings={"language": _language},
+        metrics=(_PRIMARY_METRIC, *_TURN_METRICS),
+    )
