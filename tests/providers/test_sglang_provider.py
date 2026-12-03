@@ -310,7 +310,9 @@ def test_chat_sampling_and_sampled_token_logprobs(setup_engine):
 def test_prompt_that_opens_a_trace_is_recorded_on_each_output(setup_engine):
     _, _, tokenizer = setup_engine
     provider = create_provider("sglang", "model")
-    chat = LMRequest(RequestType.CHAT, messages=({"role": "user", "content": "question"},))
+    chat = LMRequest(
+        RequestType.CHAT, messages=({"role": "user", "content": "question"},), record_thinking=True
+    )
 
     opened = provider.generate([chat], SamplingParams(num_samples=2))[0]
     assert [output.metadata["prompt_opens_think"] for output in opened] == [True, True]
@@ -325,9 +327,9 @@ def test_prompt_that_opens_a_trace_is_recorded_on_each_output(setup_engine):
     tokenizer.apply_chat_template.return_value = "<user>question<assistant>"
     plain = provider.generate([chat], SamplingParams())[0][0]
     completion = provider.generate([LMRequest(RequestType.COMPLETION, prompt="Q:")])[0][0]
-    for output in (plain, completion):
-        assert "prompt_opens_think" not in output.metadata
-        assert "think_closed" not in output.metadata
+    assert plain.metadata["prompt_opens_think"] is False
+    assert "prompt_opens_think" not in completion.metadata
+    assert all("think_closed" not in output.metadata for output in (plain, completion))
 
 
 @pytest.mark.parametrize(("close_id", "closed"), [(18, True), (77, False)])

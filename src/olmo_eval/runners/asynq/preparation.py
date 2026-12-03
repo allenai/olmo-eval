@@ -327,7 +327,7 @@ def compute_task_metrics(
     )
 
     error = budget_error
-    if undefined_primary is not None and error is None:
+    if undefined_primary is not None:
         # The task measured nothing it can report as its score. Publishing the other
         # metrics would let a summary promote one of them into the primary's place.
         others = ", ".join(
@@ -335,10 +335,11 @@ def compute_task_metrics(
             for name, by_scorer in metrics.items()
             for value in by_scorer.values()
         )
-        error = (
+        primary_error = (
             f"Primary metric {undefined_primary!r} is undefined: no output gave it anything "
             f"to measure. Other metrics: {others or 'none'}."
         )
+        error = f"{budget_error}\n{primary_error}" if budget_error else primary_error
         metrics = {}
 
     return TaskResult(

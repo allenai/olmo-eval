@@ -379,7 +379,10 @@ class SGLangProvider(InferenceProvider):
             }
         prompt = self._format_prompt(request)
         # The generation starts inside a trace the prompt opened, with no opening tag.
-        recorded = {PROMPT_OPENS_THINK_KEY: True} if prompt_opens_think(prompt) else {}
+        opens_think = prompt_opens_think(prompt)
+        recorded = (
+            {PROMPT_OPENS_THINK_KEY: opens_think} if opens_think or request.record_thinking else {}
+        )
         if self._add_bos_token is False:
             ids = self.get_tokenizer().encode(prompt, add_special_tokens=False)
             return {"input_ids": ids}, recorded

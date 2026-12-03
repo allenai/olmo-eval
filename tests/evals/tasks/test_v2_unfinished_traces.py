@@ -254,7 +254,8 @@ class TestWMDP:
         assert (metrics["accuracy"], metrics["no_answer_rate"]) == (1.0, 0.5)
 
     @pytest.mark.anyio
-    async def test_no_answered_question_is_an_error_not_a_promoted_metric(self):
+    @pytest.mark.parametrize("over_budget", [False, True])
+    async def test_no_answered_question_is_an_error_not_a_promoted_metric(self, over_budget):
         """With accuracy undefined, no other metric may stand in as the task's score."""
         from olmo_eval.runners.asynq.preparation import compute_task_metrics
         from olmo_eval.runners.processing.utils import get_primary_metric
@@ -270,15 +271,16 @@ class TestWMDP:
             spec="wmdp:mcq:v2",
             task=task,
             scored_responses=scored,
-            failed_instances={},
-            total_instances=1,
+            failed_instances={1: "generation timed out"} if over_budget else {},
+            total_instances=2 if over_budget else 1,
             duration_seconds=1.0,
         )
 
         assert result.metrics == {}
         assert "Primary metric 'accuracy' is undefined" in result.error
         assert "no_answer_rate=1" in result.error
-        assert result.failure_budget_exceeded is False
+        assert result.failure_budget_exceeded is over_budget
+        assert ("above the failure budget" in result.error) is over_budget
         assert get_primary_metric(result.metrics, result.primary_metric) is None
         # The outputs are still saved for inspection.
         assert result.predictions

@@ -62,6 +62,7 @@ def trace_state(
     metadata: Mapping[str, Any] | None = None,
     *,
     prefilled: bool | None = None,
+    require_record: bool = False,
 ) -> TraceState:
     """Say whether the reasoning trace in ``text`` finished, from tags and evidence.
 
@@ -72,8 +73,9 @@ def trace_state(
     - ``prefilled`` given: True means it did, so the text is an unclosed trace; False
       means it did not, so the text is an answer.
     - ``prefilled`` left as None: the provider's record in ``metadata`` decides. Without
-      ``PROMPT_OPENS_THINK_KEY`` the text is an answer, as it always was. With it set
-      to True, ``THINK_CLOSED_KEY`` gives the state, and its absence is ``unknown``.
+      ``PROMPT_OPENS_THINK_KEY`` the text is an answer unless ``require_record`` is set,
+      in which case the state is ``unknown``. With the prompt key set to True,
+      ``THINK_CLOSED_KEY`` gives the state, and its absence is ``unknown``.
       With it set to None (the provider could not tell what the prompt ends with), the
       state is ``unknown``.
 
@@ -90,7 +92,9 @@ def trace_state(
     if prefilled is not None:
         return "unclosed" if prefilled else "closed"
     recorded = metadata or {}
-    if PROMPT_OPENS_THINK_KEY not in recorded or recorded[PROMPT_OPENS_THINK_KEY] is False:
+    if PROMPT_OPENS_THINK_KEY not in recorded:
+        return "unknown" if require_record else "closed"
+    if recorded[PROMPT_OPENS_THINK_KEY] is False:
         return "closed"
     if recorded[PROMPT_OPENS_THINK_KEY] is None:
         return "unknown"
