@@ -16,6 +16,33 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Comparability**: which earlier results remain comparable and what replaces the old
   behavior, if anything.
 
+## 2026-11-25: Add base model safety suite variant without the \n\n stopping condition (#583)
+- **Affected**: all tasks and variants that use the safety implementation of the llm as a judge
+- **Change**: responses with only whitespace characters count as empty and score 0 instead of relying
+  on the judge's verdict
+- **Identity**: task hash does not change
+- **Comparability**: before and after are not directly comparable without checking the
+  empty statistic
+
+## 2026-11-24: RULER VT `:v3` restores the worked example (#595)
+
+- **Affected**: new specs only, `ruler_vt__{4096,...,131072}:v3`. Every existing spec,
+  including VT `:v1` and `:v2`, is unchanged.
+- **Change**: RULER's preformatted VT `input` leaves out the one-shot example that
+  upstream RULER's prompt carries (its template path includes it through `{example}`), so
+  `:v1` and `:v2` run VT zero-shot. `:v3` is `:v2` with the worked example before the
+  input. The data stores one example for every row; `:v3` re-draws its variable names and
+  value per instance, deterministically from the instance index, never equal to any
+  variable or the value of the instance itself, so a model cannot score by copying it.
+- **Identity**: new task hashes.
+- **Comparability**: scores are not comparable between `:v2` and `:v3`. `:v3` follows
+  current upstream RULER's example handling (names re-drawn per instance since
+  NVIDIA/RULER c5341b44, the value since 26ed7bab) on data from the older generator, which
+  carries one fixed example. So it is parity neither with the data as generated nor with
+  HELMET, which uses the fixed example. `:v3` can score lower than `:v2`: models often
+  answer with the example's variables, more so at long contexts. For others the example
+  fixes the answer format at short contexts.
+
 ## 2026-11-23: `unclosed_think` counts traces the chat template opened (#588)
 
 - **Affected**: the `generation_counts.unclosed_think` diagnostic of every generation
@@ -34,6 +61,19 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Comparability**: quality scores remain comparable. `unclosed_think` counts from
   before this change undercount for such models and are not recomputed; `cap_hit` is
   unaffected.
+
+## 2026-11-19: SciCode grades each substep using the code available at that step (#570)
+
+- **Affected**: all configurations of the `scicode` external evaluation.
+- **Change**: each substep used to run against the entire generated program, with all
+  supplied snippets placed first. A later error could invalidate an earlier correct
+  answer, or a later definition could make an earlier incomplete answer pass. Each test
+  now uses code through its own substep, with supplied snippets in their original positions.
+- **Identity**: the configuration hash stays the same. Use the evaluator revision or
+  the recorded rescoring revision to establish which verifier produced a score.
+- **Comparability**: both `sub_step_accuracy` and `main_problem_accuracy` can change.
+  For comparisons across the correction, rescore saved per-step programs with the
+  corrected verifier. This requires no new model inference.
 
 ## 2026-11-12: Namespaced Hugging Face dataset ids for six tasks (#558)
 
