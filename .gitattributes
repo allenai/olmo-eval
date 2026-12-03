@@ -1,0 +1,2 @@
+# Keep the pinned Lean environment files identical across platform checkouts.
+/scripts/lean/* text eol=lf
