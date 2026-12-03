@@ -713,9 +713,9 @@ class Task(ABC):
         start inside the trace, so the unterminated case is "no ``</think>``" rather
         than "``<think>`` with no ``</think>``". With ``thinking_prefilled="auto"``
         that holds for the outputs whose provider recorded such a prompt and that
-        the trace stayed open, and the others are read by their tags. When the provider
-        recorded such a prompt, or could not tell, and left no evidence of whether the
-        trace closed, ``"auto"`` raises ``ScoringIncompleteError``: scoring the text
+        the trace stayed open, and tags in the output can also settle its state.
+        When the tags and the provider's record leave the state unknown,
+        ``"auto"`` raises ``ScoringIncompleteError``: scoring the text
         would treat a possible trace as an answer, and emptying it would discard a
         possible answer. The runner records the instance as unscored.
 
@@ -751,14 +751,17 @@ class Task(ABC):
                     output.metadata["response_parsed"] = True
                 closed = "</think>" in text
                 state = trace_state(
-                    text, output.metadata, prefilled=None if prefilled == "auto" else prefilled
+                    text,
+                    output.metadata,
+                    prefilled=None if prefilled == "auto" else prefilled,
+                    require_record=prefilled == "auto",
                 )
                 if state == "unknown" and strip_unclosed:
                     raise ScoringIncompleteError(
-                        f"{self.config.name}: the prompt opened a reasoning trace, or may "
-                        "have, and the provider recorded no evidence of whether the trace "
-                        "closed (think_closed), so the text cannot be told apart from an "
-                        "unfinished trace. Use a provider that records it (inline SGLang or "
+                        f"{self.config.name}: the provider recorded no evidence that the "
+                        "prompt left reasoning closed (prompt_opens_think=false) or that "
+                        "the generation closed it (think_closed). Use a provider that "
+                        "records it (inline SGLang or "
                         "vLLM, or a vLLM server that returns token ids or logprobs), or a "
                         "spec without thinking_prefilled=auto."
                     )

@@ -691,6 +691,7 @@ class TestThinkingPrefilled:
             ["cut off mid-trace", "plain answer", "reasoning</think>4", "<think>cut off"]
         )
         response.outputs[0].metadata.update(prompt_opens_think=True, think_closed=False)
+        response.outputs[1].metadata["prompt_opens_think"] = False
         response.outputs[2].metadata.update(prompt_opens_think=True, think_closed=True)
 
         task.strip_thinking_traces([response])
@@ -721,7 +722,7 @@ class TestThinkingPrefilled:
 
     @pytest.mark.parametrize(
         "record",
-        [{"prompt_opens_think": True}, {"prompt_opens_think": None}],
+        [{}, {"prompt_opens_think": True}, {"prompt_opens_think": None}],
     )
     def test_auto_does_not_score_an_output_without_evidence(self, record):
         """Neither an answer nor an unfinished trace: the instance is left unscored."""
