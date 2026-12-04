@@ -4,6 +4,8 @@ import base64
 import shlex
 from pathlib import Path
 
+from .image import SWEREX_DEPENDENCY_PINS
+
 
 def server_command(executable: str, token: str, port: int, *, install_pipx: bool = False) -> str:
     """Preserve the server interpreter and shell environment while installing its adapter."""
@@ -22,8 +24,9 @@ def server_command(executable: str, token: str, port: int, *, install_pipx: bool
             "python3 -m pip install pipx && python3 -m pipx ensurepath && " if install_pipx else ""
         )
         pipx = "python3 -m pipx" if install_pipx else "pipx"
+        pins = shlex.join(SWEREX_DEPENDENCY_PINS)
         fallback = (
-            setup + f"{pipx} install swe-rex && "
+            setup + f"{pipx} install swe-rex && {pipx} inject swe-rex {pins} && "
             f'original="$({pipx} environment --value PIPX_BIN_DIR)/swerex-remote"'
         )
     return (
