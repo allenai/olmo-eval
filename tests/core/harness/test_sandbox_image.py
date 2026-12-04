@@ -18,6 +18,7 @@ class TestDockerfile:
         assert dockerfile.startswith("FROM base:1\n")
         assert "apt-get install" in dockerfile
         assert 'ENV PATH="/root/venv/bin:$PATH"' in dockerfile
+        assert "--no-cache-dir swe-rex 'opentelemetry-api<1.46'\n" in dockerfile
         assert "RUN echo extra" in dockerfile
 
     def test_pristine_build_leaves_the_base_environment_alone(self) -> None:
@@ -28,7 +29,8 @@ class TestDockerfile:
         assert "ENV PATH" not in dockerfile
         assert "ENV VIRTUAL_ENV" not in dockerfile
         assert (
-            "pip install --python /opt/swerex/venv/bin/python --no-cache-dir swe-rex" in dockerfile
+            "pip install --python /opt/swerex/venv/bin/python --no-cache-dir "
+            "swe-rex 'opentelemetry-api<1.46'" in dockerfile
         )
         assert (
             "ln -sf /opt/swerex/venv/bin/swerex-remote /usr/local/bin/swerex-remote" in dockerfile
