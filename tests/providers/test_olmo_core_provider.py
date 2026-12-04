@@ -1068,6 +1068,21 @@ class TestDocumentLayoutDetection:
         assert preprocessing.uses_per_image_layout(
             self._info({}, {"bidirectional_image_attention": False})
         )
+        # Explicit splice_before_embedding_norm takes precedence over key-presence fallback.
+        assert not preprocessing.uses_splice_before_embedding_norm(legacy_doc)
+        assert preprocessing.uses_splice_before_embedding_norm(v8_doc)
+        assert not preprocessing.uses_splice_before_embedding_norm(
+            self._info(
+                {},
+                {
+                    "bidirectional_image_attention": True,
+                    "splice_before_embedding_norm": False,
+                },
+            )
+        )
+        assert preprocessing.uses_splice_before_embedding_norm(
+            self._info({}, {"splice_before_embedding_norm": True})
+        )
 
 
 class TestVLMPreNormSpliceAndImageSpans:
@@ -1112,6 +1127,29 @@ class TestVLMPreNormSpliceAndImageSpans:
         h, _ = provider._embed_with_images(ids, [([0, 1, 2], torch.zeros(1), pool, 1)])
         expected = norm(weight[ids] * 2.0).clone()
         expected[0, 1] = expected[0, 1] + features[0, 0]
+        assert torch.allclose(h, expected, atol=1e-6)
+
+        # Explicit splice_before_embedding_norm overrides per_image_layout, and avoids calling a
+        # mismatched model.embed_and_splice (e.g. a pre-field v8 checkpoint loaded with default
+        # cfg.splice_before_embedding_norm=False).
+        calls: list[str] = []
+        provider.per_image_layout = True
+        provider.splice_before_embedding_norm = True
+        provider.model.cfg = SimpleNamespace(splice_before_embedding_norm=False)
+        provider.model.embed_and_splice = lambda *_a, **_kw: calls.append("called")
+        h, _ = provider._embed_with_images(ids, [([0, 1, 2], torch.zeros(1), pool, 1)])
+        assert calls == []
+        expected_pre = weight[ids].clone()
+        expected_pre[0, 1] = expected_pre[0, 1] + features[0, 0]
+        expected_pre = norm(expected_pre * 2.0)
+        assert torch.allclose(h, expected_pre, atol=1e-6)
+
+        # New per-image-layout checkpoint with splice_before_embedding_norm=False splices post-norm
+        # and delegates to embed_and_splice when model.cfg agrees.
+        provider.splice_before_embedding_norm = False
+        provider.model.embed_and_splice = lambda *_a, **_kw: (calls.append("called"), expected)[1]
+        h, _ = provider._embed_with_images(ids, [([0, 1, 2], torch.zeros(1), pool, 1)])
+        assert calls == ["called"]
         assert torch.allclose(h, expected, atol=1e-6)
 
     def test_multi_image_or_mask_isolates_distinct_images(self) -> None:

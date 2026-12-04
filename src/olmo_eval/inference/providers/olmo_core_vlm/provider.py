@@ -191,6 +191,9 @@ class OlmoCoreVLMProvider(InferenceProvider):
                 self.checkpoint_info, prompt_format
             )
         self.per_image_layout = preprocessing.uses_per_image_layout(self.checkpoint_info)
+        self.splice_before_embedding_norm = preprocessing.uses_splice_before_embedding_norm(
+            self.checkpoint_info
+        )
         bf16_checkpoint = preprocessing.trains_in_bfloat16(self.checkpoint_info)
         if dtype == "auto":
             dtype = "bfloat16" if bf16_checkpoint else "float32"
@@ -610,9 +613,8 @@ class OlmoCoreVLMProvider(InferenceProvider):
     ) -> tuple[torch.Tensor, bool]:
         """Embed ``ids`` and splice image features in the order the checkpoint trained with.
 
-        Per-image-layout checkpoints splice before ``embed_scale`` and ``embedding_norm``,
-        through ``MultimodalLM.embed_and_splice`` when the installed OLMo-core has it. Earlier
-        checkpoints splice after the scale and norm.
+        Delegates to ``MultimodalLM.embed_and_splice`` when the installed OLMo-core provides it
+        and its ``cfg.splice_before_embedding_norm`` matches the checkpoint's splice order.
         """
         import torch
 
@@ -628,15 +630,19 @@ class OlmoCoreVLMProvider(InferenceProvider):
                 h[row, is_patch] = h[row, is_patch] + features.to(h.dtype)
             return h
 
-        if not self.per_image_layout:
-            return add_image_features(self._embed(ids)), any_images
-
+        splice_before_norm = getattr(self, "splice_before_embedding_norm", self.per_image_layout)
         embed_and_splice = getattr(self.model, "embed_and_splice", None)
         if callable(embed_and_splice):
-            all_features = (
-                torch.cat([feats for _, feats in row_features], dim=0) if any_images else None
-            )
-            return embed_and_splice(ids, all_features), any_images
+            model_cfg = getattr(self.model, "cfg", None)
+            model_splice = getattr(model_cfg, "splice_before_embedding_norm", True)
+            if model_splice == splice_before_norm:
+                all_features = (
+                    torch.cat([feats for _, feats in row_features], dim=0) if any_images else None
+                )
+                return embed_and_splice(ids, all_features), any_images
+
+        if not splice_before_norm:
+            return add_image_features(self._embed(ids)), any_images
 
         h = add_image_features(self._embed_raw(ids))
         if self.model.lm.embed_scale is not None:
