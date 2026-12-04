@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, ClassVar, Literal
 
@@ -12,11 +12,18 @@ class BatchStrategy(StrEnum):
 
     BATCHED = "batched"  # Process in chunks with continuous dispatch
     STREAMING = "streaming"  # Stream items directly to provider
+    AUTO = "auto"  # Streaming on vllm_server, batched on every other provider
 
 
 # Default values
 DEFAULT_CHUNK_SIZE = 64
 DEFAULT_CHUNK_TIMEOUT = 5.0
+# Requests a vllm_server worker keeps in flight when ``auto`` picks streaming and no limit
+# is set. In the H293 runs, generation ran 1.8-3.3x faster at 256 than at the old 32 on
+# workloads with many requests, from 0.6B to 32B and on H100 and B300. The provider's HTTP
+# clients hold at most 100 connections, so at most 100 of these reach the server at once,
+# in those runs as now; 128, 256 and 512 ran equally fast, and 64 was slower.
+AUTO_STREAMING_MAX_IN_FLIGHT = 256
 
 
 @dataclass(frozen=True)
@@ -34,6 +41,10 @@ class BatchConfig:
     _SEQUENTIAL_ONLY: ClassVar[frozenset[str]] = frozenset(
         {"sglang", "vllm", "hf", "olmo_core", "olmo_core_vlm"}
     )
+
+    # Providers ``auto`` streams to. Others keep batched: in-process engines need it, and
+    # API providers keep their own request limits.
+    _AUTO_STREAMING: ClassVar[frozenset[str]] = frozenset({"vllm_server"})
 
     strategy: BatchStrategy = BatchStrategy.BATCHED
     chunk_size: int | Literal["auto"] = "auto"
@@ -62,11 +73,29 @@ class BatchConfig:
         Raises:
             ValueError: If the batching strategy is not supported by the provider.
         """
-        if provider_kind in self._SEQUENTIAL_ONLY and self.strategy != BatchStrategy.BATCHED:
+        if provider_kind in self._SEQUENTIAL_ONLY and self.strategy == BatchStrategy.STREAMING:
             raise ValueError(
                 f"Provider '{provider_kind}' only supports batched processing. "
                 f"Use vllm_server for streaming."
             )
+
+    def resolve(
+        self, provider_kind: str, max_concurrency: int | None
+    ) -> tuple[BatchConfig, int | None]:
+        """The strategy and request limit a worker runs with on ``provider_kind``.
+
+        An ``auto`` config streams on vllm_server, with ``AUTO_STREAMING_MAX_IN_FLIGHT``
+        requests in flight unless ``max_concurrency`` sets a limit. It is batched on every
+        other provider, and wherever a chunk size or batch sequence budget is set, since
+        only batches use them. Any other config, and ``max_concurrency``, pass through.
+        """
+        if self.strategy != BatchStrategy.AUTO:
+            return self, max_concurrency
+        sized = self.chunk_size != "auto" or self.max_batch_sequences is not None
+        if provider_kind not in self._AUTO_STREAMING or sized:
+            return replace(self, strategy=BatchStrategy.BATCHED), max_concurrency
+        limit = max_concurrency if max_concurrency is not None else AUTO_STREAMING_MAX_IN_FLIGHT
+        return replace(self, strategy=BatchStrategy.STREAMING), limit
 
     @classmethod
     def dispatches_per_request(cls, provider_kind: str) -> bool:
@@ -109,3 +138,8 @@ class BatchConfig:
     def streaming(cls) -> BatchConfig:
         """Create streaming config (items sent directly to provider)."""
         return cls(strategy=BatchStrategy.STREAMING)
+
+    @classmethod
+    def auto(cls) -> BatchConfig:
+        """Create a config that picks its strategy by provider; see :meth:`resolve`."""
+        return cls(strategy=BatchStrategy.AUTO)
