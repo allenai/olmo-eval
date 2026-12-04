@@ -322,6 +322,7 @@ config = HarnessConfig(
 | `scaffold` | `str \| None` | `None` | Execution scaffold (e.g., `openai_agents`) |
 | `max_turns` | `int \| None` | `None` | Max turns for multi-turn execution |
 | `max_concurrency` | `int \| None` | `None` | Concurrent executions |
+| `loglikelihood_concurrency` | `int \| None` | `None` (`64` in the `default` preset) | Most loglikelihood requests a worker keeps in flight, below the overall limit. Applies to providers that send requests one at a time (`vllm_server`, `litellm`); in-process engines ignore it |
 | `scoring_concurrency` | `int \| None` | `None` | Max concurrent scoring operations |
 | `sandboxes` | `tuple[SandboxConfig, ...]` | `()` | Sandbox configurations for isolated tool execution |
 | `scaffold_kwargs` | `dict[str, Any]` | `{}` | Scaffold-specific options (e.g., `enable_compaction`) |
