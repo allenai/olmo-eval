@@ -889,6 +889,7 @@ class TestVLMContextAndCrops:
         provider.device = torch.device("cpu")
         provider.max_crops = 24
         provider.max_multi_image_crops = 8
+        provider.per_image_layout = True
 
         image = SimpleNamespace(mode="RGB")
         provider._preprocess_images((image,))
@@ -1054,6 +1055,138 @@ class TestDocumentLayoutDetection:
         assert not preprocessing.dataset_tokenizer_json_split(self._info({"dataset": {}}))
         assert not preprocessing.dataset_tokenizer_json_split(self._info({}))
 
+    def test_bidirectional_image_attention_follows_checkpoint_and_layout(self) -> None:
+        from olmo_eval.inference.providers.olmo_core_vlm import preprocessing
+
+        legacy_doc = self._info({}, {})
+        v8_doc = self._info({}, {"bidirectional_image_attention": True})
+        assert preprocessing.uses_bidirectional_image_attention(legacy_doc, "chat")
+        assert not preprocessing.uses_bidirectional_image_attention(legacy_doc, "document")
+        assert preprocessing.uses_bidirectional_image_attention(v8_doc, "document")
+        assert not preprocessing.uses_per_image_layout(legacy_doc)
+        assert preprocessing.uses_per_image_layout(v8_doc)
+        assert preprocessing.uses_per_image_layout(
+            self._info({}, {"bidirectional_image_attention": False})
+        )
+
+
+class TestVLMPreNormSpliceAndImageSpans:
+    """Splice order and image spans follow the layout the checkpoint trained with."""
+
+    @pytest.fixture(autouse=True)
+    def _torch(self):
+        self.torch = pytest.importorskip("torch")
+
+    def test_splice_order_follows_checkpoint_layout(self) -> None:
+        from olmo_eval.inference.providers.olmo_core_vlm.provider import OlmoCoreVLMProvider
+
+        torch = self.torch
+        norm = torch.nn.RMSNorm(4, eps=1e-6)
+        weight = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.5, 0.5, 0.5, 0.5], [0.0, 2.0, 0.0, 0.0]])
+        features = torch.tensor([[[10.0, 0.0, 0.0, 0.0]]])  # (1, 1, 4)
+
+        provider = OlmoCoreVLMProvider.__new__(OlmoCoreVLMProvider)
+        provider.device = torch.device("cpu")
+        provider.image_patch_token_id = 1
+        provider.per_image_layout = True
+        provider.model = SimpleNamespace(
+            lm=SimpleNamespace(
+                embeddings=SimpleNamespace(weight=weight, padding_idx=None),
+                embed_scale=2.0,
+                embedding_norm=norm,
+            ),
+            _encode_images=lambda img, pool: features,
+        )
+
+        ids = torch.tensor([[0, 1, 2]])
+        pool = torch.tensor([[[0, 1]]])
+        h, any_images = provider._embed_with_images(ids, [([0, 1, 2], torch.zeros(1), pool, 1)])
+        assert any_images
+        expected = weight[ids].clone()
+        expected[0, 1] = expected[0, 1] + features[0, 0]
+        expected = norm(expected * 2.0)
+        assert torch.allclose(h, expected, atol=1e-6)
+
+        # Earlier checkpoints add image features after the scale and norm.
+        provider.per_image_layout = False
+        h, _ = provider._embed_with_images(ids, [([0, 1, 2], torch.zeros(1), pool, 1)])
+        expected = norm(weight[ids] * 2.0).clone()
+        expected[0, 1] = expected[0, 1] + features[0, 0]
+        assert torch.allclose(h, expected, atol=1e-6)
+
+    def test_multi_image_or_mask_isolates_distinct_images(self) -> None:
+        from olmo_eval.inference.providers.olmo_core_vlm.provider import OlmoCoreVLMProvider
+
+        torch = self.torch
+        provider = OlmoCoreVLMProvider.__new__(OlmoCoreVLMProvider)
+        provider.device = torch.device("cpu")
+        provider.image_structural_token_ids = (10, 11)
+        provider.per_image_layout = True
+        # text(0), img1(10,11), text(1), img2(10,11), text(2)
+        ids = torch.tensor([[0, 10, 11, 1, 10, 11, 2]])
+        span_ids = provider._image_span_ids(ids)
+        assert span_ids.tolist() == [[0, 1, 1, 0, 2, 2, 0]]
+        or_mask = provider._or_mask_from_span_ids(span_ids)[0, 0]
+        assert bool(or_mask[1, 2]) and bool(or_mask[2, 1])  # within image 1
+        assert bool(or_mask[4, 5]) and bool(or_mask[5, 4])  # within image 2
+        assert not bool(or_mask[1, 4]) and not bool(or_mask[4, 1])  # no cross-image leak
+        assert not bool(or_mask[0, 1]) and not bool(or_mask[3, 4])  # text stays causal
+
+        # Earlier checkpoints trained with all image tokens of a prompt attending to each other.
+        provider.per_image_layout = False
+        span_ids = provider._image_span_ids(ids)
+        assert span_ids.tolist() == [[0, 1, 1, 0, 1, 1, 0]]
+        or_mask = provider._or_mask_from_span_ids(span_ids)[0, 0]
+        assert bool(or_mask[1, 4]) and bool(or_mask[4, 1])
+        assert not bool(or_mask[0, 1]) and not bool(or_mask[3, 4])
+
+    def test_adjacent_images_split_on_low_res_im_start(self) -> None:
+        from olmo_eval.inference.providers.olmo_core_vlm.provider import OlmoCoreVLMProvider
+
+        torch = self.torch
+        provider = OlmoCoreVLMProvider.__new__(OlmoCoreVLMProvider)
+        provider.device = torch.device("cpu")
+        # 10=<im_start>, 11=<im_end>, 12=<im_patch>, 13=<im_col>, 14=<low_res_im_start>
+        provider.image_structural_token_ids = (10, 11, 12, 13, 14)
+        provider.low_res_im_start_id = 14
+        provider.per_image_layout = True
+        # Two complete Molmo2 image blocks placed back-to-back with no text separator:
+        # img1 = [14, 12, 11, 10, 12, 13, 11], img2 = [14, 12, 11, 10, 12, 13, 11].
+        # <im_start> (10) inside each image MUST NOT split low-res from high-res, while
+        # <low_res_im_start> (14) at the start of img2 MUST start span 2.
+        img = [14, 12, 11, 10, 12, 13, 11]
+        ids = torch.tensor([[2, *img, *img, 5]])
+        span_ids = provider._image_span_ids(ids)
+        assert span_ids.tolist() == [[0, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 0]]
+        or_mask = provider._or_mask_from_span_ids(span_ids)[0, 0]
+        assert bool(or_mask[1, 7]) and bool(or_mask[7, 1])  # low-res <-> high-res within img1
+        assert bool(or_mask[8, 14]) and bool(or_mask[14, 8])  # low-res <-> high-res within img2
+        assert not bool(or_mask[7, 8]) and not bool(or_mask[8, 7])  # zero leak img1 <-> img2
+
+    def test_rgba_and_palette_transparency_composite_onto_white(self) -> None:
+        from PIL import Image
+
+        from olmo_eval.inference.providers.olmo_core_vlm.provider import OlmoCoreVLMProvider
+
+        # Transparent black pixel (0, 0, 0, 0) + opaque black pixel (0, 0, 0, 255).
+        rgba = Image.new("RGBA", (2, 1), (0, 0, 0, 0))
+        rgba.putpixel((1, 0), (0, 0, 0, 255))
+        rgb = OlmoCoreVLMProvider._to_rgb_white_bg(rgba)
+        assert rgb.mode == "RGB"
+        assert rgb.getpixel((0, 0)) == (255, 255, 255)
+        assert rgb.getpixel((1, 0)) == (0, 0, 0)
+
+        # Palette PNG with transparency index 0.
+        pal = Image.new("P", (2, 1))
+        pal.putpalette([0, 0, 0, 200, 10, 20] + [0] * (768 - 6))
+        pal.putpixel((0, 0), 0)
+        pal.putpixel((1, 0), 1)
+        pal.info["transparency"] = 0
+        pal_rgb = OlmoCoreVLMProvider._to_rgb_white_bg(pal)
+        assert pal_rgb.mode == "RGB"
+        assert pal_rgb.getpixel((0, 0)) == (255, 255, 255)
+        assert pal_rgb.getpixel((1, 0)) == (200, 10, 20)
+
 
 class TestDocumentPrompt:
     """Document prompts are [EOS] + image tokens + plain text turns, no chat template."""
@@ -1088,6 +1221,29 @@ class TestDocumentPrompt:
         token_ids, images, pooling = provider._encode_request(request)
         assert token_ids == [2, 10, 11]
         assert images is None and pooling is None
+
+    def test_multi_image_document_layout_inserts_image_headers(self, monkeypatch) -> None:
+        from PIL import Image
+
+        provider = self._provider()
+        provider.tokenizer.vocab["Image 1"] = [71]
+        provider.tokenizer.vocab["Image 2"] = [72]
+        monkeypatch.setattr(
+            provider,
+            "_preprocess_images",
+            lambda imgs: ("img_t", "pool_t", [[90, 91] for _ in imgs]),
+        )
+        img = Image.new("RGB", (4, 4))
+
+        # Single image: no "Image 1" prefix, matching OLMo-core `_multi_image_prefix_ids`.
+        single_req = LMRequest(request_type=RequestType.CHAT, prompt="Prompt", images=(img,))
+        single_ids, _, _ = provider._encode_request(single_req)
+        assert single_ids == [2, 90, 91, 10, 11]
+
+        # Multi-image: prepend "Image 1", "Image 2" before each image block.
+        multi_req = LMRequest(request_type=RequestType.CHAT, prompt="Prompt", images=(img, img))
+        multi_ids, _, _ = provider._encode_request(multi_req)
+        assert multi_ids == [2, 71, 90, 91, 72, 90, 91, 10, 11]
 
 
 class _CausalSumLm:
@@ -1132,6 +1288,7 @@ class TestUncachedBatchedDecode:
         provider._first_extra_token_id = 32
         provider.stop_token_ids = frozenset({2})
         provider.image_patch_token_id = 31
+        provider.per_image_layout = False
         return provider
 
     def test_batch_matches_single_rows(self) -> None:
@@ -1549,6 +1706,16 @@ class TestCachedDecodeState:
         step = module._apply_scalable_softmax(q[:, 5:6], None)
         assert torch.allclose(step[0], full[0, 5:6])  # sixth visible token
         assert torch.allclose(step[1], q[1, 5:6] / q[1, 3:4] * full[1, 3:4])  # fourth
+
+        # Bidirectional image span during prefill lifts every span token to span-end length.
+        module.kv_cache_manager._position_mirror = 0
+        ones = torch.ones(2, 5, 2, 3)
+        # Row 0 (pad=0): image span at [1..3] -> visible [1, 4, 4, 4, 5]
+        # Row 1 (pad=2): real tokens at [2..4], image span at [2..3] -> visible [1, 1, 2, 2, 3]
+        span = torch.tensor([[0, 1, 1, 1, 0], [0, 0, 1, 1, 0]])
+        out = module._apply_scalable_softmax(ones, None, image_span_ids=span)
+        assert torch.allclose(out[0, :, 0, 0], torch.tensor([1.0, 4.0, 4.0, 4.0, 5.0]).log() * 0.5)
+        assert torch.allclose(out[1, 2:, 0, 0], torch.tensor([2.0, 2.0, 3.0]).log() * 0.5)
 
     def _running_sum_modules(self):
         """A toy recurrent mixer (a running sum of a projection) and two cached versions of it:

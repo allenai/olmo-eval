@@ -103,7 +103,10 @@ class _PreparedBatch:
     """``(B, S, d)`` prompt embeddings with image features spliced in."""
 
     or_mask: torch.Tensor | None
-    """``(B, 1, S, S)`` bidirectional image-token allow-mask, or ``None``."""
+    """``(B, 1, S, S)`` per-image bidirectional allow-mask, or ``None``."""
+
+    image_span_ids: torch.Tensor | None
+    """``(B, S)`` contiguous per-image span IDs (0 for text/pad), or ``None``."""
 
     position_ids: torch.Tensor
     """``(B, S)`` per-row RoPE positions (pad slots clamped to 0)."""
@@ -184,7 +187,10 @@ class OlmoCoreVLMProvider(InferenceProvider):
             prompt_format = "document" if document else "chat"
         self.prompt_format = prompt_format
         if bidirectional_image_attention is None:
-            bidirectional_image_attention = prompt_format == "chat"
+            bidirectional_image_attention = preprocessing.uses_bidirectional_image_attention(
+                self.checkpoint_info, prompt_format
+            )
+        self.per_image_layout = preprocessing.uses_per_image_layout(self.checkpoint_info)
         bf16_checkpoint = preprocessing.trains_in_bfloat16(self.checkpoint_info)
         if dtype == "auto":
             dtype = "bfloat16" if bf16_checkpoint else "float32"
@@ -317,6 +323,7 @@ class OlmoCoreVLMProvider(InferenceProvider):
             )
         by_name = dict(zip(preprocessing.IMAGE_SPECIAL_TOKENS, ids, strict=True))
         self.image_patch_token_id = by_name["<im_patch>"]
+        self.low_res_im_start_id = by_name["<low_res_im_start>"]
         self.image_structural_token_ids = tuple(ids)
 
         placeholder = self.tokenizer.convert_tokens_to_ids(preprocessing.IMAGE_PLACEHOLDER_TOKEN)
@@ -392,6 +399,24 @@ class OlmoCoreVLMProvider(InferenceProvider):
             )
         return self.tokenizer.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
 
+    @staticmethod
+    def _to_rgb_white_bg(image: Any) -> Any:
+        """Convert PIL image to RGB, compositing any alpha channel onto a white canvas.
+
+        Matches ``olmo_core.nn.vision.molmo2_image_processor.to_rgb_white_bg`` so transparent
+        PNGs (charts, diagrams, dark line art) are flattened onto white instead of black.
+        """
+        mode = getattr(image, "mode", None)
+        if mode is None or mode == "RGB":
+            return image
+        if mode in ("RGBA", "LA") or (mode == "P" and "transparency" in getattr(image, "info", {})):
+            from PIL import Image
+
+            rgba = image.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            return Image.alpha_composite(bg, rgba).convert("RGB")
+        return image.convert("RGB")
+
     def _preprocess_images(
         self, images: tuple[Any, ...]
     ) -> tuple[torch.Tensor, torch.Tensor, list[list[int]]]:
@@ -417,7 +442,10 @@ class OlmoCoreVLMProvider(InferenceProvider):
         # mm_olmo crops every image of a multi-image prompt to a smaller budget.
         max_crops = self.max_crops if len(images) <= 1 else self.max_multi_image_crops
         for image in images:
-            if hasattr(image, "mode") and image.mode != "RGB":
+            # Earlier checkpoints trained on a plain RGB conversion, which drops the alpha channel.
+            if self.per_image_layout:
+                image = self._to_rgb_white_bg(image)
+            elif hasattr(image, "mode") and image.mode != "RGB":
                 image = image.convert("RGB")
             crops, pooling, grid = preprocess_image_molmo2(
                 image,
@@ -464,7 +492,16 @@ class OlmoCoreVLMProvider(InferenceProvider):
             image_tensor, pooling_tensor, token_sequences = self._preprocess_images(images)
 
         if getattr(self, "prompt_format", "chat") == "document":
-            image_ids = [token for image_tokens in token_sequences for token in image_tokens]
+            # Mirror OLMo-core's `_multi_image_prefix_ids`: prepend `"Image {i + 1}"` before
+            # each image block when there is more than one image (nothing for single-image).
+            image_ids: list[int] = []
+            multi = len(token_sequences) > 1
+            for image_index, image_tokens in enumerate(token_sequences):
+                if multi:
+                    image_ids.extend(
+                        self.tokenizer.encode(f"Image {image_index + 1}", add_special_tokens=False)
+                    )
+                image_ids.extend(image_tokens)
             return self._document_ids(request, image_ids), image_tensor, pooling_tensor
 
         text = self._chat_text(request, len(images))
@@ -517,16 +554,8 @@ class OlmoCoreVLMProvider(InferenceProvider):
             )
         return contextlib.nullcontext()
 
-    def _embed(self, token_ids: torch.Tensor) -> torch.Tensor:
-        """LM token embeddings with the model's configured scale/norm applied.
-
-        Mirrors ``MultimodalLM.forward``'s embedding stage so image features can be
-        spliced in once at prefill and cheap per-token embeddings can be appended
-        during decode. Checkpoints trained with extra vocab keep the image
-        special-token rows in a second ``extra_weight`` parameter, so those IDs are
-        looked up in their own table rather than materializing a concatenated copy
-        of the full embedding matrix.
-        """
+    def _embed_raw(self, token_ids: torch.Tensor) -> torch.Tensor:
+        """Raw LM token embeddings before image splicing, ``embed_scale``, or ``embedding_norm``."""
         import torch
         import torch.nn.functional as F
 
@@ -534,22 +563,140 @@ class OlmoCoreVLMProvider(InferenceProvider):
         embeddings = lm.embeddings
         extra = getattr(embeddings, "extra_weight", None)
         if extra is None:
-            h = F.embedding(token_ids, embeddings.weight, padding_idx=embeddings.padding_idx)
-        else:
-            base_size = embeddings.weight.shape[0]
-            is_extra = token_ids >= base_size
-            h = F.embedding(
-                torch.where(is_extra, token_ids.new_zeros(()), token_ids),
-                embeddings.weight,
-                padding_idx=embeddings.padding_idx,
-            )
-            if bool(is_extra.any()):
-                h[is_extra] = F.embedding(token_ids[is_extra] - base_size, extra)
-        if lm.embed_scale is not None:
-            h = h * lm.embed_scale
-        if lm.embedding_norm is not None:
-            h = lm.embedding_norm(h)
+            return F.embedding(token_ids, embeddings.weight, padding_idx=embeddings.padding_idx)
+        base_size = embeddings.weight.shape[0]
+        is_extra = token_ids >= base_size
+        h = F.embedding(
+            torch.where(is_extra, token_ids.new_zeros(()), token_ids),
+            embeddings.weight,
+            padding_idx=embeddings.padding_idx,
+        )
+        if bool(is_extra.any()):
+            h[is_extra] = F.embedding(token_ids[is_extra] - base_size, extra)
         return h
+
+    def _embed(self, token_ids: torch.Tensor) -> torch.Tensor:
+        """LM token embeddings with the model's configured scale and norm applied."""
+        h = self._embed_raw(token_ids)
+        if self.model.lm.embed_scale is not None:
+            h = h * self.model.lm.embed_scale
+        if self.model.lm.embedding_norm is not None:
+            h = self.model.lm.embedding_norm(h)
+        return h
+
+    def _encode_prompt_features(
+        self, ids: torch.Tensor, entries: list[tuple[list[int], Any, Any, int]]
+    ) -> list[tuple[int, torch.Tensor]]:
+        """Encode each row's images once and verify per-row ``<im_patch>`` counts."""
+        row_features: list[tuple[int, torch.Tensor]] = []
+        for row, (_, image_tensor, pooling_tensor, _) in enumerate(entries):
+            if image_tensor is None:
+                continue
+            assert pooling_tensor is not None
+            features = self.model._encode_images(image_tensor, pooling_tensor)  # (1, P, d)
+            valid_rows = (pooling_tensor >= 0).any(dim=-1)
+            features = features[valid_rows]  # (P_valid, d)
+            n_patches = int((ids[row] == self.image_patch_token_id).sum())
+            if n_patches != features.shape[0]:
+                raise ValueError(
+                    f"Number of <im_patch> tokens ({n_patches}) does not match the number of "
+                    f"pooled image features ({features.shape[0]})"
+                )
+            row_features.append((row, features))
+        return row_features
+
+    def _embed_with_images(
+        self, ids: torch.Tensor, entries: list[tuple[list[int], Any, Any, int]]
+    ) -> tuple[torch.Tensor, bool]:
+        """Embed ``ids`` and splice image features in the order the checkpoint trained with.
+
+        Per-image-layout checkpoints splice before ``embed_scale`` and ``embedding_norm``,
+        through ``MultimodalLM.embed_and_splice`` when the installed OLMo-core has it. Earlier
+        checkpoints splice after the scale and norm.
+        """
+        import torch
+
+        row_features = self._encode_prompt_features(ids, entries)
+        any_images = bool(row_features)
+
+        def add_image_features(h: torch.Tensor) -> torch.Tensor:
+            if not any_images:
+                return h
+            h = h.clone()
+            for row, features in row_features:
+                is_patch = ids[row] == self.image_patch_token_id
+                h[row, is_patch] = h[row, is_patch] + features.to(h.dtype)
+            return h
+
+        if not self.per_image_layout:
+            return add_image_features(self._embed(ids)), any_images
+
+        embed_and_splice = getattr(self.model, "embed_and_splice", None)
+        if callable(embed_and_splice):
+            all_features = (
+                torch.cat([feats for _, feats in row_features], dim=0) if any_images else None
+            )
+            return embed_and_splice(ids, all_features), any_images
+
+        h = add_image_features(self._embed_raw(ids))
+        if self.model.lm.embed_scale is not None:
+            h = h * self.model.lm.embed_scale
+        if self.model.lm.embedding_norm is not None:
+            h = self.model.lm.embedding_norm(h)
+        return h, any_images
+
+    def _image_span_ids(self, ids: torch.Tensor) -> torch.Tensor:
+        """Assign contiguous 1-based span IDs to each image run per row (0 for text/pad).
+
+        Starts a new span both on text→image transitions and on every ``<low_res_im_start>``
+        boundary so even back-to-back images without intervening text never merge into one
+        bidirectional span or inflate SSMax visible lengths. Checkpoints from before the
+        per-image layout trained with all image tokens of a prompt attending to each other, so
+        for them every image token gets span 1.
+        """
+        import torch
+        import torch.nn.functional as F
+
+        structural = torch.tensor(
+            self.image_structural_token_ids, dtype=torch.long, device=self.device
+        )
+        is_image = torch.isin(ids, structural)  # pad_id is never a structural token
+        if not self.per_image_layout:
+            return is_image.long()
+        starts = is_image & ~F.pad(is_image[:, :-1], (1, 0), value=False)
+        low_res_start_id = getattr(self, "low_res_im_start_id", None)
+        if low_res_start_id is not None:
+            starts = starts | (ids == low_res_start_id)
+        return torch.where(is_image, starts.cumsum(dim=1), 0)
+
+    @staticmethod
+    def _or_mask_from_span_ids(span_ids: torch.Tensor) -> torch.Tensor:
+        """Per-image bidirectional allow-mask ``(B, 1, S, S)`` with zero cross-image leak."""
+        return (
+            (span_ids[:, :, None] > 0) & (span_ids[:, :, None] == span_ids[:, None, :])
+        ).unsqueeze(1)
+
+    def _lm_accepts_image_span_ids(self) -> bool:
+        """Whether to pass ``image_span_ids`` to ``self.model.lm`` for SSMax span scaling."""
+        if not self.per_image_layout:
+            return False
+        cached: bool | None = getattr(self, "_cached_accepts_image_span_ids", None)
+        if cached is not None:
+            return cached
+
+        import inspect
+
+        accepts = False
+        blocks = getattr(self.model.lm, "blocks", None)
+        if blocks is not None:
+            for block in blocks.values():
+                attn = getattr(block, "attention", None)
+                fn = getattr(attn, "_apply_scalable_softmax", None)
+                if fn is not None and "image_span_ids" in inspect.signature(fn).parameters:
+                    accepts = True
+                    break
+        self._cached_accepts_image_span_ids = accepts
+        return accepts
 
     def _prefill(
         self,
@@ -559,49 +706,30 @@ class OlmoCoreVLMProvider(InferenceProvider):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Build prompt embeddings with image features spliced in.
 
-        :returns: ``(input_ids (1, S), embeddings (1, S, d), is_image (S,) or None)``.
+        :returns: ``(input_ids (1, S), embeddings (1, S, d), image_span_ids (1, S) or None)``.
         """
         import torch
 
         ids = torch.tensor([token_ids], dtype=torch.long, device=self.device)
-        h = self._embed(ids)
-
-        if image_tensor is not None:
-            assert pooling_tensor is not None
-            features = self.model._encode_images(image_tensor, pooling_tensor)  # (1, P, d)
-            valid_rows = (pooling_tensor >= 0).any(dim=-1)
-            features = features[valid_rows]  # (P_valid, d)
-            is_patch = ids[0] == self.image_patch_token_id
-            n_patches = int(is_patch.sum())
-            if n_patches != features.shape[0]:
-                raise ValueError(
-                    f"Number of <im_patch> tokens ({n_patches}) does not match the number of "
-                    f"pooled image features ({features.shape[0]})"
-                )
-            h = h.clone()
-            h[0, is_patch] = h[0, is_patch] + features.to(h.dtype)
-
-        is_image = None
-        if self.bidirectional_image_attention and image_tensor is not None:
-            import torch
-
-            structural = torch.tensor(
-                self.image_structural_token_ids, dtype=torch.long, device=self.device
-            )
-            is_image = torch.isin(ids[0], structural)
-        return ids, h, is_image
+        h, any_images = self._embed_with_images(ids, [(token_ids, image_tensor, pooling_tensor, 0)])
+        image_span_ids = (
+            self._image_span_ids(ids) if self.bidirectional_image_attention and any_images else None
+        )
+        return ids, h, image_span_ids
 
     def _step_logits(
         self,
         ids: torch.Tensor,
         h: torch.Tensor,
-        is_image: torch.Tensor | None,
+        image_span_ids: torch.Tensor | None,
     ) -> torch.Tensor:
         """One full LM forward over the current sequence; returns last-position logits."""
-        or_mask = None
-        if is_image is not None:
-            or_mask = (is_image[None, :, None] & is_image[None, None, :]).unsqueeze(1)
-        logits = self.model.lm(ids, input_embeddings=h, or_mask=or_mask, logits_to_keep=1)
+        lm_kwargs: dict[str, Any] = {}
+        if image_span_ids is not None:
+            lm_kwargs["or_mask"] = self._or_mask_from_span_ids(image_span_ids)
+            if self._lm_accepts_image_span_ids():
+                lm_kwargs["image_span_ids"] = image_span_ids
+        logits = self.model.lm(ids, input_embeddings=h, logits_to_keep=1, **lm_kwargs)
         return logits[:, -1, :].float()
 
     def _select_tokens(self, logits: torch.Tensor, params: SamplingParams) -> list[int]:
@@ -654,16 +782,13 @@ class OlmoCoreVLMProvider(InferenceProvider):
             leftpad[row] = pad
             ids[row, pad:] = torch.tensor(token_ids, dtype=torch.long, device=self.device)
 
-        h = self._embed(ids).clone()
-        any_images = self._splice_image_features(ids, h, entries)
+        h, any_images = self._embed_with_images(ids, entries)
 
         or_mask = None
+        image_span_ids = None
         if self.bidirectional_image_attention and any_images:
-            structural = torch.tensor(
-                self.image_structural_token_ids, dtype=torch.long, device=self.device
-            )
-            is_image = torch.isin(ids, structural)  # pad_id is never a structural token
-            or_mask = (is_image[:, :, None] & is_image[:, None, :]).unsqueeze(1)
+            image_span_ids = self._image_span_ids(ids)
+            or_mask = self._or_mask_from_span_ids(image_span_ids)
 
         position_ids = (
             torch.arange(seq_len, device=self.device)[None, :] - leftpad[:, None].to(torch.long)
@@ -673,38 +798,11 @@ class OlmoCoreVLMProvider(InferenceProvider):
             ids=ids,
             embeddings=h,
             or_mask=or_mask,
+            image_span_ids=image_span_ids,
             position_ids=position_ids,
             leftpad=leftpad,
             budgets=budgets,
         )
-
-    def _splice_image_features(
-        self, ids: torch.Tensor, h: torch.Tensor, entries: list[tuple[list[int], Any, Any, int]]
-    ) -> bool:
-        """Add each row's pooled image features onto its ``<im_patch>`` embeddings in place.
-
-        The vision tower runs once per request, so features match single-request
-        processing exactly.
-
-        :returns: Whether any row has images.
-        """
-        any_images = False
-        for row, (_, image_tensor, pooling_tensor, _) in enumerate(entries):
-            if image_tensor is None:
-                continue
-            any_images = True
-            features = self.model._encode_images(image_tensor, pooling_tensor)  # (1, P, d)
-            valid_rows = (pooling_tensor >= 0).any(dim=-1)
-            features = features[valid_rows]  # (P_valid, d)
-            is_patch = ids[row] == self.image_patch_token_id
-            n_patches = int(is_patch.sum())
-            if n_patches != features.shape[0]:
-                raise ValueError(
-                    f"Number of <im_patch> tokens ({n_patches}) does not match the number of "
-                    f"pooled image features ({features.shape[0]})"
-                )
-            h[row, is_patch] = h[row, is_patch] + features.to(h.dtype)
-        return any_images
 
     def _decode_batch_uncached(
         self, entries: list[tuple[list[int], Any, Any, int]], params: SamplingParams
@@ -734,8 +832,8 @@ class OlmoCoreVLMProvider(InferenceProvider):
         ids = torch.full((len(entries), width), pad_id, dtype=torch.long, device=self.device)
         for row, (token_ids, _, _, _) in enumerate(entries):
             ids[row, : lens[row]] = torch.tensor(token_ids, dtype=torch.long, device=self.device)
-        h = self._embed(ids).clone()
-        self._splice_image_features(ids, h, entries)
+        h, _ = self._embed_with_images(ids, entries)
+        h = h.clone()
 
         generated: list[list[int]] = [[] for _ in entries]
         active = list(range(len(entries)))
@@ -809,6 +907,9 @@ class OlmoCoreVLMProvider(InferenceProvider):
         # step's seq_len of 1, so pass tables covering every decode position.
         pos_sin, pos_cos = cache.rope_buffers(self.model, seq_len + max_budget)
         try:
+            prefill_kwargs: dict[str, Any] = {}
+            if batch.image_span_ids is not None and self._lm_accepts_image_span_ids():
+                prefill_kwargs["image_span_ids"] = batch.image_span_ids
             logits = self.model.lm(
                 batch.ids,
                 input_embeddings=batch.embeddings,
@@ -817,6 +918,7 @@ class OlmoCoreVLMProvider(InferenceProvider):
                 pos_sin=pos_sin,
                 pos_cos=pos_cos,
                 logits_to_keep=1,
+                **prefill_kwargs,
             )
             logits = logits[:, -1, :].float()
             for step in range(max_budget):
@@ -850,7 +952,7 @@ class OlmoCoreVLMProvider(InferenceProvider):
         self,
         ids: torch.Tensor,
         h: torch.Tensor,
-        is_image: torch.Tensor | None,
+        image_span_ids: torch.Tensor | None,
         params: SamplingParams,
     ) -> list[int]:
         """Autoregressive decode re-running the LM over the full sequence per step."""
@@ -858,7 +960,7 @@ class OlmoCoreVLMProvider(InferenceProvider):
 
         generated: list[int] = []
         for _ in range(params.max_tokens):
-            logits = self._step_logits(ids, h, is_image)
+            logits = self._step_logits(ids, h, image_span_ids)
             next_id = self._select_tokens(logits, params)[0]
             generated.append(next_id)
             if next_id in self.stop_token_ids:
@@ -866,9 +968,10 @@ class OlmoCoreVLMProvider(InferenceProvider):
             next_tensor = torch.tensor([[next_id]], dtype=torch.long, device=self.device)
             ids = torch.cat([ids, next_tensor], dim=1)
             h = torch.cat([h, self._embed(next_tensor)], dim=1)
-            if is_image is not None:
-                is_image = torch.cat(
-                    [is_image, torch.zeros(1, dtype=torch.bool, device=self.device)]
+            if image_span_ids is not None:
+                image_span_ids = torch.cat(
+                    [image_span_ids, torch.zeros((1, 1), dtype=torch.long, device=self.device)],
+                    dim=1,
                 )
         return generated
 
@@ -984,9 +1087,11 @@ class OlmoCoreVLMProvider(InferenceProvider):
                 # No-cache fallback: original one-request-at-a-time decoding.
                 for row, (token_ids, image_tensor, pooling_tensor, budget) in enumerate(entries):
                     request_params = dataclasses.replace(params, max_tokens=budget)
-                    ids, h, is_image = self._prefill(token_ids, image_tensor, pooling_tensor)
+                    ids, h, image_span_ids = self._prefill(token_ids, image_tensor, pooling_tensor)
                     for _ in range(params.num_samples):
-                        generated = self._decode_loop_uncached(ids, h, is_image, request_params)
+                        generated = self._decode_loop_uncached(
+                            ids, h, image_span_ids, request_params
+                        )
                         outputs[active[row]].append(self._finalize_output(generated, params))
         return outputs
 

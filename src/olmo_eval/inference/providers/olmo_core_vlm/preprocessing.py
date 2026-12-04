@@ -132,16 +132,40 @@ def uses_document_layout(info: MultimodalCheckpointInfo) -> bool:
 
     Document-layout examples (OLMo-core ``data/multimodal/document_layout.py``) carry
     no chat template: ``[EOS] + image tokens + prompt``, with the response
-    continuing after a space, and every token, image tokens included, attends
-    causally. Runs whose dataset sources say ``message_format: document`` use it,
-    as does any language model with Kimi Delta Attention blocks, whose recurrent
-    mixers cannot apply the bidirectional image mask.
+    continuing after a space. Runs whose dataset sources say ``message_format: document``
+    use it, as does any language model with Kimi Delta Attention blocks.
     """
     if info.format == "mm_olmo_dcp":
         return False
     if _contains_item(info.config.get("dataset"), "message_format", "document"):
         return True
     return _contains_class(info.model_config.get("lm"), "KimiDeltaAttentionConfig")
+
+
+def uses_bidirectional_image_attention(info: MultimodalCheckpointInfo, prompt_format: str) -> bool:
+    """Whether attention blocks should allow bidirectional attention within each image span.
+
+    Chat-layout checkpoints always train with bidirectional image attention. Earlier
+    document-layout checkpoints trained with causal image attention, while newer OLMo-core
+    checkpoints record ``bidirectional_image_attention: true`` on ``model`` when their
+    softmax-attention blocks trained with per-image bidirectional spans.
+    """
+    if prompt_format == "chat":
+        return True
+    return info.model_config.get("bidirectional_image_attention") is True
+
+
+def uses_per_image_layout(info: MultimodalCheckpointInfo) -> bool:
+    """Whether the checkpoint trained with OLMo-core's per-image input layout.
+
+    OLMo-core builds with ``MultimodalLM.embed_and_splice`` add image features to the token
+    embeddings before ``embed_scale`` and ``embedding_norm``, confine bidirectional image
+    attention to each image, and flatten transparent images onto white; they record
+    ``bidirectional_image_attention`` on ``model``. Earlier builds add image features after the
+    scale and norm, let every image token of a prompt attend to every other one, and drop the
+    alpha channel, so their checkpoints must keep that layout at evaluation.
+    """
+    return "bidirectional_image_attention" in info.model_config
 
 
 def trains_in_bfloat16(info: MultimodalCheckpointInfo) -> bool:
