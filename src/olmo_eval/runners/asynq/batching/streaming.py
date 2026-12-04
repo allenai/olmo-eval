@@ -34,13 +34,18 @@ class StreamingStrategy(BatchingStrategy):
         num_workers: int = 1,
     ) -> None:
         """Execute streaming to provider."""
+        import contextlib
         import math
 
         from olmo_eval.common.progress import ProgressLogger
-        from olmo_eval.runners.asynq.processing import process_items
+        from olmo_eval.runners.asynq.processing import loglikelihood_limit, process_items
 
         concurrency = max_concurrency or 64
         semaphore = asyncio.Semaphore(concurrency)
+        # Loglikelihood requests wait for this one before taking a slot of the overall
+        # limit, so the ones held back leave those slots to other requests.
+        limit = getattr(getattr(harness, "config", None), "loglikelihood_concurrency", None)
+        loglikelihood_semaphore = asyncio.Semaphore(limit) if limit else None
         in_flight: set[asyncio.Task[None]] = set()
         failure: BaseException | None = None
 
@@ -53,7 +58,11 @@ class StreamingStrategy(BatchingStrategy):
         )
 
         async def process_single(item: QueueItem) -> None:
-            async with semaphore:
+            gate: contextlib.AbstractAsyncContextManager[object] = contextlib.nullcontext()
+            limited = loglikelihood_limit(harness, item) is not None
+            if limited and loglikelihood_semaphore is not None:
+                gate = loglikelihood_semaphore
+            async with gate, semaphore:
                 await process_items(
                     [item],
                     harness,
