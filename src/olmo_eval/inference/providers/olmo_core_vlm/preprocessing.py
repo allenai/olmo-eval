@@ -158,14 +158,25 @@ def uses_bidirectional_image_attention(info: MultimodalCheckpointInfo, prompt_fo
 def uses_per_image_layout(info: MultimodalCheckpointInfo) -> bool:
     """Whether the checkpoint trained with OLMo-core's per-image input layout.
 
-    OLMo-core builds with ``MultimodalLM.embed_and_splice`` add image features to the token
-    embeddings before ``embed_scale`` and ``embedding_norm``, confine bidirectional image
-    attention to each image, and flatten transparent images onto white; they record
-    ``bidirectional_image_attention`` on ``model``. Earlier builds add image features after the
-    scale and norm, let every image token of a prompt attend to every other one, and drop the
-    alpha channel, so their checkpoints must keep that layout at evaluation.
+    OLMo-core builds with per-image bidirectional attention confine image attention to each image,
+    insert ``Image N`` headers for multi-image document prompts, and flatten transparent images
+    onto white; they record ``bidirectional_image_attention`` on ``model``. Earlier builds let
+    every image token of a prompt attend to every other one and drop the alpha channel, so their
+    checkpoints must keep that layout at evaluation.
     """
     return "bidirectional_image_attention" in info.model_config
+
+
+def uses_splice_before_embedding_norm(info: MultimodalCheckpointInfo) -> bool:
+    """Whether projected image features splice before ``embed_scale`` and ``embedding_norm``.
+
+    Reads ``splice_before_embedding_norm`` on ``model`` when present. Checkpoints saved before
+    that field existed fall back to :func:`uses_per_image_layout` (pre-field per-image-layout
+    builds always spliced before the norm; earlier builds spliced after it).
+    """
+    if "splice_before_embedding_norm" in info.model_config:
+        return info.model_config["splice_before_embedding_norm"] is True
+    return uses_per_image_layout(info)
 
 
 def trains_in_bfloat16(info: MultimodalCheckpointInfo) -> bool:
