@@ -131,6 +131,7 @@ class SGLangProvider(InferenceProvider):
         prompt_format: Literal["chat", "document"] = "chat",
         profile: str = "auto",
         startup_timeout: float | None = None,
+        skip_special_tokens: bool | None = None,
         **kwargs: Any,
     ) -> None:
         # The runner reads startup_timeout from the provider config to extend its wait for workers
@@ -191,6 +192,10 @@ class SGLangProvider(InferenceProvider):
         }
         logger.info("SGLang profile: %s", self.profile_report)
         self._add_bos_token = add_bos_token
+        # None keeps SGLang's default (special tokens dropped from the text). False keeps them, for a model whose
+        # reasoning tags are special tokens (Qwen4's <think> and </think>): without them the scorers cannot tell a
+        # trace from its answer.
+        self._skip_special_tokens = skip_special_tokens
         self.prompt_format = prompt_format
         self.supports_images = enable_multimodal
         sglang = import_module("sglang")
@@ -409,6 +414,11 @@ class SGLangProvider(InferenceProvider):
             "top_k": params.top_k if params.do_sample and params.top_k is not None else -1,
             "stop": list(params.stop_sequences or ()),
             "n": 1,
+            **(
+                {"skip_special_tokens": self._skip_special_tokens}
+                if getattr(self, "_skip_special_tokens", None) is not None
+                else {}
+            ),
         }
 
     def _consider_larger_batches(self, outputs: list[LMOutput], params: SamplingParams) -> None:
