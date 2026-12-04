@@ -81,7 +81,12 @@ def inference_worker(
         provider_kind = str(provider_config.kind)
         tokenizer = provider_config.tokenizer
         max_model_len = provider_config.max_model_len
-        max_concurrency = provider_config.max_concurrency or harness_config.max_concurrency
+        from olmo_eval.runners.asynq.batching import BatchConfig
+
+        # Picked before the provider starts: an ``auto`` strategy also sets its request limit.
+        batch_config, max_concurrency = (harness_config.batching or BatchConfig()).resolve(
+            provider_kind, provider_config.max_concurrency or harness_config.max_concurrency
+        )
         provider_kwargs = dict(provider_config.kwargs) if provider_config.kwargs else {}
 
         load_format = provider_kwargs.get("load_format")
@@ -165,10 +170,8 @@ def inference_worker(
             if harness_config.scaffold:
                 asyncio.run(harness.scaffold.initialize(harness_config))
 
-            # Get batching strategy from config
-            from olmo_eval.runners.asynq.batching import BatchConfig, get_strategy
+            from olmo_eval.runners.asynq.batching import get_strategy
 
-            batch_config = harness_config.batching or BatchConfig()
             batch_config.validate_for_provider(provider_kind)
             max_batch_sequences = batch_config.max_batch_sequences
             if batch_config.chunk_size == "auto":
