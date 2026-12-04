@@ -30,6 +30,49 @@ class MeanScorerMetric(Metric):
 
 
 @dataclass(frozen=True)
+class EmptyOutputRateMetric(Metric):
+    """Fraction of responses whose primary output is empty or whitespace-only."""
+
+    scorer: Scorer  # type: ignore[misc]
+    name: str = "empty_output_rate"
+
+    def compute_instance(self, response: Response) -> float | None:
+        if not response.outputs:
+            return 1.0
+        return 0.0 if (response.outputs[0].text or "").strip() else 1.0
+
+    def compute(self, responses: Sequence[Response]) -> float:
+        if not responses:
+            return 0.0
+        return sum(self.compute_instance(r) or 0.0 for r in responses) / len(responses)
+
+    def supports_pairwise_scorer_fallback(self) -> bool:
+        return False
+
+
+@dataclass(frozen=True)
+class AnswerValidityMetric(Metric):
+    """Mean of ``output.metadata['answer_format_correct']`` across scored responses."""
+
+    scorer: Scorer  # type: ignore[misc]
+    name: str = "answer_valid_rate"
+
+    def compute_instance(self, response: Response) -> float | None:
+        for output in response.outputs:
+            val = (output.metadata or {}).get("answer_format_correct")
+            if isinstance(val, (int, float)):
+                return float(val)
+        return None
+
+    def compute(self, responses: Sequence[Response]) -> float:
+        vals = [v for r in responses if (v := self.compute_instance(r)) is not None]
+        return sum(vals) / len(vals) if vals else 0.0
+
+    def supports_pairwise_scorer_fallback(self) -> bool:
+        return False
+
+
+@dataclass(frozen=True)
 class ChartQaSubsetMetric(Metric):
     """ChartQA metric over all / human / augmented examples.
 

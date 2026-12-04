@@ -36,6 +36,7 @@ from olmo_eval.common.types import Instance, Response
 # Generic (not single-image-QA-specific) data utilities.
 from olmo_eval.evals.vision.data.images import capped_image_list
 from olmo_eval.evals.vision.tasks.base import VisionTask
+from olmo_eval.evals.vision.tasks.image_qa import AnswerValidityMetric, EmptyOutputRateMetric
 
 __all__ = [
     "MultiImageCategoryMetric",
@@ -173,4 +174,6 @@ def multi_image_mc_metrics(
             MultiImageCategoryMetric(name=category, scorer=scorer, field=field, category=category)
             for category in categories
         ),
+        AnswerValidityMetric(scorer=scorer),
+        EmptyOutputRateMetric(scorer=scorer),
     )

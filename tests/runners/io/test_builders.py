@@ -4,7 +4,7 @@ import math
 
 from olmo_eval.common.metrics import LogprobPerTokenMCAccuracyMetric
 from olmo_eval.common.types import Instance, LMOutput, LMRequest, RequestType, Response
-from olmo_eval.runners.io.builders import build_predictions
+from olmo_eval.runners.io.builders import build_predictions, build_requests_from_responses
 
 
 def test_build_predictions_includes_scoring_errors() -> None:
@@ -231,3 +231,23 @@ def test_build_predictions_includes_answer_format_correct() -> None:
     output = build_predictions([response])[0]["model_output"][0]
 
     assert output["answer_format_correct"] == 0.5
+
+
+def test_builders_preserve_immutable_doc_ids_when_earlier_instances_fail() -> None:
+    responses = [
+        Response(
+            instance=Instance(question=f"Q{orig_idx}", gold_answer="A"),
+            request=LMRequest(request_type=RequestType.CHAT, prompt=f"Q{orig_idx}"),
+            outputs=[LMOutput(text="A")],
+            doc_id=orig_idx,
+        )
+        for orig_idx in (0, 2, 5)
+    ]
+
+    preds = build_predictions(responses)
+    reqs = build_requests_from_responses(responses, "mmiu")
+
+    assert [p["doc_id"] for p in preds] == [0, 2, 5]
+    assert [p["native_id"] for p in preds] == ["doc_0", "doc_2", "doc_5"]
+    assert [r["doc_id"] for r in reqs] == [0, 2, 5]
+    assert [r["native_id"] for r in reqs] == ["doc_0", "doc_2", "doc_5"]

@@ -19,7 +19,9 @@ from dataclasses import dataclass
 from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.types import Instance, LMOutput
 from olmo_eval.evals.vision.scoring.common import response_text
-from olmo_eval.evals.vision.scoring.multiple_choice import parse_multi_choice_response
+from olmo_eval.evals.vision.scoring.multiple_choice import (
+    parse_multi_choice_response_with_status,
+)
 
 
 def strip_multi_image_response(prediction: str) -> str:
@@ -41,6 +43,21 @@ def strip_multi_image_response(prediction: str) -> str:
     return pred
 
 
+def _score_multi_image_mc(
+    target: str,
+    prediction: str,
+    options: list[str],
+    stable_id: str | None = None,
+) -> tuple[float, str, bool]:
+    pred = strip_multi_image_response(prediction)
+    all_choices = list(string.ascii_uppercase[: len(options)])
+    index2ans = {choice: opt.strip() for choice, opt in zip(all_choices, options, strict=True)}
+    parsed_pred, valid = parse_multi_choice_response_with_status(
+        pred, all_choices, index2ans, stable_id=stable_id
+    )
+    return float(bool(parsed_pred) and target == parsed_pred), parsed_pred, valid
+
+
 def multi_image_mc_score(
     target: str,
     prediction: str,
@@ -52,11 +69,7 @@ def multi_image_mc_score(
     ``target`` is the gold option letter (may fall outside ``options`` — MMIU has
     gold answers not listed among the options, which then simply score 0).
     """
-    pred = strip_multi_image_response(prediction)
-    all_choices = list(string.ascii_uppercase[: len(options)])
-    index2ans = {choice: opt.strip() for choice, opt in zip(all_choices, options, strict=True)}
-    parsed_pred = parse_multi_choice_response(pred, all_choices, index2ans, stable_id=stable_id)
-    return float(target == parsed_pred)
+    return _score_multi_image_mc(target, prediction, options, stable_id=stable_id)[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,9 +80,14 @@ class MultiImageMcScorer(Scorer):
 
     def score(self, instance: Instance, output: LMOutput) -> float:
         meta = instance.metadata
-        return multi_image_mc_score(
+        score, parsed_pred, valid = _score_multi_image_mc(
             meta["answer"],
             response_text(output),
             list(meta.get("options") or []),
             stable_id=str(meta.get("example_id", "")),
         )
+        if output.metadata is None:
+            output.metadata = {}
+        output.metadata["answer_format_correct"] = 1.0 if valid else 0.0
+        output.extracted_answer = parsed_pred or None
+        return score
