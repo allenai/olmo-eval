@@ -6,6 +6,8 @@ from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from olmo_eval_api.services.derive import metric_name
+
 SCALE_TOLERANCE = 1e-6
 
 
@@ -13,9 +15,15 @@ def now_utc() -> datetime:
     return datetime.now(UTC)
 
 
-def detect_scale(mean: float, score: float) -> float | None:
+def detect_scale(
+    mean: float, score: float, task_name: str = "", metric_key: str | None = None
+) -> float | None:
     """1 or 100 when ``score`` equals ``mean`` on that scale, else None."""
-    for scale in (1.0, 100.0):
+    # Both scales fit a zero mean. The Omniscience Index reports 100 times the signed grades' mean.
+    name = metric_name(metric_key or "")
+    is_index = task_name.partition(":")[0] == "omniscience" and name.endswith("__omniscience_index")
+    scales = (100.0, 1.0) if is_index else (1.0, 100.0)
+    for scale in scales:
         if abs(mean * scale - score) <= SCALE_TOLERANCE + SCALE_TOLERANCE * abs(score):
             return scale
     return None

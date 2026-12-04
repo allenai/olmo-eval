@@ -893,7 +893,12 @@ class VectorStats:
     score_bytes: bytes | None
 
 
-def vector_stats(rows: Sequence[Sequence[Any]], score: float | None) -> VectorStats:
+def vector_stats(
+    rows: Sequence[Sequence[Any]],
+    score: float | None,
+    task_name: str = "",
+    metric_key: str | None = None,
+) -> VectorStats:
     """Steps 2, 3 and the vector of step 7 of spec 2.5, from (key_hash, primary_score) rows.
 
     CPU-bound for large task results, so finalize_task_result runs it in a worker thread.
@@ -907,7 +912,7 @@ def vector_stats(rows: Sequence[Sequence[Any]], score: float | None) -> VectorSt
         if score is None:
             score, is_mean = mean, True
         else:
-            found = detect_scale(mean, score)
+            found = detect_scale(mean, score, task_name, metric_key)
             if found is not None:
                 is_mean, scale = True, found
     # 3. Standard error of the mean on the corpus scale.
@@ -950,7 +955,7 @@ async def finalize_task_result(
             select(irc.key_hash, irc.primary_score).where(irc.task_result_id == tid)
         )
     ).all()
-    stats = await asyncio.to_thread(vector_stats, rows, tr.score)
+    stats = await asyncio.to_thread(vector_stats, rows, tr.score, tr.task_name, tr.primary_metric)
     del rows
     tr.instances_stored = stats.n_rows
     tr.score = stats.score
