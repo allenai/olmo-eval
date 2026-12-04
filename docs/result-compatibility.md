@@ -16,7 +16,7 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Comparability**: which earlier results remain comparable and what replaces the old
   behavior, if anything.
 
-## 2026-12-04: vLLM server loglikelihood requests ask for top-1 prompt logprobs
+## 2026-12-04: vLLM server loglikelihood requests ask for top-1 prompt logprobs (#627)
 
 - **Affected**: every loglikelihood (ranked-classification) task run on the `vllm_server`
   provider without an explicit `provider.kwargs.prompt_logprobs`.
