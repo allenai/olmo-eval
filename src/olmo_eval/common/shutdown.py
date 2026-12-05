@@ -7,6 +7,7 @@ that its results arrived during shutdown and must not be kept as final.
 
 from __future__ import annotations
 
+import contextlib
 import multiprocessing
 import os
 import sys
@@ -15,10 +16,13 @@ import time
 
 _requested = threading.Event()
 
-# How long a run that has ended may take to exit. Exiting joins every non-daemon thread
-# and child process; one that never ends (a provider worker or engine stuck in startup)
-# would otherwise keep the process, and the Beaker job holding its GPUs, alive forever.
+# How long a failed process may take to exit. Exiting joins every non-daemon thread and
+# child process; one that never ends (a provider worker or engine stuck in startup) would
+# otherwise keep the process, and the Beaker job holding its GPUs, alive forever.
 EXIT_GRACE_SECONDS = 120.0
+# How long the report of what blocked the exit may take before the exit is forced anyway
+# (writing to a full stdout or stderr pipe blocks).
+EXIT_REPORT_SECONDS = 10.0
 
 
 class Terminated(BaseException):
@@ -37,7 +41,7 @@ def shutdown_requested() -> bool:
     return _requested.is_set()
 
 
-def exit_blockers() -> list[str]:
+def exit_blockers() -> tuple[list[str], list[multiprocessing.process.BaseProcess]]:
     """Threads and child processes that Python waits for before the process can exit."""
     current = threading.current_thread()
     blockers = [
@@ -47,40 +51,45 @@ def exit_blockers() -> list[str]:
     ]
     try:
         children = multiprocessing.active_children()
-    except Exception:  # noqa: BLE001 - reporting only; the exit must not depend on it
+    except Exception:  # noqa: BLE001 - the exit must not depend on finding them
         children = []
     blockers += [f"process {p.name!r} (pid {p.pid})" for p in children]
-    return blockers
+    return blockers, children
 
 
-def force_exit_after(code: int, grace: float = EXIT_GRACE_SECONDS) -> None:
+def force_exit_after(code: int, grace: float | None = None) -> None:
     """Make sure the process exits with `code`, even if a thread or child blocks the exit.
 
-    Call it just before raising SystemExit(code). A daemon thread waits `grace` seconds;
-    if the interpreter is then still shutting down, it reports what the exit is waiting
-    for, kills the child processes left (they would otherwise keep running, holding their
-    GPUs), and ends the process with os._exit(code). A process that exits normally never
-    gets there, and neither does a caller that catches the SystemExit (a test invoking
-    the command in-process): its main thread is still running, so nothing is forced.
+    Call it only where the process ends, with the code it is exiting with (the console
+    script, olmo_eval.cli.entrypoint), so a caller that runs a command in-process never
+    arms it. After `grace` seconds (EXIT_GRACE_SECONDS by default) a daemon thread kills
+    the child processes left (they would otherwise keep running, holding their GPUs),
+    reports what the exit was waiting for, and ends the process with os._exit(code). The
+    report can block on a full pipe, so a second thread ends the process
+    EXIT_REPORT_SECONDS later regardless. A process that exits in time never gets there.
     """
+    grace = EXIT_GRACE_SECONDS if grace is None else grace
+
+    def hard_exit() -> None:
+        time.sleep(grace + EXIT_REPORT_SECONDS)
+        os._exit(code)
 
     def watchdog() -> None:
         time.sleep(grace)
-        # Python stops the main thread before it joins the other threads and children.
-        if threading.main_thread().is_alive():
-            return
         try:
-            blockers = ", ".join(exit_blockers()) or "nothing found"
+            blockers, children = exit_blockers()
+            for child in children:
+                with contextlib.suppress(Exception):  # already gone; keep going
+                    child.kill()
+            # Everything below may block on a full pipe; hard_exit ends the process anyway.
             sys.stdout.flush()
-            print(
+            message = (
                 f"Process still alive {grace:.0f}s after exit {code}; forcing it. "
-                f"Waiting on: {blockers}",
-                file=sys.stderr,
-                flush=True,
+                f"Waiting on: {', '.join(blockers) or 'nothing found'}\n"
             )
-            for child in multiprocessing.active_children():
-                child.kill()
+            os.write(sys.stderr.fileno(), message.encode())
         finally:
             os._exit(code)
 
+    threading.Thread(target=hard_exit, name="exit-deadline", daemon=True).start()
     threading.Thread(target=watchdog, name="exit-watchdog", daemon=True).start()
