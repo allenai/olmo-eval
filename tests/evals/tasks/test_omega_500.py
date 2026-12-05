@@ -8,7 +8,7 @@ from unittest import mock
 
 import pytest
 
-from olmo_eval.common.types import Instance, LMOutput, MetricName, RequestType
+from olmo_eval.common.types import Instance, LMOutput, MetricName, RequestType, Response
 from olmo_eval.evals.tasks import omega_500
 from olmo_eval.evals.tasks.common import get_task
 from olmo_eval.evals.tasks.omega_500 import _FLEX, _STRICT
@@ -16,6 +16,56 @@ from olmo_eval.evals.tasks.omega_500 import _FLEX, _STRICT
 
 def _make_instance(gold: str) -> Instance:
     return Instance(question="q", gold_answer=gold, metadata={"id": "test"})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("task_name", ["omega_500:hillclimb", "omega_500_out"])
+async def test_versioned_final_boxes(task_name: str) -> None:
+    phrase = r"Therefore, the final answer is \boxed"
+    fraction = r"\frac{1}{2}"
+    cases = [
+        (phrase + "{42}. Correction: " + phrase + "{41}.", "41", "41", 1.0, 1.0),
+        (phrase + "{42}. Correction: " + phrase + "{41}.", "42", "41", 0.0, 0.0),
+        (phrase + "{\n" + fraction + "\n}.", fraction, fraction, 1.0, 1.0),
+        (phrase + r"{\left\{x\right.}.", r"\left\{x\right.", r"\left\{x\right.", 1.0, 1.0),
+        (phrase + r"{41}. A different example is \boxed{0}.", "41", "41", 1.0, 1.0),
+        (phrase + "{41}. " + phrase + "{", "41", "41", 1.0, 1.0),
+        ("The answer is: 41.", "41", "41", 1.0, 1.0),
+        ("41", "41", "41", 0.0, 1.0),
+    ]
+    task = get_task(task_name + ":v2:t10_32k")
+    responses = []
+    for text, gold, *_ in cases:
+        instance = _make_instance(gold)
+        responses.append(Response(instance, task.format_request(instance), [LMOutput(text)]))
+    await task.score_responses(responses)
+    for response, (_, _, extracted, strict, flex) in zip(responses, cases, strict=True):
+        assert response.outputs[0].extracted_answer == extracted
+        assert response.scores["exact_match"] == strict
+        assert response.scores["exact_match_flex"] == flex
+
+    original = get_task(task_name + ":t10_32k")
+    assert original.extract_answer(LMOutput(cases[0][0])) != "41"
+
+
+@pytest.mark.anyio
+async def test_v2_saves_corrected_answer_with_flex_metric_only() -> None:
+    spec = "omega_500:hillclimb:v2"
+    flex = next(
+        metric for metric in get_task(spec).config.metrics if metric.name == "exact_match_flex"
+    )
+    task = get_task(spec, config_overrides={"metrics": (flex,), "primary_metric": flex})
+    instance = _make_instance("41")
+    text = (
+        r"Therefore, the final answer is \boxed{42}. "
+        r"Correction: Therefore, the final answer is \boxed{41}."
+    )
+    response = Response(instance, task.format_request(instance), [LMOutput(text)])
+
+    await task.score_responses([response])
+
+    assert response.scores == {"exact_match_flex": 1.0}
+    assert response.outputs[0].extracted_answer == "41"
 
 
 class TestOmega500Task(unittest.TestCase):
