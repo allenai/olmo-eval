@@ -34,8 +34,10 @@ logger = get_logger(__name__)
 # upward from it instead. Each run draws a random block of ports below the ephemeral range
 # (choose_vllm_port_base), and each worker in it scans from its own offset in that block,
 # so the workers of a run, which start together, never probe the same port. Two runs that
-# share a network namespace draw the same block 1 time in 15; they clash only if their
-# engines also start at the same moment, and the failed run exits and is retried.
+# share a network namespace (not on Beaker, where each job has its own) draw the same block
+# 1 time in 15, and if they start together they are then likely to clash: with tensor
+# parallelism vLLM picks the port seconds before it binds it. The failed run exits and is
+# retried.
 VLLM_PORT_LOW = 20000
 VLLM_PORT_HIGH = 32000  # below Linux's ephemeral range (32768-60999)
 VLLM_PORTS_PER_GPU = 100

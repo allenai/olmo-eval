@@ -124,11 +124,15 @@ def test_a_stuck_child_process_cannot_keep_the_process_alive(tmp_path) -> None:
 def test_a_blocked_report_cannot_keep_the_process_alive(tmp_path) -> None:
     script = tmp_path / "script.py"
     script.write_text(textwrap.dedent(_FULL_STDERR))
+    start = time.monotonic()
     proc = subprocess.Popen(
         [sys.executable, str(script)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
     )
     try:
         assert proc.wait(timeout=60) == 5  # stderr is never read while it runs
+        # Grace 0.5 s + report 1.0 s: the deadline thread ended it, not the watchdog,
+        # whose report blocked on the full pipe (its own exit would come at 0.5 s).
+        assert time.monotonic() - start >= 1.5
     finally:
         proc.kill()
         proc.stderr.close()
