@@ -194,7 +194,15 @@ class RulerTask(Task):
         # already includes the benchmark's exact prompt plus answer prefix.
         question = doc.get("input")
         prepend_text = ""
-        if not isinstance(question, str) or not question:
+        has_input = isinstance(question, str) and bool(question)
+        example_mode = self.example_mode
+        if example_mode is not None and not has_input:
+            # The template path would fill its {example} with the stored example as is.
+            raise ValueError(
+                f"{self.config.name}: row {doc.get('index', index)} has no preformatted input "
+                "to put the worked example before"
+            )
+        if not has_input:
             # Format the question using the user template
             if self._templates is None:
                 raise RuntimeError("Templates not loaded. Call _load_data() first.")
@@ -203,16 +211,24 @@ class RulerTask(Task):
             # Add system template as prepend text for non-chat format
             if not self.ruler_config.get("use_chat_template", False):
                 prepend_text = self._templates["system"].format(**context_fields)
-        elif self.prepends_example and (example := str(doc.get("example") or "").strip()):
+        elif example_mode is not None:
             # The preformatted input leaves out the worked example the data row carries
             # (VT's one-shot demonstration); the template path above already includes it.
-            # As upstream RULER does, each instance gets its own variable names and value
-            # (`:v3`); `:v3_fixed` keeps the data's one example, as an ablation.
-            if self.config.task_settings.get("prepend_example") == "random":
+            # Each instance gets its own variable names and value, none of them in its input.
+            # A row without one fails: sending the bare input would score :v2 as :v3.
+            example = str(doc.get("example") or "").strip()
+            if not example:
+                raise ValueError(
+                    f"{self.config.name}: row {doc.get('index', index)} has no worked example "
+                    "to prepend"
+                )
+            # `:v3_fixed` keeps the data's one example as it is, for an ablation.
+            if example_mode == "random":
+                answers = [str(a) for a in (doc.get("outputs") or doc.get("answer") or [])]
                 example = randomize_vt_example(
                     example,
                     seed=doc.get("index", index),
-                    avoid_names=[str(a) for a in (doc.get("outputs") or doc.get("answer") or [])],
+                    avoid_names=[*answers, *re.findall(r"\bVAR ([A-Z]+)\b", question)],
                     avoid_value=str(doc.get("query", "")),
                 )
             question = example + "\n\n" + question
@@ -287,14 +303,20 @@ class RulerTask(Task):
         return bool((self.config.task_settings or {}).get("closed_book"))
 
     @property
-    def prepends_example(self) -> bool:
-        """Whether the data row's worked ``example`` precedes the preformatted input (VT's ``:v3``).
+    def example_mode(self) -> str | None:
+        """How the data row's worked ``example`` precedes the preformatted input (VT's ``:v3``).
 
         RULER's released ``input`` for VT omits the one-shot example, so models below ~1B
-        often answer in the wrong format (numbers, prose) instead of naming variables. The
-        example's names and value are re-drawn per instance (see randomize_vt_example).
+        often answer in the wrong format (numbers, prose) instead of naming variables.
+        ``None`` leaves it out; ``"random"`` prepends it with its names and value re-drawn
+        per instance (see randomize_vt_example); ``"fixed"`` prepends the data's one example
+        as it is (``:v3_fixed``, an ablation). Any other value raises ``ValueError``
+        rather than run without the example.
         """
-        return bool((self.config.task_settings or {}).get("prepend_example"))
+        mode = (self.config.task_settings or {}).get("prepend_example")
+        if mode not in (None, "random", "fixed"):
+            raise ValueError(f"{self.config.name}: unknown prepend_example {mode!r}")
+        return mode
 
     @property
     def cuts_answer(self) -> bool:
@@ -399,33 +421,43 @@ def randomize_vt_example(
     avoid_value: str = "",
     name_len: int | None = None,
 ) -> str:
-    """Give a VT worked example new variable names and a new value, as upstream RULER does.
+    """Give a VT worked example new variable names and a new value, drawn per instance.
 
-    Upstream (NVIDIA/RULER ``randomize_icl``, since c5341b44) re-draws each example
-    variable as random uppercase letters of the same length, and the assigned value as a
-    random 5-digit number, so every instance carries its own example. The released data
-    stores one example for every row; this re-draws it deterministically from ``seed``
-    (the instance index), keeping its chain and wording. New names and value never equal
-    the instance's own answers or value. An example in an unexpected shape is returned
-    unchanged. ``name_len`` gives the new names that many letters instead of the old length.
+    The released data stores one example for every row. This re-draws it deterministically
+    from ``seed`` (the instance index), keeping its chain and wording: each variable becomes
+    random uppercase letters of the same length and the assigned value a random 5-digit
+    number, so nothing in the example is constant across instances and a model cannot
+    score by copying it. New names never equal ``avoid_names`` (the caller passes every
+    variable of the instance) or ``VAR``, and the new value never equals ``avoid_value``.
+    An example in an unexpected shape raises ``ValueError``: returning it unchanged would
+    give every instance the same example. ``name_len`` gives the new names that many
+    letters instead of the old length (the VT prompt ablations).
+
+    This follows current upstream RULER (``randomize_icl``): names re-drawn per instance
+    since NVIDIA/RULER c5341b44, and the value since 26ed7bab, whose generator writes 12345
+    into the example for ``randomize_icl`` to replace. It is not parity with the released
+    data, which predates both and carries one fixed example (value 64886), nor with HELMET,
+    which uses that fixed example. Upstream does not check the new names and value against
+    the instance's own; this does.
     """
     head, sep, tail = example.rpartition("they are:")
     names = tail.split()
     value = re.search(r"VAR [A-Z]+ = (\d+)", head)
     if not sep or not names or value is None or not all(n.isalpha() and n.isupper() for n in names):
-        return example
+        raise ValueError(f"not a RULER VT worked example: {example[:200]!r}")
     rng = random.Random(f"ruler-vt-example-{seed}")
-    taken = {*names, *avoid_names}
+    taken = {*names, *avoid_names, "VAR"}  # a name "VAR" would garble the chain
     new_names = {}
     for name in names:
-        k = name_len or len(name)
-        while (new := "".join(rng.choices(string.ascii_uppercase, k=k))) in taken:
+        while (new := "".join(rng.choices(string.ascii_uppercase, k=name_len or len(name)))) in taken:
             pass
         taken.add(new)
         new_names[name] = new
     while (new_value := str(rng.randint(10000, 99999))) in (value.group(1), avoid_value):
         pass
-    pattern = re.compile(r"\b(" + "|".join(map(re.escape, new_names)) + r"|" + value.group(1) + r")\b")
+    pattern = re.compile(
+        r"\b(" + "|".join(map(re.escape, new_names)) + r"|" + value.group(1) + r")\b"
+    )
     return pattern.sub(lambda m: new_names.get(m.group(1), new_value), example)
 
 

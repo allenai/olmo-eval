@@ -45,17 +45,56 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
   its first token. For tokenizers that add nothing (OLMo, Qwen), earlier results scored
   every document after an EOS.
 
-## 2026-11-16: RULER VT `:v3` re-draws its worked example per instance
+## 2026-11-24: RULER VT `:v3` restores the worked example (#595)
 
-- **Affected**: `ruler_vt__{4096,...,131072}:v3`, which so far exists only on branch
-  `yashasbls/ruler-vt-example` (first at 661c98da).
-- **Change**: the worked example `:v3` puts before the input now gets new variable
-  names and a new value for each instance, as upstream RULER does; at 661c98da every
-  instance carried the data row's one fixed example.
-- **Identity**: task hashes change, so results with the fixed example (661c98da) and the
-  re-drawn one are told apart by hash.
-- **Comparability**: the two are not interchangeable; fixed-example results serve only
-  as an ablation of this change.
+- **Affected**: new specs only, `ruler_vt__{4096,...,131072}:v3`. Every existing spec,
+  including VT `:v1` and `:v2`, is unchanged.
+- **Change**: RULER's preformatted VT `input` leaves out the one-shot example that
+  upstream RULER's prompt carries (its template path includes it through `{example}`), so
+  `:v1` and `:v2` run VT zero-shot. `:v3` is `:v2` with the worked example before the
+  input. The data stores one example for every row; `:v3` re-draws its variable names and
+  value per instance, deterministically from the instance index, never equal to any
+  variable or the value of the instance itself, so a model cannot score by copying it.
+- **Identity**: new task hashes.
+- **Comparability**: scores are not comparable between `:v2` and `:v3`. `:v3` follows
+  current upstream RULER's example handling (names re-drawn per instance since
+  NVIDIA/RULER c5341b44, the value since 26ed7bab) on data from the older generator, which
+  carries one fixed example. So it is parity neither with the data as generated nor with
+  HELMET, which uses the fixed example. `:v3` can score lower than `:v2`: models often
+  answer with the example's variables, more so at long contexts. For others the example
+  fixes the answer format at short contexts.
+
+## 2026-11-23: `unclosed_think` counts traces the chat template opened (#588)
+
+- **Affected**: the `generation_counts.unclosed_think` diagnostic of every generation
+  task, for models whose chat template ends its generation prompt with `<think>` (the
+  Olmo 3.5 templates do), run on the SGLang or inline vLLM provider. On the vLLM
+  server provider only tasks that set `thinking_prefilled="auto"` are affected: the
+  record costs a server call there, so other requests are sent unchanged.
+- **Change**: those providers record on each output that the prompt opened the trace
+  (`prompt_opens_think`) and, where they have evidence, whether it closed
+  (`think_closed`: a `</think>` in the text or its token id among the generated ids).
+  Both are saved with predictions. A generation with evidence that the trace stayed
+  open is counted as an unclosed trace. Before, only an emitted `<think>` with no
+  closing tag was counted, so these runs reported 0 however many generations stopped
+  inside the trace. An output without evidence is not counted.
+- **Identity**: task hashes and scores do not change; only the diagnostic changes.
+- **Comparability**: quality scores remain comparable. `unclosed_think` counts from
+  before this change undercount for such models and are not recomputed; `cap_hit` is
+  unaffected.
+
+## 2026-11-19: SciCode grades each substep using the code available at that step (#570)
+
+- **Affected**: all configurations of the `scicode` external evaluation.
+- **Change**: each substep used to run against the entire generated program, with all
+  supplied snippets placed first. A later error could invalidate an earlier correct
+  answer, or a later definition could make an earlier incomplete answer pass. Each test
+  now uses code through its own substep, with supplied snippets in their original positions.
+- **Identity**: the configuration hash stays the same. Use the evaluator revision or
+  the recorded rescoring revision to establish which verifier produced a score.
+- **Comparability**: both `sub_step_accuracy` and `main_problem_accuracy` can change.
+  For comparisons across the correction, rescore saved per-step programs with the
+  corrected verifier. This requires no new model inference.
 
 ## 2026-11-12: Namespaced Hugging Face dataset ids for six tasks (#558)
 

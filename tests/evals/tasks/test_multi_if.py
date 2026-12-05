@@ -19,6 +19,7 @@ from olmo_eval.common.types import (
     Response,
 )
 from olmo_eval.evals.tasks.common import get_task
+from olmo_eval.evals.tasks.multi_if import LANGUAGES
 
 _TURN_INSTRUCTIONS: list[tuple[str, list[str], list[dict[str, Any]]]] = [
     ("Write a haiku about rain. Use no commas.", ["punctuation:no_comma"], [{}]),
@@ -95,6 +96,69 @@ def test_metrics() -> None:
     primary = task.config.get_primary_metric()
     assert primary is not None
     assert primary.name == "accuracy"
+
+
+def test_base_task_keeps_every_language() -> None:
+    task = get_task("multi_if")
+    assert task.config.task_settings is None
+    assert all(task.process_doc(_doc(language=language)) for language in LANGUAGES)
+
+
+@pytest.mark.parametrize("language", LANGUAGES)
+def test_language_variant_keeps_only_its_language(language: str) -> None:
+    task = get_task(f"multi_if:{language.lower()}")
+    assert task.config.task_settings == {"language": language}
+    assert [metric.name for metric in task.config.metrics] == [
+        "accuracy",
+        "turn_1_accuracy",
+        "turn_2_accuracy",
+        "turn_3_accuracy",
+    ]
+    instance = task.process_doc(_doc(language=language))
+    assert instance is not None
+    assert instance.metadata["language"] == language
+    others = [other for other in LANGUAGES if other != language]
+    assert all(task.process_doc(_doc(language=other)) is None for other in others)
+
+
+def test_language_variant_scores_its_language_as_the_full_task_does() -> None:
+    rows = [
+        (_doc(language="English"), FOLLOWS_ALL),
+        (_doc(language="French", key="1:1:fr"), FOLLOWS_ALL),
+        (
+            _doc(turns=2, language="French", key="2:1:fr"),
+            ["Rain, on the roof", "Rain on the roof. Done."],
+        ),
+    ]
+
+    def run(spec: str) -> tuple[dict[str, Any], list[Response]]:
+        task = get_task(spec)
+        responses = [
+            _response(instance, replies)
+            for doc, replies in rows
+            if (instance := task.process_doc(doc)) is not None
+        ]
+        return {metric.name: metric for metric in task.config.metrics}, responses
+
+    full_metrics, full_responses = run("multi_if")
+    french_metrics, french_responses = run("multi_if:french")
+    assert len(french_responses) == 2
+    french_accuracy = full_metrics["french_accuracy"].compute(full_responses)
+    assert french_accuracy != full_metrics["accuracy"].compute(full_responses)
+    assert french_metrics["accuracy"].compute(french_responses) == pytest.approx(french_accuracy)
+
+
+def test_language_variant_composes_with_the_paper_variant() -> None:
+    config = get_task("multi_if:french:paper").config
+    assert config.task_settings == {"language": "French"}
+    params = config.sampling_params
+    assert params is not None
+    assert (params.max_tokens, params.temperature, params.top_p) == (1024, 0.6, 0.9)
+
+
+def test_unknown_language_is_rejected() -> None:
+    with pytest.raises(ValueError, match="must be one of"):
+        get_task("multi_if", config_overrides={"task_settings": {"language": "french"}})
 
 
 def test_process_doc_decodes_each_turn() -> None:

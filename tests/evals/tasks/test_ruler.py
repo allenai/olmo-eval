@@ -1,5 +1,6 @@
 """RULER's `:v2` variant."""
 
+import dataclasses
 import re
 
 import pytest
@@ -171,7 +172,9 @@ def test_the_example_keeps_its_chain_with_new_names_and_value():
     assert out.count(value.group(2)) == 3  # the assignment, the question and the answer
     assert f"VAR {names[1]} = VAR {names[0]}" in out and f"VAR {names[2]} = VAR {names[1]}" in out
     assert out.replace(value.group(2), "#") == re.sub(
-        r"\b(QPE|SEJ|ZQO)\b", lambda m: names[["QPE", "SEJ", "ZQO"].index(m.group(1))], _EXAMPLE.strip()
+        r"\b(QPE|SEJ|ZQO)\b",
+        lambda m: names[["QPE", "SEJ", "ZQO"].index(m.group(1))],
+        _EXAMPLE.strip(),
     ).replace("64886", "#")
 
 
@@ -182,13 +185,66 @@ def test_the_example_differs_by_instance_and_is_deterministic():
     assert examples == [randomize_vt_example(_EXAMPLE.strip(), seed=i) for i in range(20)]
 
 
-def test_the_example_never_takes_the_instances_answers_or_value():
+def test_the_example_never_takes_a_name_or_value_it_must_avoid():
+    def drawn(out):
+        return out.rpartition("they are:")[2].split(), re.search(r"= (\d+)", out).group(1)
+
     for seed in range(200):
-        out = randomize_vt_example(_EXAMPLE.strip(), seed, avoid_names=["QPE"], avoid_value="64886")
-        assert "ABC" not in out.rpartition("they are:")[2]
-    out = randomize_vt_example("VAR A = 1 they are:  A", 0, avoid_names=[], avoid_value="")
-    assert out != "VAR A = 1 they are:  A"
-    assert randomize_vt_example("no answer here", 0) == "no answer here"
+        # What the unconstrained draw gives this seed, then the same seed told to avoid it.
+        names, value = drawn(randomize_vt_example(_EXAMPLE.strip(), seed))
+        new_names, new_value = drawn(
+            randomize_vt_example(_EXAMPLE.strip(), seed, avoid_names=names, avoid_value=value)
+        )
+        assert not set(names) & set(new_names) and new_value != value
+    with pytest.raises(ValueError, match="not a RULER VT worked example"):
+        randomize_vt_example("no answer here", 0)
+
+
+def test_vt_v3_avoids_every_variable_of_the_instance(monkeypatch):
+    import olmo_eval.evals.tasks.ruler as ruler
+
+    calls = []
+    monkeypatch.setattr(ruler, "randomize_vt_example", lambda ex, **kw: calls.append(kw) or ex)
+    get_task("ruler_vt__4096:v3").process_doc(
+        _vt_doc("VAR BBBBB = 2 noise VAR AAAAA = 1 VAR CCCCC = VAR BBBBB")
+    )
+
+    assert set(calls[0]["avoid_names"]) == {"AAAAA", "BBBBB", "CCCCC"}
+    assert calls[0]["avoid_value"] == "1"
+
+
+@pytest.mark.parametrize("example", [None, "", "  "])
+def test_vt_v3_fails_on_a_row_without_an_example(example):
+    doc = {**_vt_doc(), "example": example}
+
+    with pytest.raises(ValueError, match="has no worked example"):
+        get_task("ruler_vt__4096:v3").process_doc(doc)
+
+
+def test_vt_v3_fails_on_a_row_without_a_preformatted_input():
+    doc = {k: v for k, v in _vt_doc().items() if k != "input"}
+
+    with pytest.raises(ValueError, match="has no preformatted input"):
+        get_task("ruler_vt__4096:v3").process_doc(doc)
+
+
+def test_an_unknown_example_mode_fails():
+    task = get_task("ruler_vt__4096:v3")
+    task.config = dataclasses.replace(
+        task.config, task_settings={**task.config.task_settings, "prepend_example": "bogus"}
+    )
+
+    with pytest.raises(ValueError, match="unknown prepend_example 'bogus'"):
+        task.process_doc(_vt_doc())
+
+
+def test_no_drawn_name_is_var():
+    # Without the guard, seed 40689 draws "VAR" for this name (found by search), which
+    # would make the assignment read "VAR VAR = ...".
+    out = randomize_vt_example("VAR QPE = 64886 they are:  QPE", seed=40689)
+
+    assert out.rpartition("they are:")[2].split() != ["VAR"]
+    assert out.startswith("VAR ") and out.count("VAR") == 1
 
 
 @pytest.mark.parametrize("spec", ["ruler_vt__4096", "ruler_vt__4096:v2"])
@@ -205,7 +261,7 @@ def test_v3_is_v2_plus_the_example_and_exists_only_for_vt():
     assert v3.sampling_params == v2.sampling_params
     assert _scored_text("ruler_vt__4096:v3", " A.\nQuestion: B") == " A.\n"
     assert _scored_text("ruler_vt__4096:v3", "VAR A", cut_tokens=3) == ""
-    with pytest.raises(Exception):
+    with pytest.raises(KeyError, match="Unknown variant 'v3'"):
         get_task("ruler_niah_s_1__4096:v3")
 
 

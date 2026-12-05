@@ -69,6 +69,13 @@ Metrics:
   over individual outputs, in bins of 100 as in the official scorer; lower is
   better. The official code leaves its highest-confidence bin out of the sum; this
   metric keeps it, hence the distinct name.
+- ``calibration_error_stated`` and ``confidence_stated_rate``, in the ``v3`` variants
+  (``hle:text:verified:v3``) in place of ``calibration_error_all_bins``: the same RMS
+  calibration error, over only the outputs whose response states a confidence, and the
+  share of scored outputs that do. ``calibration_error_all_bins`` counts every output
+  without one at 100%: a response cut off at the token limit, and a finished answer
+  with no confidence line. Where those are common it reports little more than one
+  minus the accuracy. Each output's ``judge_result`` records ``confidence_stated``.
 - ``truncation_rate``: share of questions with no complete response, because
   generation hit the token limit or the server returned nothing; lower is better.
   These questions already count as wrong in ``accuracy``; a high rate means the
@@ -88,7 +95,8 @@ import math
 import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
-from typing import Any
+from functools import partial
+from typing import Any, ClassVar
 
 from olmo_eval.common.metrics import Metric
 from olmo_eval.common.scorers.base import Scorer
@@ -103,7 +111,7 @@ from olmo_eval.common.types import (
     Split,
 )
 from olmo_eval.data import DataSource
-from olmo_eval.evals.tasks.common import OutputScoreAggregation, register
+from olmo_eval.evals.tasks.common import OutputScoreAggregation, register, register_variant
 from olmo_eval.evals.tasks.common.judge import (
     JudgedScoreMetric,
     JudgedTask,
@@ -206,18 +214,21 @@ class JudgeVerdict:
     extracted_final_answer: str | None
 
 
-def parse_judge_reply(raw: str) -> JudgeVerdict | None:
+def parse_judge_reply(raw: str, *, require_confidence: bool = False) -> JudgeVerdict | None:
     """Read the verdict, confidence, and extracted answer from a judge reply.
 
-    Returns None when no ``correct:`` verdict parses. A missing confidence counts as
-    100%, which is what the judge prompt tells the judge to report when the response
-    states none. Confidence is returned on a 0-1 scale.
+    Returns None when no ``correct:`` verdict parses, or when a requested confidence
+    is missing or outside the 0–100 range. Otherwise a missing confidence counts as
+    100%, the judge prompt's default when the response states none. Confidence is
+    returned on a 0-1 scale.
     """
     verdicts = list(_CORRECT_FIELD.finditer(raw))
     if not verdicts:
         return None
     confidences = list(_CONFIDENCE_FIELD.finditer(raw))
     confidence = float(confidences[-1].group(1)) if confidences else 100.0
+    if require_confidence and (not confidences or not 0.0 <= confidence <= 100.0):
+        return None
     answers = list(_EXTRACTED_ANSWER_FIELD.finditer(raw))
     return JudgeVerdict(
         correct=verdicts[-1].group(1).lower() == "yes",
@@ -304,6 +315,115 @@ class HLECalibrationErrorMetric(Metric):
         return "proportion"
 
 
+# What a statistic is called, as opposed to how sure the model is.
+_STATISTICAL = r"(?:\s+(?:intervals?|bounds?|bands?|limits?|regions?)\b)"
+#: A confidence the model stated itself: the line the system prompt asks for, however it
+#: is laid out ("Confidence: 85%", "Confidence: {90%}", a heading with the number on the
+#: next line, "confidence level - 70", "Confidence: high (80%)"), or a first-person
+#: sentence ("I am 85% confident", "I have 70 percent confidence"). A statistical
+#: statement is not one: "the 95% confidence interval is 3 to 5", "with 95% confidence
+#: the bound holds". The adjective form is taken at its word, so "we can be 95%
+#: confident that the mean lies in the interval" counts as stated.
+_QUALIFIER = r"(?:(?:very\s+)?(?:high|low|moderate|medium)\s*)?"
+_STATED_CONFIDENCE = re.compile(
+    r"(?im)"
+    r"(?:^\s*|(?<=[(:.!?])\s*|\b(?:my|our)\s+|(?=confidence[\s*_]*:))[*_#]*"
+    rf"\bconfidence\b(?!{_STATISTICAL})(?:\s+(?:level|score))?"
+    rf"[\s*_:=\-–—]*(?:is\s+)?{_QUALIFIER}"
+    r"[\s*_:=\-–—({\[]*(?:of\s+|at\s+)?(?:about\s+|around\s+|approximately\s+|~\s*)?\d"
+    r"|\d+(?:\.\d+)?\s*(?:%|percent)\s+(?:confident\b|sure\b|certain\b)"
+    r"|\b(?:I|I['’]m|my|our)\b[^.\n]{0,40}?\d+(?:\.\d+)?\s*(?:%|percent)\s+"
+    rf"confidence\b(?!{_STATISTICAL}|\s+levels?\b)"
+)
+
+
+def states_confidence(answer: str) -> bool:
+    """Whether a response states a confidence, so the judge had one to extract."""
+    return _STATED_CONFIDENCE.search(answer) is not None
+
+
+def _stated_confidences(responses: Sequence[Response]) -> tuple[list[float], list[float], int]:
+    """Confidence and correctness of the outputs that stated a confidence, and the output count."""
+    confidences: list[float] = []
+    correct: list[float] = []
+    total = 0
+    for response in responses:
+        for output in response.outputs:
+            metadata = output.metadata or {}
+            if "score:confidence" not in metadata or "score:accuracy" not in metadata:
+                continue
+            total += 1
+            judge_result = metadata.get("judge_result")
+            if isinstance(judge_result, dict) and judge_result.get("confidence_stated"):
+                confidences.append(float(metadata["score:confidence"]))
+                correct.append(float(metadata["score:accuracy"]))
+    return confidences, correct, total
+
+
+@dataclass(frozen=True)
+class HLEStatedCalibrationErrorMetric(Metric):
+    """RMS calibration error over the outputs that stated a confidence; lower is better.
+
+    For the ``v3`` variants. ``calibration_error_all_bins`` gives 100% confidence to
+    every output that stated none: a response cut off at the token limit, and a finished
+    answer without a confidence line, which the judge prompt says to read as 100. Those
+    are not confidences the model expressed, and where they are common the metric
+    reports little more than one minus the accuracy. This one leaves them out;
+    :class:`HLEConfidenceStatedRateMetric` says how many outputs remain. The value for
+    each remaining output is the confidence the judge extracted. When no output stated
+    one there is no calibration to report: 0.0 would read as perfect calibration, so the
+    metric is left out of the results (``compute`` returns NaN and
+    ``omit_when_undefined`` is set); ``confidence_stated_rate`` is then 0.
+    """
+
+    name: str = "calibration_error_stated"
+    scorer: type[Scorer] | Scorer = HLEScorer
+    omit_when_undefined: ClassVar[bool] = True
+
+    def compute(self, responses: Sequence[Response]) -> float:
+        confidences, correct, _ = _stated_confidences(responses)
+        if not confidences:
+            return math.nan
+        return calibration_error(confidences, correct)
+
+    def supports_scorer_fallback(self) -> bool:
+        return False
+
+    def higher_is_better(self) -> bool:
+        return False
+
+    def display_format(self) -> str:
+        return "percentage"
+
+    def metric_unit(self) -> str:
+        return "proportion"
+
+
+@dataclass(frozen=True)
+class HLEConfidenceStatedRateMetric(Metric):
+    """Share of scored outputs that stated a confidence, the ones calibration is read from."""
+
+    name: str = "confidence_stated_rate"
+    scorer: type[Scorer] | Scorer = HLEScorer
+
+    def compute(self, responses: Sequence[Response]) -> float:
+        confidences, _, total = _stated_confidences(responses)
+        return len(confidences) / total if total else 0.0
+
+    def compute_instance(self, response: Response) -> float | None:
+        confidences, _, total = _stated_confidences([response])
+        return len(confidences) / total if total else None
+
+    def supports_scorer_fallback(self) -> bool:
+        return False
+
+    def display_format(self) -> str:
+        return "percentage"
+
+    def metric_unit(self) -> str:
+        return "proportion"
+
+
 @dataclass(frozen=True)
 class HLETruncationRateMetric(TruncationRateMetric):
     """Share of questions with no complete response; lower is better."""
@@ -329,6 +449,11 @@ HLE_METRICS = (
         for answer_type, suffix in HLE_ANSWER_TYPES.items()
     ),
 )
+# The ``v3`` metrics: calibration read only from the outputs that stated a confidence.
+HLE_METRICS_V3 = tuple(
+    HLEStatedCalibrationErrorMetric() if isinstance(metric, HLECalibrationErrorMetric) else metric
+    for metric in HLE_METRICS
+) + (HLEConfidenceStatedRateMetric(),)
 
 
 class _HLE(JudgedTask):
@@ -384,7 +509,15 @@ class _HLE(JudgedTask):
         answer = self._judged_answer(output)
         truncated = is_truncated(output)
         judge_result: dict[str, Any] = {"scorer": HLE_SCORER_NAME, "truncated": truncated}
-        if truncated or not answer:
+        no_final_response = truncated or not answer
+        confidence_stated = False
+        if any(
+            isinstance(m, HLEStatedCalibrationErrorMetric | HLEConfidenceStatedRateMetric)
+            for m in self.config.metrics
+        ):
+            confidence_stated = not no_final_response and states_confidence(answer)
+            judge_result["confidence_stated"] = confidence_stated
+        if no_final_response:
             # Nothing finished to grade. Score it wrong at 100% confidence, as the judge
             # prompt directs for a response that states no confidence.
             verdict = JudgeVerdict(correct=False, confidence=1.0, extracted_final_answer=None)
@@ -396,7 +529,11 @@ class _HLE(JudgedTask):
                 correct_answer=response.instance.gold_answer or "",
             )
             verdict = await self._judge_output(
-                output, judge, prompt, parse_judge_reply, judge_result
+                output,
+                judge,
+                prompt,
+                partial(parse_judge_reply, require_confidence=confidence_stated),
+                judge_result,
             )
 
         judge_result.update(
@@ -437,3 +574,28 @@ class HLETextVerified(_HLE):
         if record.get("Verified_Classes", HLE_VERIFIED_GOLD_CLASS) != HLE_VERIFIED_GOLD_CLASS:
             return None
         return super().process_doc(record, index)
+
+
+# ``v2`` (``hle:text:verified:v2``): a reasoning trace that never closed is no response
+# whatever stopped it, including a trace the chat template opened that ended at end of
+# turn. The original specs find an unfinished response by its finish reason alone, and
+# so send such a trace to the judge. Metrics are unchanged.
+for _hle_task in ("hle:text", "hle:text:verified"):
+    register_variant(
+        _hle_task,
+        "v2",
+        strip_unclosed_thinking=True,
+        thinking_prefilled="auto",
+    )
+
+# ``v3`` (``hle:text:verified:v3``): ``v2``, with calibration read from the outputs that
+# stated a confidence (``calibration_error_stated``, with ``confidence_stated_rate``) in
+# place of ``calibration_error_all_bins``. Accuracy is scored as in ``v2``.
+for _hle_task in ("hle:text", "hle:text:verified"):
+    register_variant(
+        _hle_task,
+        "v3",
+        metrics=HLE_METRICS_V3,
+        strip_unclosed_thinking=True,
+        thinking_prefilled="auto",
+    )
