@@ -24,6 +24,11 @@ send zero temperature and omit top-p and top-k, matching inline vLLM. Stored req
 traces record the effective settings. Task hashes are unchanged. Use the producing
 commit to distinguish earlier runs with this combination from greedy runs.
 
+With vLLM 0.19.1, greedy generation requires `num_samples=1` in both server and
+inline modes. Overriding only `do_sample=False` on a multi-sample task keeps the
+configured sample count. The server returns HTTP 400, and the runner counts the
+rejection as a failed instance.
+
 ## 2026-11-25: Add base model safety suite variant without the \n\n stopping condition (#583)
 - **Affected**: all tasks and variants that use the safety implementation of the llm as a judge
 - **Change**: responses with only whitespace characters count as empty and score 0 instead of relying
