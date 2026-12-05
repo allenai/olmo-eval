@@ -1,30 +1,71 @@
-"""Each inference worker scans for vLLM's distributed port from its own base."""
+"""Each run scans for vLLM's port from a random block; each worker from its own offset."""
 
 from __future__ import annotations
 
 import os
+import random
 
 import pytest
 
-from olmo_eval.runners.asynq.workers import VLLM_PORT_BASE, VLLM_PORTS_PER_GPU, set_vllm_port
+from olmo_eval.runners.asynq.workers import (
+    VLLM_PORT_BASE_ENV,
+    VLLM_PORT_HIGH,
+    VLLM_PORT_LOW,
+    VLLM_PORTS_PER_GPU,
+    VLLM_PORTS_PER_RUN,
+    choose_vllm_port_base,
+    set_vllm_port,
+)
 
 
-def test_each_worker_gets_its_own_vllm_port_base(monkeypatch: pytest.MonkeyPatch) -> None:
-    bases = []
-    for gpus in ([0], [1], [2, 3], [7]):
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VLLM_PORT", raising=False)
+    monkeypatch.delenv(VLLM_PORT_BASE_ENV, raising=False)
+
+
+def test_the_workers_of_a_run_get_their_own_ports(monkeypatch: pytest.MonkeyPatch) -> None:
+    base = choose_vllm_port_base()
+    ports = []
+    for gpus in ([0, 1], [2, 3], [4, 5], [6, 7]):
         monkeypatch.delenv("VLLM_PORT", raising=False)
-        set_vllm_port(gpus)
-        bases.append(int(os.environ["VLLM_PORT"]))
+        set_vllm_port(gpus, "vllm")
+        ports.append(int(os.environ["VLLM_PORT"]))
 
-    assert bases == [VLLM_PORT_BASE + VLLM_PORTS_PER_GPU * g for g in (0, 1, 2, 7)]
-    assert max(bases) + VLLM_PORTS_PER_GPU <= 32768  # below Linux's ephemeral range
+    span = VLLM_PORT_HIGH - VLLM_PORT_LOW
+    expected = [
+        VLLM_PORT_LOW + (base - VLLM_PORT_LOW + VLLM_PORTS_PER_GPU * g) % span for g in (0, 2, 4, 6)
+    ]
+    assert ports == expected
+    # below Linux's ephemeral range
+    assert all(VLLM_PORT_LOW <= p < VLLM_PORT_HIGH <= 32768 for p in ports)
 
 
-def test_a_set_vllm_port_and_cpu_workers_are_left_alone(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("VLLM_PORT", "41000")
-    set_vllm_port([3])
-    assert os.environ["VLLM_PORT"] == "41000"
+def test_a_run_draws_its_block_once_whatever_the_seed(monkeypatch: pytest.MonkeyPatch) -> None:
+    random.seed(42)  # tasks seed `random`; the block must not follow it
+    base = choose_vllm_port_base()
+    assert choose_vllm_port_base() == base
+    assert (base - VLLM_PORT_LOW) % VLLM_PORTS_PER_RUN == 0
+    assert VLLM_PORT_LOW <= base <= VLLM_PORT_HIGH - VLLM_PORTS_PER_RUN
 
-    monkeypatch.delenv("VLLM_PORT")
-    set_vllm_port([])
+    bases = set()
+    for _ in range(50):
+        monkeypatch.delenv(VLLM_PORT_BASE_ENV)
+        random.seed(42)
+        bases.add(choose_vllm_port_base())
+    assert len(bases) > 1
+
+
+def test_other_providers_a_set_vllm_port_and_cpu_workers_are_left_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for kind in ("vllm_server", "sglang", "openai"):
+        set_vllm_port([0], kind)
+        assert "VLLM_PORT" not in os.environ
+
+    set_vllm_port([], "vllm")
     assert "VLLM_PORT" not in os.environ
+
+    monkeypatch.setenv("VLLM_PORT", "41000")
+    set_vllm_port([3], "vllm")
+    assert os.environ["VLLM_PORT"] == "41000"

@@ -6,6 +6,7 @@ import asyncio
 import json
 import multiprocessing as mp
 import os
+import random
 import time
 from dataclasses import replace
 from pathlib import Path
@@ -30,19 +31,43 @@ logger = get_logger(__name__)
 # binds the number again later. In between, another worker starting at the same time, or
 # any outgoing connection (whose source port comes from the same ephemeral range), can
 # take it, and the engine fails with DistNetworkError. With VLLM_PORT set, vLLM scans
-# upward from it instead, so each worker gets its own base, below the ephemeral range.
-VLLM_PORT_BASE = 20000
+# upward from it instead. Each run draws a random block of ports below the ephemeral range
+# (choose_vllm_port_base), and each worker in it scans from its own offset in that block,
+# so the workers of a run, which start together, never probe the same port. Two runs that
+# share a network namespace draw the same block 1 time in 15; they clash only if their
+# engines also start at the same moment, and the failed run exits and is retried.
+VLLM_PORT_LOW = 20000
+VLLM_PORT_HIGH = 32000  # below Linux's ephemeral range (32768-60999)
 VLLM_PORTS_PER_GPU = 100
+VLLM_PORTS_PER_RUN = 8 * VLLM_PORTS_PER_GPU
+VLLM_PORT_BASE_ENV = "OLMO_EVAL_VLLM_PORT_BASE"
 
 
-def set_vllm_port(gpu_ids: list[int]) -> None:
-    """Give this worker's vLLM engine a port range no other worker uses.
+def choose_vllm_port_base() -> int:
+    """This run's block of vLLM ports, drawn once and inherited by its worker processes.
 
-    Workers own disjoint GPUs, so the lowest GPU ID identifies the worker. A VLLM_PORT
-    already in the environment is left alone.
+    Drawn from the OS's randomness: tasks seed the `random` module, so it would give every
+    run the same block.
     """
-    if gpu_ids and "VLLM_PORT" not in os.environ:
-        os.environ["VLLM_PORT"] = str(VLLM_PORT_BASE + VLLM_PORTS_PER_GPU * min(gpu_ids))
+    if VLLM_PORT_BASE_ENV not in os.environ:
+        blocks = (VLLM_PORT_HIGH - VLLM_PORT_LOW) // VLLM_PORTS_PER_RUN
+        block = random.SystemRandom().randrange(blocks)
+        os.environ[VLLM_PORT_BASE_ENV] = str(VLLM_PORT_LOW + VLLM_PORTS_PER_RUN * block)
+    return int(os.environ[VLLM_PORT_BASE_ENV])
+
+
+def set_vllm_port(gpu_ids: list[int], provider_kind: str) -> None:
+    """Point this worker's in-process vLLM engine at its own ports in the run's block.
+
+    Workers of a run own disjoint GPUs, so the lowest GPU ID identifies the worker. Only the
+    in-process `vllm` provider is affected; a VLLM_PORT already in the environment is kept.
+    """
+    if provider_kind != "vllm" or not gpu_ids or "VLLM_PORT" in os.environ:
+        return
+    base = choose_vllm_port_base()  # drawn here if this process started no workers itself
+    span = VLLM_PORT_HIGH - VLLM_PORT_LOW
+    offset = (base - VLLM_PORT_LOW + VLLM_PORTS_PER_GPU * min(gpu_ids)) % span
+    os.environ["VLLM_PORT"] = str(VLLM_PORT_LOW + offset)
 
 
 def inference_worker(
@@ -95,9 +120,9 @@ def inference_worker(
     try:
         if gpu_ids:
             os.environ["CUDA_VISIBLE_DEVICES"] = resolve_visible_devices(gpu_ids)
-        set_vllm_port(gpu_ids)
 
         provider_kind = str(provider_config.kind)
+        set_vllm_port(gpu_ids, provider_kind)
         tokenizer = provider_config.tokenizer
         max_model_len = provider_config.max_model_len
         max_concurrency = provider_config.max_concurrency or harness_config.max_concurrency
