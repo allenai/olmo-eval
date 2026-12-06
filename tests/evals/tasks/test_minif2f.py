@@ -1,0 +1,140 @@
+"""Tests for miniF2F registration, source provenance, and proof requests."""
+
+import hashlib
+import json
+from dataclasses import replace
+from unittest.mock import patch
+
+import pytest
+from click.testing import CliRunner
+
+from olmo_eval.cli import main
+from olmo_eval.common.formatters import ChatFormatter
+from olmo_eval.common.types import LMOutput, RequestType, Split
+from olmo_eval.common.types.base import compute_task_hash
+from olmo_eval.data import DataLoader, DataSource
+from olmo_eval.evals.tasks.common import get_task
+
+HEADER = (
+    "import Mathlib\n\nset_option maxHeartbeats 0\n\nopen BigOperators Real Nat Topology Rat\n\n"
+)
+STATEMENT = "theorem example_identity (n : ℕ) (h₀ : 0 ≤ n) : n = n := by sorry"
+DOC = {
+    "id": "example_identity",
+    "header": HEADER,
+    "formal_statement": STATEMENT,
+    "source_file": "MiniF2F/Test/example_identity.lean",
+    "source_sha256": hashlib.sha256((HEADER + STATEMENT).encode()).hexdigest(),
+}
+
+
+def test_cli_discovers_minif2f() -> None:
+    result = CliRunner().invoke(main, ["tasks", "-f", "minif2f"])
+
+    assert result.exit_code == 0, result.output
+    assert "minif2f" in result.output
+
+
+def test_dataset_is_pinned_and_defaults_to_test_without_demonstrations() -> None:
+    config = get_task("minif2f").config
+
+    assert config.get_data_source() == DataSource(
+        path="Theohhh/minif2f-lean4",
+        subset="lean-4.36.0",
+        split="test",
+        revision="db1960715a790e2340d5764e698a4d870e538930",
+    )
+    assert config.split == Split.TEST
+    assert config.num_fewshot == 0
+
+
+def test_request_preserves_the_statement_and_original_source() -> None:
+    task = get_task("minif2f")
+    instance = task.process_doc(DOC)
+    request = task.format_request(instance)
+
+    expected = (
+        "Complete the Lean 4.36.0 proof below.\n\n"
+        "Provide concise reasoning about your proof strategy, then return the complete\n"
+        "Lean code in a single ```lean4``` code block.\n\n"
+        "Preserve the supplied imports, options, theorem name, and theorem statement.\n"
+        "You may add helper lemmas. Replace the sorry with a complete proof; do not\n"
+        "leave any sorry or introduce additional axioms.\n\n"
+        f"```lean4\n{HEADER}set_option maxRecDepth 65536\n\n{STATEMENT}\n```"
+    )
+    assert request.request_type == RequestType.CHAT
+    assert request.messages == ({"role": "user", "content": expected},)
+    assert request.system_prompt is None
+    assert instance.gold_answer is None
+    assert instance.metadata == {**DOC, "theorem_name": DOC["id"]}
+    original = instance.metadata["header"] + instance.metadata["formal_statement"]
+    assert hashlib.sha256(original.encode()).hexdigest() == DOC["source_sha256"]
+
+
+@pytest.mark.parametrize("split", [Split.TEST, Split.VALIDATION])
+def test_shared_loader_uses_the_requested_split(split: Split) -> None:
+    task = get_task("minif2f", config_overrides={"split": split})
+    with patch.object(DataLoader, "load", return_value=iter([DOC])) as load:
+        first = list(task.instances)
+        assert list(task.instances) == first
+
+    load.assert_called_once_with(task.config.get_data_source())
+    assert load.call_args.args[0].split == split.value
+    assert first[0].metadata["id"] == "example_identity"
+
+
+def test_cli_inspects_requests_without_a_model_or_verifier() -> None:
+    with patch.object(DataLoader, "load", return_value=iter([DOC])):
+        result = CliRunner().invoke(
+            main, ["task", "inspect", "minif2f", "--request", "--json", "-n", "1"]
+        )
+
+    assert result.exit_code == 0, result.output
+    records = json.loads(result.output)
+    assert len(records) == 1
+    request = records[0]["_request"]
+    assert request["type"] == "CHAT"
+    assert len(request["messages"]) == 1
+    assert request["messages"][0]["role"] == "user"
+    assert STATEMENT in request["messages"][0]["content"]
+
+
+def test_recursion_setting_changes_the_request_and_task_hash() -> None:
+    task = get_task("minif2f")
+    changed = get_task("minif2f", config_overrides={"task_settings": {"max_rec_depth": 4096}})
+
+    assert "set_option maxRecDepth 4096\n" in changed.process_doc(DOC).question
+    assert task.config.to_dict()["task_settings"] == {"max_rec_depth": 65536}
+    assert compute_task_hash(task.config.to_dict()) != compute_task_hash(changed.config.to_dict())
+
+
+def test_prompt_and_dataset_revision_are_part_of_task_identity() -> None:
+    config = get_task("minif2f").config
+    original_hash = compute_task_hash(config.to_dict())
+    changed_prompt = replace(config, formatter=ChatFormatter(user_template="Prove:\n{question}"))
+    changed_data = replace(config, data_source=replace(config.get_data_source(), revision="other"))
+
+    assert compute_task_hash(changed_prompt.to_dict()) != original_hash
+    assert compute_task_hash(changed_data.to_dict()) != original_hash
+
+
+def test_task_extracts_the_submitted_file_without_repairing_it() -> None:
+    task = get_task("minif2f")
+    # Even a changed statement and sorry must reach the verifier unmodified.
+    code = HEADER + "theorem example_identity : True := by sorry\n"
+    output = LMOutput(text=f"Here is my proof.\n```lean4\n{code}```\n")
+
+    assert task.extract_answer(output) == code
+    assert output.text == f"Here is my proof.\n```lean4\n{code}```\n"
+    assert (
+        task.extract_answer(LMOutput(text="I could not solve this.")) == "I could not solve this."
+    )
+
+
+def test_extraction_policy_is_part_of_task_identity() -> None:
+    config = get_task("minif2f").config
+
+    assert config.to_dict()["answer_extractor"] == "extract_lean_code"
+    assert compute_task_hash(config.to_dict()) != compute_task_hash(
+        replace(config, answer_extractor=None).to_dict()
+    )

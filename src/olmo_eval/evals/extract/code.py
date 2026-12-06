@@ -57,6 +57,16 @@ def extract_code(text: str, language: str = "python") -> str:
     return text
 
 
+def extract_lean_code(text: str) -> str:
+    """Use HumanEval/MBPP's shared extraction with the ``lean4`` language label.
+
+    Select the first matching block, then fall back to a generic block or raw
+    text. Closing fences need not be on their own lines. Keeping a named wrapper
+    records the language choice in the task's serialized answer extractor.
+    """
+    return extract_code(text, language="lean4")
+
+
 def extract_code_before_fence(text: str) -> str:
     """Extract code before the first ``` fence.
 

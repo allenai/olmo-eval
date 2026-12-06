@@ -2341,6 +2341,114 @@ uv run olmo-eval beaker launch -n "eval" -m llama3.1-8b \
     -B "ai2/oe-other"
 ```
 
+### miniF2F Lean proof checking
+
+`minif2f` uses Lean 4.36.0's built-in `lake comparator`, with Mathlib and its
+dependencies pinned in `scripts/lean/lake-manifest.json`. The scorer stages the
+original statement, model's complete Lean file, and comparator configuration
+through the same execution interface as LiveCodeBench. Each attempt gets a
+private Lake build directory; installed dependencies are shared read-only inside
+comparator's sandbox. Proof checking does not send compiler feedback to the model.
+
+The scorer prepares each trusted challenge once per sandbox and caches its Lean
+export in `/tmp/olmo-lean-cache`. The cache key covers the complete source, compiler
+build, pinned project/dependencies, theorem names, permitted axioms, and export
+targets. A per-key lock and atomic publication prevent partial or competing
+writes; every reuse checks the identity and export checksum. The cache directory
+must be private to the evaluator and sits outside the candidate's writable project.
+Restarting the container clears this cache unless it is explicitly persisted.
+Preparation executes only the trusted benchmark statement and pinned project;
+generated code is introduced afterward into a separate, fresh sandboxed project.
+
+Build the Linux amd64 sandbox image from the repository root:
+
+```bash
+docker build --platform linux/amd64 -t olmo-eval-lean:4.36.0 scripts/lean
+
+# Explicitly select the mock provider in a local copy of the execution harness.
+lean_smoke_dir=$(mktemp -d)
+cp scripts/lean/harness.yaml "$lean_smoke_dir/harness.yaml"
+printf '\nprovider:\n  kind: mock\n' >> "$lean_smoke_dir/harness.yaml"
+uv run olmo-eval run -m mock -t minif2f -o limit=1 \
+    --harness-config "$lean_smoke_dir/harness.yaml" --no-upload
+```
+
+The example harness runs one check at a time with a 10 GiB container memory limit.
+Its Docker security options permit bubblewrap's nested namespaces and `/proc`
+mount; comparator's own sandbox remains enabled. Linux with unprivileged user
+namespaces is required. WSL can host Linux checks; installing Lean on Windows alone
+does not provide this execution environment. On Ubuntu 24.04 and later, the host's
+AppArmor policy must also permit unprivileged user namespaces; Docker's
+`apparmor=unconfined` option alone does not grant this. See Ubuntu's
+[user namespace restrictions](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions)
+for host configuration options.
+
+A mock run exercises plumbing, not
+proof quality. For published runs, use the built image's immutable digest in the
+harness configuration. For a real model, explicitly configure its provider in
+the harness and choose its output-token budget and sampling parameters; the task
+inherits the runner's generation defaults.
+
+The initial task reports pass@1 using the existing metric. The shared scorer can
+also serve pass@k and other Lean tasks: its inputs are `instance.question` (trusted
+Lean source), `instance.metadata["theorem_name"]`, and the extracted generated file.
+Larger sampling budgets and their generation settings should be specified before
+comparing pass@k results. Existing pass@k metrics clamp k to the number of scored
+samples, so incomplete sample sets must not be reported as full-budget results.
+
+Preparation and candidate checking have separate wall-clock budgets:
+
+- `preparation_timeout = 1800` seconds covers environment validation, waiting for
+  the cache lock, and preparing or verifying the trusted export. Failure or expiry
+  leaves the output unscored.
+- `candidate_timeout = 900` seconds starts afterward. It covers the comparator
+  invocation, including candidate compilation, export, comparison, and kernel
+  checking. Exhausting this budget scores zero, as does a rejected proof.
+- An outer execution deadline allows both budgets plus cleanup. Expiry there,
+  mismatched environments, corrupt caches, sandbox failures, and unknown checker
+  failures remain evaluation errors; they do not become zero scores.
+
+The candidate budget includes loading Mathlib; it is not a pure tactic/search
+budget. Record hardware, memory limits, and concurrency when comparing runs.
+The scorer saves phase timings, cache-hit status/key, timeout flags, and bounded
+diagnostics in each prediction's `execution_result`. Compiler/project pins,
+permitted axioms, and both budgets are serialized into task identity.
+
+These are initial limits calibrated with sequential WSL2 checks on an Intel
+Core i5-1135G7, with a 5 GiB memory cap and 1–2 GiB swap cap. Known proofs with the
+full `import Mathlib` header took 363–565 seconds for candidate checking and
+403–606 seconds for cold reference preparation. The full runner also accepted a
+hand-written `mathd_algebra_44` proof through the replay provider and rejected an
+invalid mock response. These checks validate execution, not model quality or a
+worst-case runtime for all 244 test problems. Validate the limits on the intended
+evaluation hardware before publishing results.
+
+Comparator's [documented interface](https://github.com/leanprover/lean4/blob/v4.36.0/src/lake/Lake/CLI/Help.lean)
+and [implementation](https://github.com/leanprover/lean4/blob/v4.36.0/src/lake/Lake/CLI/Check.lean)
+define the checking boundary. The adapter deliberately does not interpret every
+exit code 1 as a wrong answer: that code also covers failed checking processes.
+
+Run the compiler-free checks with
+`uv run pytest tests/common/test_lean_comparator.py tests/evals/tasks/test_minif2f.py tests/evals/extract/test_lean.py`.
+On Linux with `/opt/lean-env` provisioned, run
+`uv run pytest tests/integration/test_lean_comparator.py -v` for real proof checks.
+
+After building the Docker image, test the complete sandbox interface from Linux
+(or WSL with Docker Desktop integration enabled):
+
+```bash
+uv run --frozen --no-default-groups --extra sandbox --with pytest \
+    pytest tests/integration/test_minif2f_sandbox.py -v
+```
+
+This uses the example harness through `SandboxManager`, including file staging,
+the injected SWE-ReX server, and comparator's nested sandbox. Lightweight fixtures
+check proof rejection, cache reuse/protection, separate deadlines, and a Mathlib
+import under a 1.5 GiB container limit. They do not measure full miniF2F throughput.
+Set `OLMO_EVAL_LEAN_TEST_HARNESS` to a custom harness YAML to test a local runtime
+image with an existing Lean environment mounted read-only. This checks the scoring
+integration; the self-contained image still needs its own runtime check.
+
 ## Development
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, checks, and PR expectations.
