@@ -218,7 +218,14 @@ def _cached_torch_backend_class() -> type:
     return CachedTorchAttentionBackend
 
 
-def _lm_attention_modules(model: Any) -> list[Any]:
+def _is_recurrent_mixer(mixer: Any) -> bool:
+    """Whether a sequence mixer keeps its own recurrent inference state (OLMo-core KDA)."""
+    return callable(getattr(mixer, "init_recurrent_cache", None)) and callable(
+        getattr(mixer, "free_recurrent_cache", None)
+    )
+
+
+def _lm_sequence_mixers(model: Any) -> list[Any]:
     return [
         block.attention
         for block in model.lm.blocks.values()
@@ -226,19 +233,33 @@ def _lm_attention_modules(model: Any) -> list[Any]:
     ]
 
 
+def _lm_attention_modules(model: Any) -> list[Any]:
+    """The LM's softmax-attention modules (those with a KV cache), excluding recurrent mixers."""
+    return [mixer for mixer in _lm_sequence_mixers(model) if not _is_recurrent_mixer(mixer)]
+
+
+def _lm_recurrent_modules(model: Any) -> list[Any]:
+    """The LM's recurrent sequence mixers (e.g. Kimi Delta Attention) with per-row state caches."""
+    return [mixer for mixer in _lm_sequence_mixers(model) if _is_recurrent_mixer(mixer)]
+
+
 def enable_kv_cache(model: Any) -> bool:
     """Swap each LM attention's dense ``torch`` backend for the cached subclass.
 
-    Returns ``False`` (leaving the model untouched) when any block uses a
-    different backend, a sliding window, or has no attention module — callers
-    should then fall back to no-cache decoding.
+    Recurrent mixers that keep their own inference state (OLMo-core's Kimi Delta
+    Attention with ``init_recurrent_cache``: delta-rule state + short-conv inputs per
+    row) are cached through that state instead. Returns ``False`` (leaving the model
+    untouched) when any block uses a different backend, a sliding window, has no
+    sequence mixer, or has a recurrent mixer without cache support — callers should
+    then fall back to no-cache decoding.
     """
     from olmo_core.nn.attention.backend import TorchAttentionBackend
 
     cached_cls = _cached_torch_backend_class()
-    attentions = _lm_attention_modules(model)
-    if len(attentions) != len(model.lm.blocks):
+    mixers = _lm_sequence_mixers(model)
+    if len(mixers) != len(model.lm.blocks):
         return False
+    attentions = _lm_attention_modules(model)
     for attention in attentions:
         backend = getattr(attention, "backend", None)
         if backend is None or type(backend) not in (TorchAttentionBackend, cached_cls):
@@ -308,12 +329,18 @@ def prepare_kv_caches(
             manager.cache_leftpad.copy_(leftpad)
         manager._has_leftpad = has_leftpad
         manager._position_mirror = 0
+    for mixer in _lm_recurrent_modules(model):
+        # The first forward after this is the prefill: each row's real tokens (after its
+        # left pad) are packed so pad tokens never enter the recurrent or conv state.
+        mixer.init_recurrent_cache(batch_size, leftpad=leftpad if has_leftpad else None)
 
 
 def free_kv_caches(model: Any) -> None:
-    """Drop all LM KV caches so subsequent forwards run uncached."""
+    """Drop all LM KV caches (and recurrent states) so subsequent forwards run uncached."""
     for attention in _lm_attention_modules(model):
         attention.kv_cache_manager = None
+    for mixer in _lm_recurrent_modules(model):
+        mixer.free_recurrent_cache()
 
 
 def rope_buffers(model: Any, max_seq_len: int) -> tuple[torch.Tensor, torch.Tensor]:
