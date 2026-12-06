@@ -21,11 +21,15 @@ from typing import Any, cast
 
 from olmo_eval.common.formatters import ChatFormatter, PPLFormatter
 from olmo_eval.evals.tasks.ruler_ablations import (
+    VT_TRACK_VARIANTS,
     VT_VARIANTS,
+    VTDistractorScorer,
+    VTExactSetScorer,
     fwe_ablate,
     fwe_variants,
     qa_drop_gold,
     vt_prompt,
+    vt_track,
 )
 from olmo_eval.common.metrics import Metric, RecallMetric
 from olmo_eval.common.scorers.base import Scorer
@@ -185,6 +189,8 @@ class RulerTask(Task):
             doc = fwe_ablate(doc, fwe_variant, index)
         if settings.get("drop_gold"):
             doc = qa_drop_gold(doc, self.task_type, self.context_size, index)
+        if track_variant := settings.get("vt_track"):
+            doc = vt_track(doc, track_variant, index)
         # Build the context by formatting the user template
         context_fields = dict(doc)
         if "context" not in context_fields:
@@ -270,7 +276,7 @@ class RulerTask(Task):
         }
         if isinstance(answer, list):
             metadata["all_gold_answers"] = answer
-        for field in ("dropped_gold_docs", "answer_in_remaining_docs"):
+        for field in ("dropped_gold_docs", "answer_in_remaining_docs", "vt_distractors"):
             if field in doc:
                 metadata[field] = doc[field]
         haystack = doc.get("context")
@@ -603,6 +609,20 @@ for _task_name, _task_config in RULER_TASKS.items():
                 f"ruler_{_task_name}",
                 _variant,
                 task_settings={**_v2_settings, "vt_ablation": _variant},
+                **_v2_sampling,
+            )
+        # Tracking ablations on top of `:v3`, see ruler_ablations.VT_TRACK_VARIANTS. Recall
+        # stays the primary metric; distractor recall and exact set tell tracking from listing.
+        for _variant in VT_TRACK_VARIANTS:
+            register_variant(
+                f"ruler_{_task_name}",
+                _variant,
+                task_settings={**_v2_settings, "prepend_example": "random", "vt_track": _variant},
+                metrics=(
+                    RecallMetric(),
+                    RecallMetric(name="vt_distractor_recall", scorer=VTDistractorScorer),
+                    RecallMetric(name="vt_exact_set", scorer=VTExactSetScorer),
+                ),
                 **_v2_sampling,
             )
     # `:closedbook` (QA only): `:v2` with the documents left out, see RULER_CLOSED_BOOK.

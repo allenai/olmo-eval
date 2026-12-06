@@ -74,3 +74,98 @@ def test_vt_prompt_variants():
     assert late.index("FILLER") < late.index("VAR AAA") < late.rindex("Question:")
     assert "AAAAA" in vt_prompt(q, ex, "vt_name5", redraw)
     assert vt_prompt(q, ex, "vt_3shot", redraw).count("they are:") == 4
+
+
+# --- VT tracking ablations (distractor chains, no right-hand sides) ---------------------
+
+import re  # noqa: E402
+
+from olmo_eval.common.types import Instance, LMOutput  # noqa: E402
+from olmo_eval.evals.tasks.ruler_ablations import (  # noqa: E402
+    VT_DISTRACTOR_CHAINS,
+    VT_STATEMENT,
+    VTDistractorScorer,
+    VTExactSetScorer,
+    vt_track,
+)
+
+_NOISE = "The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again."
+
+
+def _vt_track_doc(seed: int = 0) -> dict:
+    lines = [_NOISE] + [f" {_NOISE}"] * 120
+    chain = ["AAAAA", "BBBBB", "CCCCC", "DDDDD", "EEEEE"]
+    for k, (pos, name) in enumerate(zip((10, 30, 55, 80, 100), chain, strict=True)):
+        stmt = f"VAR {name} = 12345 " if k == 0 else f"VAR {name} = VAR {chain[k - 1]}  "
+        lines[pos] = f" {stmt}{_NOISE}"
+    context = "\n".join(lines)
+    return {"input": f"Memorize.\n\n{context}\n\nQuestion: Find all variables assigned 12345.",
+            "context": context, "outputs": chain, "query": "12345", "index": seed}
+
+
+def _chains(context: str) -> dict[str, str]:
+    """Each variable's resolved value, following its chain."""
+    rhs = {m.group(1): m.group(2) for m in VT_STATEMENT.finditer(context)}
+
+    def resolve(name: str) -> str:
+        r = rhs[name]
+        return resolve(r[4:]) if r.startswith("VAR ") else r
+
+    return {name: resolve(name) for name in rhs}
+
+
+def test_vt_distract_adds_chains_that_resolve_to_their_own_values():
+    doc = _vt_track_doc()
+    out = vt_track(doc, "vt_distract", 0)
+    values = _chains(out["context"])
+
+    assert out["outputs"] == doc["outputs"]
+    assert len(out["vt_distractors"]) == VT_DISTRACTOR_CHAINS * 5
+    assert {n for n, v in values.items() if v == "12345"} == set(doc["outputs"])
+    distractor_values = Counter(values[n] for n in out["vt_distractors"])
+    assert len(distractor_values) == VT_DISTRACTOR_CHAINS and set(distractor_values.values()) == {5}
+    assert abs(len(out["context"]) - len(doc["context"])) < len(_NOISE) + 2
+    assert out["input"] == doc["input"].replace(doc["context"], out["context"])
+    assert vt_track(doc, "vt_distract", 0) == out
+
+
+def test_vt_norhs_leaves_only_the_names():
+    out = vt_track(_vt_track_doc(), "vt_norhs", 0)
+
+    assert not VT_STATEMENT.search(out["context"]) and "12345" not in out["context"]
+    names = re.findall(r"VAR ([A-Z]+)", out["context"])
+    assert names == ["AAAAA", "BBBBB", "CCCCC", "DDDDD", "EEEEE"]
+    assert out["vt_distractors"] == []
+
+
+def test_vt_distract_norhs_has_25_bare_names():
+    out = vt_track(_vt_track_doc(), "vt_distract_norhs", 0)
+
+    assert not VT_STATEMENT.search(out["context"])
+    assert len(re.findall(r"VAR [A-Z]+", out["context"])) == 5 + len(out["vt_distractors"])
+
+
+def test_vt_tracking_scorers():
+    inst = Instance(
+        question="", gold_answer=["AAAAA", "BBBBB"], metadata={"vt_distractors": ["XXXXX", "YYYYY"]}
+    )
+
+    def scores(text):
+        out = LMOutput(text=text)
+        return VTDistractorScorer().score(inst, out), VTExactSetScorer().score(inst, out)
+
+    assert scores("AAAAA BBBBB") == (0.0, 1.0)
+    assert scores("AAAAA BBBBB XXXXX") == (0.5, 0.0)
+    assert scores("AAAAA") == (0.0, 0.0)
+
+
+def test_vt_tracking_variants_build_on_v3():
+    for variant in ("vt_distract", "vt_norhs", "vt_distract_norhs"):
+        task = get_task(f"ruler_vt__4096:{variant}")
+        v3 = get_task("ruler_vt__4096:v3")
+        assert task.config.task_settings == {**v3.config.task_settings, "vt_track": variant}
+        metrics = [m.name for m in task.config.metrics]
+        assert metrics == ["recall", "vt_distractor_recall", "vt_exact_set"]
+        assert task.config.sampling_params == v3.config.sampling_params
+    with pytest.raises(KeyError):
+        get_task("ruler_niah_s_1__4096:vt_distract")

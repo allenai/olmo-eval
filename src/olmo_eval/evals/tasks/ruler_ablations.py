@@ -15,6 +15,8 @@ Every rewrite is deterministic in the instance index and checked: the gold must 
 top 3 of the whole text, or the instance raises.
 
 VT (``vt_ablation`` task setting) varies what precedes the question; see ``vt_prompt``.
+VT (``vt_track`` task setting) adds distractor chains and/or removes the assignments'
+right-hand sides, to tell tracking from listing every variable; see ``vt_track``.
 
 QA (``drop_gold`` task setting, ``:nogold``): the instance's gold documents are removed and
 the remaining documents renumbered 1..n; see ``qa_drop_gold``. A model that still answers
@@ -31,8 +33,12 @@ import re
 import string
 from collections import Counter
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from olmo_eval.common.scorers.base import Scorer
+from olmo_eval.common.types import Instance, LMOutput
 
 FWE_WORD = re.compile(r"\b[a-z]{6}\b")
 #: FWE ablations: tail-swap sizes (words), required spans (segments of 10), gold-block depths (%).
@@ -189,6 +195,119 @@ def vt_prompt(question: str, example: str, variant: str, redraw) -> str:
         q = question.rfind("Question:")
         return question[:q] + ex + "\n\n" + question[q:]
     return ex + "\n\n" + question
+
+
+#: VT tracking ablations, on top of `:v3`: does the model follow the chain, or list every
+#: variable it saw? RULER's VT haystack holds only the gold chain's names, and VT scores
+#: recall, so listing every ``VAR`` name scores full marks without tracking anything.
+#: - ``vt_distract``: VT_DISTRACTOR_CHAINS more chains of the same length, each with its own
+#:   names and value, interleaved with the gold chain (upstream RULER's ``num_chains``).
+#: - ``vt_norhs``: every assignment loses its right-hand side (``VAR X = 12345`` becomes
+#:   ``VAR X``), so the query value appears nowhere and the task cannot be solved.
+#: - ``vt_distract_norhs``: both.
+VT_TRACK_VARIANTS = ("vt_distract", "vt_norhs", "vt_distract_norhs")
+VT_DISTRACTOR_CHAINS = 4
+VT_STATEMENT = re.compile(r"VAR ([A-Z]+) = (VAR [A-Z]+|\d+)")
+
+
+def vt_track(doc: dict[str, Any], variant: str, index: int) -> dict[str, Any]:
+    """A VT data row with its haystack rewritten by ``variant`` (see VT_TRACK_VARIANTS).
+
+    Distractor statements go at the start of noise lines, as the data's own statements do,
+    each chain in order down the text at random lines drawn from the instance index. Noise
+    lines are removed until as many characters are gone as were added, so the text keeps
+    about its nominal length. The gold answer is unchanged; the row gains ``vt_distractors``.
+    """
+    if variant not in VT_TRACK_VARIANTS:
+        raise ValueError(f"unknown VT tracking variant {variant!r}")
+    seed = doc.get("index", index)
+    ctx = doc["context"]
+    lines = ctx.split("\n")
+    gold_lines = [k for k, line in enumerate(lines) if VT_STATEMENT.search(line)]
+    statements = [VT_STATEMENT.search(lines[k]) for k in gold_lines]
+    if len(gold_lines) < 2 or len(statements) != len({m.group(1) for m in statements}):
+        raise ValueError(f"VT row {seed}: not one chain of distinct variables")
+    hops = len(gold_lines)
+    distractors: list[str] = []
+    if variant in ("vt_distract", "vt_distract_norhs"):
+        rng = random.Random(f"ruler-vt-track-{seed}")
+        taken = {m.group(1) for m in statements} | {"VAR"}
+        values = {str(doc.get("query", ""))}
+        width = len(statements[0].group(1))
+        noise = [k for k in range(1, len(lines)) if k not in gold_lines]
+        slots = rng.sample(noise, VT_DISTRACTOR_CHAINS * hops)
+        added = 0
+        for c in range(VT_DISTRACTOR_CHAINS):
+            names = []
+            for _ in range(hops):
+                while (n := "".join(rng.choices(string.ascii_uppercase, k=width))) in taken:
+                    pass
+                taken.add(n)
+                names.append(n)
+            while (value := str(rng.randint(10000, 99999))) in values:
+                pass
+            values.add(value)
+            distractors += names
+            rhs = [value] + [f"VAR {n}" for n in names[:-1]]
+            chain_slots = sorted(slots[c * hops : (c + 1) * hops])
+            for k, name, r in zip(chain_slots, names, rhs, strict=True):
+                # The data writes "VAR X = 12345 " and "VAR Y = VAR X  " before the noise.
+                stmt = f"VAR {name} = {r} " + ("" if r.isdigit() else " ")
+                body = lines[k].lstrip(" ")
+                lines[k] = lines[k][: len(lines[k]) - len(body)] + stmt + body
+                added += len(stmt)
+        used = set(gold_lines) | set(slots)
+        spare = [k for k in range(1, len(lines)) if k not in used]
+        rng.shuffle(spare)
+        drop = set()
+        for k in spare:
+            if added <= 0:
+                break
+            drop.add(k)
+            added -= len(lines[k]) + 1
+        lines = [line for k, line in enumerate(lines) if k not in drop]
+    new_ctx = "\n".join(lines)
+    if variant in ("vt_norhs", "vt_distract_norhs"):
+        new_ctx = VT_STATEMENT.sub(lambda m: f"VAR {m.group(1)}", new_ctx)
+    if doc["input"].count(ctx) != 1:
+        raise ValueError(f"VT row {seed}: the context is not in the input exactly once")
+    return {
+        **doc,
+        "input": doc["input"].replace(ctx, new_ctx, 1),
+        "context": new_ctx,
+        "vt_distractors": distractors,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class VTDistractorScorer(Scorer):
+    """Fraction of an instance's distractor variables named in the answer (0 without any)."""
+
+    name: str = "vt_distractor_recall"
+
+    def score(self, instance: Instance, output: LMOutput) -> float:
+        names = (instance.metadata or {}).get("vt_distractors") or []
+        if not names or output.text is None:
+            return 0.0
+        text = output.text.lower()
+        return sum(n.lower() in text for n in names) / len(names)
+
+
+@dataclass(frozen=True, slots=True)
+class VTExactSetScorer(Scorer):
+    """1 when the answer names every gold variable and no distractor, else 0."""
+
+    name: str = "vt_exact_set"
+
+    def score(self, instance: Instance, output: LMOutput) -> float:
+        if output.text is None or not instance.gold_answer:
+            return 0.0
+        text = output.text.lower()
+        gold = instance.gold_answer
+        gold = gold if isinstance(gold, list) else [gold]
+        names = (instance.metadata or {}).get("vt_distractors") or []
+        all_gold = all(str(g).lower() in text for g in gold)
+        return float(all_gold and not any(n.lower() in text for n in names))
 
 
 #: Gold documents of each RULER QA instance (scripts/internal/build_ruler_qa_gold_docs.py).
