@@ -2363,13 +2363,11 @@ AppArmor policy must also permit unprivileged user namespaces; Docker's
 [user namespace restrictions](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions)
 for host configuration options.
 
-A mock run exercises plumbing, not
-proof quality. For published runs, use the built image's immutable digest in the
-harness configuration. For a real model, explicitly configure its provider in
-the harness and choose its output-token budget and sampling parameters; the task
-inherits the runner's generation defaults.
+The mock provider verifies request generation and scoring integration. For
+benchmark runs, use the built image's immutable digest in the harness, configure
+the model provider, and specify the output-token budget and sampling parameters.
 
-`minif2f` keeps its single-sample pass@1 configuration. The sampled variants use
+The base `minif2f` task uses single-sample pass@1. The sampled variants use
 the same prompt and Lean scorer, with temperature 0.6, top_p 0.95, and
 `max_tokens=None` (generate up to the model's context limit), following
 LiveCodeBench's default sampling setup in this repository:
@@ -2382,10 +2380,10 @@ LiveCodeBench's default sampling setup in this repository:
 | `minif2f:pass_at_16` | 16 | pass@1, @4, @8, @16 | pass@16 |
 
 Each proof is checked once; all metrics reuse its score. Lower-k estimates use
-the complete sample pool, not just the first k outputs. Attempts are independent
-generations without compiler feedback. The sampled `pass_at_1` variant differs
-from the original task's greedy, 512-token default. These sampling choices do not
-claim numerical parity with a published miniF2F evaluation.
+the complete sample pool. The sampled `pass_at_1` variant uses the same sampling
+settings as the other sampled variants; the base task defaults to greedy decoding
+with a 512-token limit. Results are specific to the prompt, sampling configuration,
+and verifier environment used in the run.
 
 Select a variant with `-t minif2f:pass_at_16`. To bound generation, add a task
 override such as `-t minif2f:pass_at_16 -o max_tokens=16384`, choosing a limit that
@@ -2414,30 +2412,35 @@ Preparation and candidate checking have separate wall-clock budgets:
   mismatched environments, corrupt caches, sandbox failures, and unknown checker
   failures remain evaluation errors; they do not become zero scores.
 
-The candidate budget includes loading Mathlib; it is not a pure tactic/search
-budget. Record hardware, memory limits, and concurrency when comparing runs.
+The candidate budget includes loading Mathlib. Record hardware, memory limits,
+and concurrency when comparing runs.
 The scorer saves phase timings, cache-hit status/key, timeout flags, and bounded
-diagnostics in each prediction's `execution_result`. Compiler-error evidence is
-collected before trimming those diagnostics, so verbose output cannot hide it.
-Compiler/project pins,
-permitted axioms, and both budgets are serialized into task identity.
+diagnostics in each prediction's `execution_result`. Grading evidence is retained
+separately from saved log tails. Compiler and project pins, permitted axioms, and
+both budgets are serialized into task identity.
 
 These are initial limits calibrated with sequential WSL2 checks on an Intel
 Core i5-1135G7, with a 5 GiB memory cap and 1–2 GiB swap cap. Known proofs with the
 full `import Mathlib` header took 363–565 seconds for candidate checking and
 403–606 seconds for cold reference preparation. The full runner also accepted a
-hand-written `mathd_algebra_44` proof through the replay provider and rejected an
-invalid mock response. These checks validate execution, not model quality or a
-worst-case runtime for all 244 test problems. Validate the limits on the intended
-evaluation hardware before publishing results.
+handwritten `mathd_algebra_44` proof through the replay provider and rejected an
+invalid mock response. These checks establish execution behavior for the tested
+fixtures. Validate the limits on the intended evaluation hardware before
+publishing benchmark results.
 
 Comparator's [documented interface](https://github.com/leanprover/lean4/blob/v4.36.0/src/lake/Lake/CLI/Help.lean)
 and [implementation](https://github.com/leanprover/lean4/blob/v4.36.0/src/lake/Lake/CLI/Check.lean)
-define the checking boundary. The adapter deliberately does not interpret every
-exit code 1 as a wrong answer: that code also covers failed checking processes.
+define the checking boundary. Exit code 1 can indicate either a rejected proof
+or a failed checking process; the adapter requires evidence of a proof rejection
+before assigning zero.
 
-Run the compiler-free checks with
-`uv run pytest tests/common/test_lean_comparator.py tests/evals/tasks/test_minif2f.py tests/evals/extract/test_lean.py`.
+Run the compiler-free checks with:
+
+```bash
+uv run pytest tests/common/test_lean_comparator.py tests/common/test_lean_diagnostics.py \
+    tests/evals/tasks/test_minif2f.py tests/evals/extract/test_lean.py
+```
+
 On Linux with `/opt/lean-env` provisioned, run
 `uv run pytest tests/integration/test_lean_comparator.py -v` for real proof checks.
 
@@ -2451,11 +2454,11 @@ uv run --frozen --no-default-groups --extra sandbox --with pytest \
 
 This uses the example harness through `SandboxManager`, including file staging,
 the injected SWE-ReX server, and comparator's nested sandbox. Lightweight fixtures
-check proof rejection, pass@k aggregation, cache reuse/protection, separate deadlines, and a Mathlib
-import under a 1.5 GiB container limit. They do not measure full miniF2F throughput.
+check proof rejection, pass@k aggregation, cache protection, separate deadlines,
+and a Mathlib import under a 1.5 GiB container limit.
 Set `OLMO_EVAL_LEAN_TEST_HARNESS` to a custom harness YAML to test a local runtime
-image with an existing Lean environment mounted read-only. This checks the scoring
-integration; the self-contained image still needs its own runtime check.
+image with an existing Lean environment mounted read-only. Validate the
+self-contained image separately when using this override.
 
 ## Development
 
