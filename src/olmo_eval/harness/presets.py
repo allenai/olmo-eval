@@ -85,8 +85,9 @@ class HarnessPresets:
     def default(name: str) -> HarnessConfig:
         """Default preset with vllm_server and at most 64 loglikelihood requests in flight.
 
-        Batching is ``auto``: streaming with 256 requests in flight on vllm_server, and
-        batched on in-process engines such as SGLang and on API providers.
+        Batching is ``auto``: streaming with 256 requests in flight on a vllm_server the run
+        starts, and batched on an external server (``base_url``), on in-process engines such
+        as SGLang and on API providers.
         """
 
         return HarnessConfig(

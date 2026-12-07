@@ -12,14 +12,14 @@ class BatchStrategy(StrEnum):
 
     BATCHED = "batched"  # Process in chunks with continuous dispatch
     STREAMING = "streaming"  # Stream items directly to provider
-    AUTO = "auto"  # Streaming on vllm_server, batched on every other provider
+    AUTO = "auto"  # Streaming on a vllm_server the run starts, batched everywhere else
 
 
 # Default values
 DEFAULT_CHUNK_SIZE = 64
 DEFAULT_CHUNK_TIMEOUT = 5.0
 # Requests a vllm_server worker keeps in flight when ``auto`` picks streaming and no limit
-# is set. In the H293 runs, generation ran 1.8-3.3x faster at 256 than at the old 32 on
+# is set. In throughput benchmarks, generation ran 1.8-3.3x faster at 256 than at the old 32 on
 # workloads with many requests, from 0.6B to 32B and on H100 and B300. The provider's HTTP
 # clients hold at most 100 connections, so at most 100 of these reach the server at once,
 # in those runs as now; 128, 256 and 512 ran equally fast, and 64 was slower.
@@ -80,19 +80,21 @@ class BatchConfig:
             )
 
     def resolve(
-        self, provider_kind: str, max_concurrency: int | None
+        self, provider_kind: str, max_concurrency: int | None, *, external: bool = False
     ) -> tuple[BatchConfig, int | None]:
         """The strategy and request limit a worker runs with on ``provider_kind``.
 
-        An ``auto`` config streams on vllm_server, with ``AUTO_STREAMING_MAX_IN_FLIGHT``
-        requests in flight unless ``max_concurrency`` sets a limit. It is batched on every
-        other provider, and wherever a chunk size or batch sequence budget is set, since
-        only batches use them. Any other config, and ``max_concurrency``, pass through.
+        An ``auto`` config streams on a vllm_server the run starts itself, with
+        ``AUTO_STREAMING_MAX_IN_FLIGHT`` requests in flight unless ``max_concurrency`` sets a
+        limit. It is batched on every other provider, on an ``external`` server (one given
+        by ``base_url``, which other clients may share), and wherever a chunk size or batch
+        sequence budget is set, since only batches use them. Any other config, and
+        ``max_concurrency``, pass through.
         """
         if self.strategy != BatchStrategy.AUTO:
             return self, max_concurrency
         sized = self.chunk_size != "auto" or self.max_batch_sequences is not None
-        if provider_kind not in self._AUTO_STREAMING or sized:
+        if provider_kind not in self._AUTO_STREAMING or external or sized:
             return replace(self, strategy=BatchStrategy.BATCHED), max_concurrency
         limit = max_concurrency if max_concurrency is not None else AUTO_STREAMING_MAX_IN_FLIGHT
         return replace(self, strategy=BatchStrategy.STREAMING), limit

@@ -85,7 +85,9 @@ def inference_worker(
 
         # Picked before the provider starts: an ``auto`` strategy also sets its request limit.
         batch_config, max_concurrency = (harness_config.batching or BatchConfig()).resolve(
-            provider_kind, provider_config.max_concurrency or harness_config.max_concurrency
+            provider_kind,
+            provider_config.max_concurrency or harness_config.max_concurrency,
+            external=bool(provider_config.base_url),
         )
         provider_kwargs = dict(provider_config.kwargs) if provider_config.kwargs else {}
 

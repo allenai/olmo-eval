@@ -45,6 +45,14 @@ def test_auto_stays_batched_on_every_other_provider(kind: str, limit: int | None
     resolved.validate_for_provider(kind)
 
 
+@pytest.mark.parametrize("limit", [None, 16])
+def test_auto_stays_batched_on_an_external_vllm_server(limit: int | None) -> None:
+    resolved, resolved_limit = BatchConfig.auto().resolve("vllm_server", limit, external=True)
+
+    assert resolved == BatchConfig.batched()
+    assert resolved_limit == limit
+
+
 @pytest.mark.parametrize("config", [BatchConfig.batched(), BatchConfig.streaming()])
 @pytest.mark.parametrize("limit", [None, 16])
 def test_explicit_settings_pass_through(config: BatchConfig, limit: int | None) -> None:
@@ -178,3 +186,17 @@ def test_the_worker_keeps_a_set_limit(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert seen["run_limit"] == 48
     assert apply_worker_configs(config, {"w0": seen["reported"]}).provider.max_concurrency == 48
+
+
+def test_the_worker_keeps_an_external_vllm_server_batched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = get_harness_preset("default").with_provider(
+        ProviderConfig(kind="vllm_server", model="m", base_url="http://shared:8000/v1")
+    )
+
+    seen = _run_worker(monkeypatch, config)
+
+    assert seen["batching"].strategy == BatchStrategy.BATCHED
+    assert seen["run_limit"] != AUTO_STREAMING_MAX_IN_FLIGHT
+    assert seen["provider"].max_concurrency != AUTO_STREAMING_MAX_IN_FLIGHT

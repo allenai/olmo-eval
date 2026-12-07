@@ -67,9 +67,9 @@ def apply_worker_configs(
             )
     if str(requested.provider.kind) == "sglang" and not first.provider.resolved_runtime:
         raise RuntimeError("SGLang workers did not report resolved runtime identity")
-    # Do not copy worker-local GPU allocation, log paths or metrics destinations. The
-    # request limit is kept when the worker chose it (an ``auto`` batching config does),
-    # so a replayed config runs with the same limit.
+    # Do not copy worker-local GPU allocation, log paths or metrics destinations. When the
+    # requested config sets no request limit, the worker's limit is recorded (the one an
+    # ``auto`` batching config chose, or the harness's), so a replayed config runs with it.
     return replace(
         requested,
         provider=replace(

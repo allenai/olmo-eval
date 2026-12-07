@@ -423,6 +423,7 @@ async def process_batch_per_request(
     max_concurrency: int | None = None,
     worker_logger: logging.Logger | None = None,
     clock: ShareClock | None = None,
+    flush_metrics: bool = True,
 ) -> None:
     """Process a batch as single-request provider calls, queueing each result when it ends.
 
@@ -431,7 +432,8 @@ async def process_batch_per_request(
     up to the same limit the provider would apply, its ``max_concurrency``, or the
     harness's ``loglikelihood_concurrency`` for loglikelihood requests when that is lower.
     A result is queued as soon as its request finishes, so one slow request does not hold
-    back the others. The inference metrics are flushed once for the whole batch.
+    back the others. The inference metrics are flushed once for the whole batch, unless
+    ``flush_metrics`` is false and the caller flushes them.
 
     Each request is a unit on the worker's clock, as in the streaming strategy, so its
     worker time is an even split of the wall time it overlapped with other requests.
@@ -459,7 +461,8 @@ async def process_batch_per_request(
     try:
         # The first error (a terminal provider error) propagates as itself.
         await asyncio.gather(*tasks)
-        _flush_batch_metrics(harness, items, worker_logger or logger)
+        if flush_metrics:
+            _flush_batch_metrics(harness, items, worker_logger or logger)
     finally:
         for task in tasks:
             task.cancel()
@@ -475,6 +478,7 @@ async def process_items(
     show_progress: bool = True,
     clock: ShareClock | None = None,
     per_request: bool = False,
+    flush_metrics: bool = True,
 ) -> None:
     """Process queue items, batching where possible.
 
@@ -495,6 +499,9 @@ async def process_items(
         per_request: Send each request of a batch to the provider on its own and
             queue its result as soon as it finishes, instead of when the whole batch
             has. See :func:`process_batch_per_request`.
+        flush_metrics: Flush the inference metrics once per batch and once for the chat
+            requests. A caller that sends items one at a time, as the streaming strategy
+            does, passes False and flushes them in groups instead.
     """
     from olmo_eval.common.types import RequestType, SamplingParams
     from olmo_eval.runners.asynq.batching import BatchConfig
@@ -532,10 +539,10 @@ async def process_items(
                 and BatchConfig.dispatches_per_request(str(harness.config.provider.kind))
             ):
                 await process_batch_per_request(
-                    batch, harness, result_queue, max_concurrency, log, clock
+                    batch, harness, result_queue, max_concurrency, log, clock, flush_metrics
                 )
             else:
-                await process_batch(batch, harness, result_queue, log, clock)
+                await process_batch(batch, harness, result_queue, log, clock, flush_metrics)
 
     if chat_items:
         from olmo_eval.inference.dispatch import dispatch_concurrent
@@ -569,7 +576,8 @@ async def process_items(
                 max_in_flight=max_concurrency or len(chat_items),
             )
 
-        _flush_batch_metrics(harness, chat_items, log)
+        if flush_metrics:
+            _flush_batch_metrics(harness, chat_items, log)
 
 
 __all__ = [
