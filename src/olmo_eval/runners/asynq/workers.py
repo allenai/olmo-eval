@@ -265,15 +265,21 @@ def inference_worker(
                 )
 
             concurrency_str = max_concurrency or "unlimited"
+            loglikelihood_str = (
+                f", loglikelihood_max_in_flight={harness_config.loglikelihood_concurrency}"
+                if harness_config.loglikelihood_concurrency is not None
+                and batch_config.dispatches_per_request(provider_kind)
+                else ""
+            )
             if batch_config.strategy == "streaming":
                 worker_logger.info(
                     f"Inference worker ready (strategy={batch_config.strategy}, "
-                    f"max_in_flight={concurrency_str})"
+                    f"max_in_flight={concurrency_str}{loglikelihood_str})"
                 )
             else:
                 worker_logger.info(
                     f"Inference worker ready (strategy={batch_config.strategy}, "
-                    f"chunk_size={batch_config.chunk_size})"
+                    f"chunk_size={batch_config.chunk_size}{loglikelihood_str})"
                 )
 
             if init_queue is not None:

@@ -43,6 +43,10 @@ class HarnessConfig:
     required_secrets: tuple[str, ...] = ()
     max_turns: int | None = None
     max_concurrency: int | None = None
+    # Most loglikelihood requests a worker keeps in flight, below the overall request
+    # limit. None applies no separate limit. In-process engines batch inside the engine
+    # and ignore it.
+    loglikelihood_concurrency: int | None = None
     scoring_concurrency: int | None = None
     scoring_process_pools: Mapping[str, ProcessScoringPoolConfig] = field(default_factory=dict)
     sandboxes: tuple[SandboxConfig, ...] = ()
@@ -62,6 +66,11 @@ class HarnessConfig:
     _resolved_tools_cache: tuple[Tool, ...] | None = field(
         default=None, repr=False, compare=False, hash=False
     )
+
+    def __post_init__(self) -> None:
+        limit = self.loglikelihood_concurrency
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError("loglikelihood_concurrency must be a positive integer or None")
 
     @property
     def tool_names(self) -> tuple[str, ...]:
@@ -143,6 +152,8 @@ class HarnessConfig:
             d["max_turns"] = self.max_turns
         if self.max_concurrency is not None:
             d["max_concurrency"] = self.max_concurrency
+        if self.loglikelihood_concurrency is not None:
+            d["loglikelihood_concurrency"] = self.loglikelihood_concurrency
         if self.scoring_concurrency is not None:
             d["scoring_concurrency"] = self.scoring_concurrency
         if self.scoring_process_pools:
@@ -221,6 +232,7 @@ class HarnessConfig:
             required_secrets=tuple(data.get("required_secrets", [])),
             max_turns=data.get("max_turns"),
             max_concurrency=data.get("max_concurrency"),
+            loglikelihood_concurrency=data.get("loglikelihood_concurrency"),
             scoring_concurrency=data.get("scoring_concurrency"),
             scoring_process_pools=scoring_process_pools,
             sandboxes=sandboxes,
@@ -305,6 +317,7 @@ def harness_config(
     required_secrets: Sequence[str] = (),
     max_turns: int | None = None,
     max_concurrency: int | None = None,
+    loglikelihood_concurrency: int | None = None,
     scoring_concurrency: int | None = None,
     scoring_process_pools: Mapping[str, ProcessScoringPoolConfig] | None = None,
     sandboxes: Sequence[SandboxConfig] = (),
@@ -329,6 +342,8 @@ def harness_config(
         required_secrets: Environment variable names for tools.
         max_turns: Maximum turns for agent scaffolds (None = scaffold default).
         max_concurrency: Maximum concurrent tool executions for agent scaffolds.
+        loglikelihood_concurrency: Most loglikelihood requests a worker keeps in flight,
+            below the overall limit (None = no separate limit).
         scoring_concurrency: Maximum concurrent scoring operations (default 8).
         scoring_process_pools: Named process pools for CPU-heavy process scorers.
         sandboxes: Sandbox configurations for isolated tool execution.
@@ -358,6 +373,7 @@ def harness_config(
         required_secrets=tuple(required_secrets),
         max_turns=max_turns,
         max_concurrency=max_concurrency,
+        loglikelihood_concurrency=loglikelihood_concurrency,
         scoring_concurrency=scoring_concurrency,
         scoring_process_pools=scoring_process_pools or {},
         sandboxes=tuple(sandboxes),
