@@ -23,7 +23,7 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Change**: requests ask vLLM for the top 1 prompt logprob at each prompt position
   instead of the top 5. Scoring reads only the prompt token's own logprob, which vLLM
   always returns, and whether that token is the argmax, so the computed values are the
-  same. In the H293 runs, scores matched item by item on Olmo-3-1025-7B MMLU RC (H100 and
+  same. In throughput benchmarks, scores matched item by item on Olmo-3-1025-7B MMLU RC (H100 and
   B300) and HellaSwag RC. On Olmo-3-1125-32B MMLU RC, 3 of 14,042 items flipped (0.5848 to
   0.5850), against 2 items between two top-5 runs.
 - **Identity**: task hashes and the model hash do not change. Results from before and
