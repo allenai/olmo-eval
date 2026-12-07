@@ -35,7 +35,7 @@ fetched page content, and do not invent citations."""
 
 
 # Loglikelihood requests in flight per worker. On H100 and B300, MMLU RC ran 1.1-1.4x faster
-# at 64 than at 32, and HellaSwag RC ran about 2x slower at 256 than at 64 (H293).
+# at 64 than at 32, and HellaSwag RC ran about 2x slower at 256 than at 64.
 DEFAULT_LOGLIKELIHOOD_CONCURRENCY = 64
 
 
