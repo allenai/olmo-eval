@@ -129,6 +129,10 @@ openhands = [
 ]
 sandbox = [
     "swe-rex[modal] @ git+https://github.com/jdahm/SWE-ReX.git@johannd/ai2",
+    # Beaker jobs install without the lock, so they took the newest Modal. Modal 1.7.0
+    # (2026-12-01) refuses image builder version 2023.12, the workspace default, and every
+    # sandbox failed to start. 1.6.4 is the client every earlier code run used.
+    "modal==1.6.4",
 ]
 # Test log parsers and grading for SWE-bench external evals.
 swebench = [
