@@ -10,6 +10,17 @@ so the prompt keeps its length, its ``...`` separators and its wording.
   a window must cover at least m segments for the gold to win.
 - ``depth<d>``: the gold words are dense in one block (10% of the words) at depth d%, and
   3 decoy words are spread over the rest, below the gold in total.
+- ``swap_<where><K>`` (head/tail conflict): in a block of K words, the block's own 3 most
+  frequent words are renamed to 3 fresh decoys, so a reader of only that block answers the
+  decoys while the whole text's top 3 stay the gold. ``where`` is ``head`` (the first K words,
+  decoys A), ``tail`` (the last K, decoys B), ``both`` (A at the start and B at the end) or
+  ``mid`` (a block in the middle, decoys C: a control, since neither a global counter nor an
+  end reader should be moved by it). Unlike ``tail<K>``, which renames the gold words, this
+  renames whatever the block's top 3 are, so it also works where a block's top 3 is not the gold.
+- ``shuffle``: the coded words are put in a new random order, seeded per instance; counts,
+  gold and the ``...`` separators stay. Upstream RULER shuffles every list with the fixed seed
+  42, so all instances at a length share one order (which ranks sit at the head and the tail),
+  and only the strings differ; this variant gives each instance its own order.
 
 Every rewrite is deterministic in the instance index and checked: the gold must be the strict
 top 3 of the whole text, or the instance raises.
@@ -51,12 +62,20 @@ FWE_BLOCK = 0.10
 #: the top word is ~40% of the text, so K swapped words give a decoy ~0.4 K, which must stay
 #: below the 3rd gold word (~10% of the rest).
 FWE_MIN_WORDS = {4096: 624, 8192: 1172, 16384: 2584, 32768: 4824, 65536: 9721, 131072: 19553}
+#: Head/tail conflict: block sizes (words) and where the blocks go. A block may be at most a
+#: tenth of the fewest coded words at the length (``both`` edits two blocks), which keeps the
+#: gold the strict top 3 with room to spare; the rewrite checks it per instance anyway.
+FWE_SWAP_K = (60, 200)
+FWE_SWAP_WHERE = ("head", "tail", "both", "mid")
+FWE_SWAP_FRACTION = 10
 
 
 def fwe_variants(length: int) -> list[str]:
     """The FWE ablation variants valid at a nominal length."""
     tails = [f"tail{k}" for k in FWE_TAIL_K if 6 * k <= FWE_MIN_WORDS[length]]
-    return [*tails, *(f"span{m}" for m in FWE_SPAN_M), *(f"depth{d}" for d in FWE_DEPTH)]
+    swaps = [f"swap_{where}{k}" for k in FWE_SWAP_K if FWE_SWAP_FRACTION * k <= FWE_MIN_WORDS[length]
+             for where in FWE_SWAP_WHERE]
+    return [*tails, *(f"span{m}" for m in FWE_SPAN_M), *(f"depth{d}" for d in FWE_DEPTH), *swaps, "shuffle"]
 
 
 def _fresh_words(rng: random.Random, n: int, taken: set[str]) -> list[str]:
@@ -147,11 +166,83 @@ def fwe_rewrite(context: str, gold: Sequence[str], variant: str, seed: Any) -> t
     return "".join(out), list(new_gold), sorted(local)
 
 
+def _rename_block_top3(words: list[str], a: int, b: int, decoys: Sequence[str]) -> None:
+    """In place: rename the 3 most frequent words of ``words[a:b]`` to ``decoys``, in that block
+    only, so the block's strict top 3 are the decoys. Ranks tie-break by first appearance; if
+    the block's 3rd and 4th words tie, one occurrence of the 4th also becomes the 3rd decoy."""
+    block = words[a:b]
+    count = Counter(block)
+    first: dict[str, int] = {}
+    for i, w in enumerate(block):
+        first.setdefault(w, i)
+    ranked = sorted(count, key=lambda w: (-count[w], first[w]))
+    rename = dict(zip(ranked[:3], decoys))
+    new = [rename.get(w, w) for w in block]
+    if len(ranked) > 3 and count[ranked[2]] == count[ranked[3]]:
+        new[new.index(ranked[3])] = decoys[2]
+    words[a:b] = new
+
+
+def fwe_swap(context: str, gold: Sequence[str], variant: str, seed: Any) -> tuple[str, dict[str, list[str]]]:
+    """Head/tail conflict rewrite (``swap_<where><K>``); return (context, decoys by block)."""
+    spans = [m.span() for m in FWE_WORD.finditer(context)]
+    old = [context[a:b] for a, b in spans]
+    n = len(old)
+    where, k = re.fullmatch(r"swap_(head|tail|both|mid)(\d+)", variant).groups()
+    k = int(k)
+    if FWE_SWAP_FRACTION * k > n:
+        raise ValueError(f"FWE {variant} (seed {seed}): {n} words is too few for a {k}-word block")
+    rng = random.Random(f"ruler-fwe-{variant}-{seed}")
+    taken = set(old)
+    sets = dict(zip(("head", "tail", "mid"), (_fresh_words(rng, 3, taken) for _ in range(3))))
+    blocks = {"head": (0, k), "tail": (n - k, n), "mid": ((n - k) // 2, (n - k) // 2 + k)}
+    used = {"head": ["head"], "tail": ["tail"], "both": ["head", "tail"], "mid": ["mid"]}[where]
+    new = list(old)
+    for name in used:
+        _rename_block_top3(new, *blocks[name], sets[name])
+    assert len(new) == n
+    if _top3_strict(new) != set(gold):
+        raise ValueError(f"FWE {variant} (seed {seed}): the gold is not the strict top 3")
+    for name in used:
+        a, b = blocks[name]
+        if _top3_strict(new[a:b]) != set(sets[name]):
+            raise ValueError(f"FWE {variant} (seed {seed}): the {name} block's top 3 are not its decoys")
+    out, pos = [], 0
+    for (a, b), w in zip(spans, new):
+        out += [context[pos:a], w]
+        pos = b
+    out.append(context[pos:])
+    return "".join(out), {name: sets[name] for name in used}
+
+
+def fwe_shuffle(context: str, gold: Sequence[str], seed: Any) -> str:
+    """The context with its coded words in a new order seeded by the instance (``shuffle``)."""
+    spans = [m.span() for m in FWE_WORD.finditer(context)]
+    new = [context[a:b] for a, b in spans]
+    random.Random(f"ruler-fwe-shuffle-{seed}").shuffle(new)
+    if _top3_strict(new) != set(gold):
+        raise ValueError(f"FWE shuffle (seed {seed}): the gold is not the strict top 3")
+    out, pos = [], 0
+    for (a, b), w in zip(spans, new):
+        out += [context[pos:a], w]
+        pos = b
+    out.append(context[pos:])
+    return "".join(out)
+
+
 def fwe_ablate(doc: dict[str, Any], variant: str, index: int) -> dict[str, Any]:
     """An FWE data row with its context rewritten by ``variant``."""
     seed = doc.get("index", index)
     gold = list(doc.get("outputs") or doc.get("answer") or [])
-    ctx, new_gold, decoys = fwe_rewrite(doc["context"], gold, variant, seed)
+    if variant == "shuffle":
+        ctx, new_gold, decoys, extra = fwe_shuffle(doc["context"], gold, seed), gold, [], {}
+    elif variant.startswith("swap_"):
+        ctx, by_block = fwe_swap(doc["context"], gold, variant, seed)
+        new_gold, decoys = gold, sorted(w for ws in by_block.values() for w in ws)
+        extra = {"fwe_decoys": by_block}
+    else:
+        ctx, new_gold, decoys = fwe_rewrite(doc["context"], gold, variant, seed)
+        extra = {}
     return {
         **doc,
         "input": doc["input"].replace(doc["context"], ctx, 1),
@@ -159,6 +250,7 @@ def fwe_ablate(doc: dict[str, Any], variant: str, index: int) -> dict[str, Any]:
         "outputs": new_gold,
         "answer": new_gold,
         "decoys": decoys,
+        **extra,
     }
 
 

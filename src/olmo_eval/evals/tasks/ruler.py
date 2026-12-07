@@ -276,7 +276,7 @@ class RulerTask(Task):
         }
         if isinstance(answer, list):
             metadata["all_gold_answers"] = answer
-        for field in ("dropped_gold_docs", "answer_in_remaining_docs", "vt_distractors"):
+        for field in ("dropped_gold_docs", "answer_in_remaining_docs", "vt_distractors", "fwe_decoys"):
             if field in doc:
                 metadata[field] = doc[field]
         haystack = doc.get("context")

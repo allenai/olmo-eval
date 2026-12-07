@@ -7,7 +7,13 @@ from collections import Counter
 import pytest
 
 from olmo_eval.evals.tasks.common.registry import get_task
-from olmo_eval.evals.tasks.ruler_ablations import FWE_WORD, fwe_ablate, fwe_variants, vt_prompt
+from olmo_eval.evals.tasks.ruler_ablations import (
+    FWE_WORD,
+    _rename_block_top3,
+    fwe_ablate,
+    fwe_variants,
+    vt_prompt,
+)
 
 
 def _fwe_doc(n_words: int = 3000, seed: int = 0) -> dict:
@@ -59,6 +65,64 @@ def test_fwe_variants_respect_the_tail_limit():
     assert fwe_variants(4096)[0] == "tail60" and "tail200" not in fwe_variants(4096)
     assert "tail1000" in fwe_variants(65536) and "tail1000" not in fwe_variants(32768)
     assert get_task("ruler_fwe__65536:tail1000").config.task_settings["fwe_ablation"] == "tail1000"
+
+
+# --- FWE head/tail conflict (swap_<where><K>) ------------------------------------------
+
+
+@pytest.mark.parametrize("where", ["head", "tail", "both", "mid"])
+@pytest.mark.parametrize("k", [60, 200])
+def test_fwe_swap_plants_decoys_in_its_blocks_and_keeps_the_gold(where, k):
+    doc = _fwe_doc()
+    out = fwe_ablate(doc, f"swap_{where}{k}", 0)
+    old, new = FWE_WORD.findall(doc["context"]), FWE_WORD.findall(out["context"])
+    n = len(new)
+    blocks = {"head": (0, k), "tail": (n - k, n), "mid": ((n - k) // 2, (n - k) // 2 + k)}
+    used = ["head", "tail"] if where == "both" else [where]
+
+    assert len(out["context"]) == len(doc["context"]) and len(new) == len(old)
+    assert out["outputs"] == doc["outputs"] and _top3(new) == set(doc["outputs"])
+    assert sorted(out["fwe_decoys"]) == sorted(used)
+    edited = set()
+    for name in used:
+        a, b = blocks[name]
+        assert _top3(new[a:b]) == set(out["fwe_decoys"][name])
+        assert not set(out["fwe_decoys"][name]) & set(new[:a] + new[b:])  # decoys only in their block
+        edited |= set(range(a, b))
+    assert all(new[i] == old[i] for i in range(n) if i not in edited)  # nothing else moves
+    assert fwe_ablate(doc, f"swap_{where}{k}", 0) == out  # deterministic
+
+
+def test_fwe_swap_breaks_a_tie_between_the_blocks_3rd_and_4th_word():
+    words = ["aaaaaa"] * 5 + ["bbbbbb"] * 4 + ["cccccc"] * 3 + ["dddddd"] * 3 + ["eeeeee"] * 2
+    decoys = ["xxxxxx", "yyyyyy", "zzzzzz"]
+    _rename_block_top3(words, 0, len(words), decoys)
+
+    assert Counter(words).most_common(3) == [("xxxxxx", 5), ("yyyyyy", 4), ("zzzzzz", 4)]
+    assert Counter(words)["dddddd"] == 2
+
+
+def test_fwe_swap_variants_respect_the_block_limit():
+    assert [v for v in fwe_variants(4096) if v.startswith("swap_")] == [
+        "swap_head60", "swap_tail60", "swap_both60", "swap_mid60"]
+    assert "swap_head200" not in fwe_variants(8192) and "swap_head200" in fwe_variants(16384)
+    assert get_task("ruler_fwe__16384:swap_both200").config.task_settings["fwe_ablation"] == "swap_both200"
+    with pytest.raises(ValueError, match="too few"):
+        fwe_ablate(_fwe_doc(n_words=1000), "swap_head200", 0)
+
+
+def test_fwe_shuffle_reorders_words_per_instance_and_keeps_counts():
+    doc = _fwe_doc()
+    out = fwe_ablate(doc, "shuffle", 0)
+    old, new = FWE_WORD.findall(doc["context"]), FWE_WORD.findall(out["context"])
+
+    assert len(out["context"]) == len(doc["context"]) and Counter(new) == Counter(old)
+    assert new != old and out["outputs"] == doc["outputs"]
+    assert out["context"].count("...") == doc["context"].count("...")
+    assert fwe_ablate(doc, "shuffle", 0) == out  # deterministic
+    other = FWE_WORD.findall(fwe_ablate({**doc, "index": 1}, "shuffle", 1)["context"])
+    assert other != new  # another instance, another order
+    assert "shuffle" in fwe_variants(4096) and "shuffle" in fwe_variants(131072)
 
 
 def test_vt_prompt_variants():
