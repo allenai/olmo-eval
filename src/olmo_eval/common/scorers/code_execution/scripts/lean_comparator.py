@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
 
@@ -101,6 +102,73 @@ PRIMITIVES = (
 )
 
 
+@dataclass
+class Diagnostics:
+    """Keep grading evidence independently of the bounded, user-facing log tail.
+
+    Each pipe has its own line buffer. Only prefixes of very long lines are
+    retained; source-error locations occur at the start. Imports are bounded too:
+    if we cannot inspect all of them, we cannot claim a proof rejection.
+    """
+
+    source_error: bool = False
+    build_failed: bool = False
+    infrastructure_error: bool = False
+    exporting_solution: bool = False
+    missing_declaration: bool = False
+    incomplete: bool = False
+    final_error: str = ""
+    imports: set[str] = field(default_factory=set)
+    _lines: tuple[bytearray, bytearray] = field(default_factory=lambda: (bytearray(), bytearray()))
+    _truncated: list[bool] = field(default_factory=lambda: [False, False])
+
+    def feed(self, chunk: bytes, stderr: bool = False) -> None:
+        parts = chunk.split(b"\n")
+        for index, part in enumerate(parts):
+            line = self._lines[stderr]
+            available = 8192 - len(line)
+            line.extend(part[:available])
+            if len(part) > available:
+                self._truncated[stderr] = True
+            if index < len(parts) - 1:
+                self.finish(stderr)
+
+    def finish(self, stderr: bool = False) -> None:
+        line = self._lines[stderr].decode("utf-8", errors="replace").rstrip("\r")
+        truncated = self._truncated[stderr]
+        self._lines[stderr].clear()
+        self._truncated[stderr] = False
+        if stderr and line.strip():
+            self.final_error = line.strip()
+        source = re.match(r"^error: Solution\.lean:\d+:\d+: (.*)", line)
+        if source:
+            self.source_error = True
+            # Missing compiled dependencies are not failed tactics. General
+            # words like 'out of memory' inside a tactic message are not evidence.
+            if re.match(r"object file .+ does not exist$", source[1]):
+                self.infrastructure_error = True
+        elif re.match(
+            r"^error: (?:out of memory|permission denied|no space left)(?:$| \(|:)",
+            line,
+            re.IGNORECASE,
+        ) or re.match(r"^error: Lean exited with code (?!1$)\d+$", line):
+            self.infrastructure_error = True
+        if line == "error: build failed":
+            self.build_failed = True
+        if not stderr and re.match(r"^Exporting .* from Solution$", line):
+            self.exporting_solution = True
+        if stderr and re.match(
+            r"^PANIC at LeanExport\.dumpConstant .*: Constant .+ not found in environment\.$", line
+        ):
+            self.missing_declaration = True
+        if line.startswith("error: Solution.lean: bad import "):
+            match = re.fullmatch(r"error: Solution\.lean: bad import '(.*)'", line)
+            if truncated or not match or len(self.imports) >= 128:
+                self.incomplete = True
+            else:
+                self.imports.add(match[1])
+
+
 def run(
     command: list[str],
     cwd: Path,
@@ -109,17 +177,22 @@ def run(
     limit: int,
     *,
     export_path: Path | None = None,
+    diagnostics: Diagnostics | None = None,
 ) -> tuple[int, str, str]:
     """Drain both pipes with bounded memory and kill descendants on every exit."""
     if sys.platform != "linux":
         raise RuntimeError("Lean comparator requires Linux")
     tails = [bytearray(), bytearray()]
 
-    def drain(pipe, tail):
+    def drain(pipe, tail, stderr):
         with pipe:
             while chunk := pipe.read(4096):
                 tail.extend(chunk)
                 del tail[:-limit]
+                if diagnostics is not None:
+                    diagnostics.feed(chunk, stderr)
+            if diagnostics is not None:
+                diagnostics.finish(stderr)
 
     with ExitStack() as stack:
         export = stack.enter_context(export_path.open("wb")) if export_path else None
@@ -135,8 +208,10 @@ def run(
             )
         )
         threads = [
-            threading.Thread(target=drain, args=(pipe, tail), daemon=True)
-            for pipe, tail in zip((process.stdout, process.stderr), tails, strict=True)
+            threading.Thread(target=drain, args=(pipe, tail, bool(index)), daemon=True)
+            for index, (pipe, tail) in enumerate(
+                zip((process.stdout, process.stderr), tails, strict=True)
+            )
             if pipe is not None
         ]
         for thread in threads:
@@ -163,12 +238,24 @@ def run(
     return code, stdout, stderr
 
 
-def classify(code: int, stdout: str, stderr: str, *, invalid_imports: bool = False) -> Verdict:
+def classify(
+    code: int,
+    stdout: str,
+    stderr: str,
+    *,
+    invalid_imports: bool = False,
+    diagnostics: Diagnostics | None = None,
+) -> Verdict:
     """Interpret the pinned CLI conservatively; success requires its exit code."""
     output = stdout + stderr
     if code == 0:
         return {"status": "accepted", "reason": "comparator accepted", "output": output}
-    final_error = stderr.strip().splitlines()[-1] if stderr.strip() else ""
+    if diagnostics is None:
+        diagnostics = Diagnostics()
+        for index, text in enumerate((stdout, stderr)):
+            diagnostics.feed(text.encode(), bool(index))
+            diagnostics.finish(bool(index))
+    final_error = diagnostics.final_error
     rejections = (
         "error: Illegal axiom detected:",
         "error: Challenge and solution theorem statement do not match:",
@@ -183,12 +270,8 @@ def classify(code: int, stdout: str, stderr: str, *, invalid_imports: bool = Fal
     if (
         code == 1
         and final_error == "error: Child exited with 134"
-        and re.search(r"^Exporting .* from Solution$", stdout, re.MULTILINE)
-        and re.search(
-            r"^PANIC at LeanExport\.dumpConstant .*: Constant .+ not found in environment\.$",
-            stderr,
-            re.MULTILINE,
-        )
+        and diagnostics.exporting_solution
+        and diagnostics.missing_declaration
     ):
         return {"status": "rejected", "reason": "Missing solution declaration", "output": output}
     # Lake reports elaboration errors with a source location. A child exit,
@@ -196,13 +279,11 @@ def classify(code: int, stdout: str, stderr: str, *, invalid_imports: bool = Fal
     if (
         code == 1
         and final_error == "error: Child exited with 1"
-        and (invalid_imports or re.search(r"^error: Solution\.lean:\d+:\d+:", output, re.MULTILINE))
-        and "error: build failed" in output
-        and not re.search(
-            r"out of memory|permission denied|no space left|object file .* does not exist",
-            output,
-            re.IGNORECASE,
-        )
+        and (invalid_imports or diagnostics.source_error)
+        and diagnostics.build_failed
+        and not diagnostics.infrastructure_error
+        and not diagnostics.incomplete
+        and (not diagnostics.imports or invalid_imports)
     ):
         return {"status": "rejected", "reason": "Lean elaboration failed", "output": output}
     return {
@@ -213,13 +294,25 @@ def classify(code: int, stdout: str, stderr: str, *, invalid_imports: bool = Fal
 
 
 def imports_are_unknown(
-    output: str, base: Path, env: dict[str, str], deadline: float, limit: int
+    modules: set[str], base: Path, env: dict[str, str], deadline: float, limit: int
 ) -> bool:
     """Distinguish hallucinated imports from missing installed dependency files."""
-    modules = re.findall(r"^error: Solution\.lean: bad import '([^'\n]+)'$", output, re.MULTILINE)
-    if not modules or any(not re.fullmatch(r"\w+(?:\.\w+)*", name) for name in modules):
+    # Lean identifiers may contain primes and quoted components (including dots).
+    # Reject path separators, control characters, and traversal components.
+    component = r"(?:\u00ab[^\u00ab\u00bb/\\\x00-\x1f]+\u00bb|[\w']+)"
+    if not modules or any(
+        not re.fullmatch(rf"{component}(?:\.{component})*", name) for name in modules
+    ):
         return False
-    paths = [name.replace(".", "/") for name in modules]
+    paths = []
+    for name in sorted(modules):
+        parts = [
+            part.removeprefix("\u00ab").removesuffix("\u00bb")
+            for part in re.findall(component, name)
+        ]
+        if any(part in (".", "..") for part in parts):
+            return False
+        paths.append("/".join(parts))
     for path in paths:
         if any(
             file.exists()
@@ -462,6 +555,7 @@ def grade(source: Path) -> Verdict:
         remaining(deadline)
         candidate_start = time.monotonic()
         verdict: Verdict
+        diagnostics = Diagnostics()
         try:
             code, stdout, stderr = run(
                 [
@@ -476,10 +570,11 @@ def grade(source: Path) -> Verdict:
                 env,
                 settings["candidate_timeout"],
                 settings["max_output_len"],
+                diagnostics=diagnostics,
             )
             try:
                 invalid_imports = code == 1 and imports_are_unknown(
-                    stdout + stderr,
+                    diagnostics.imports,
                     base,
                     env,
                     candidate_start + settings["candidate_timeout"],
@@ -487,7 +582,9 @@ def grade(source: Path) -> Verdict:
                 )
             except subprocess.TimeoutExpired as exc:
                 raise RuntimeError("Could not verify imported modules before deadline") from exc
-            verdict = classify(code, stdout, stderr, invalid_imports=invalid_imports)
+            verdict = classify(
+                code, stdout, stderr, invalid_imports=invalid_imports, diagnostics=diagnostics
+            )
         except subprocess.TimeoutExpired as exc:
             verdict = {
                 "status": "rejected",

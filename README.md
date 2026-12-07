@@ -2417,7 +2417,9 @@ Preparation and candidate checking have separate wall-clock budgets:
 The candidate budget includes loading Mathlib; it is not a pure tactic/search
 budget. Record hardware, memory limits, and concurrency when comparing runs.
 The scorer saves phase timings, cache-hit status/key, timeout flags, and bounded
-diagnostics in each prediction's `execution_result`. Compiler/project pins,
+diagnostics in each prediction's `execution_result`. Compiler-error evidence is
+collected before trimming those diagnostics, so verbose output cannot hide it.
+Compiler/project pins,
 permitted axioms, and both budgets are serialized into task identity.
 
 These are initial limits calibrated with sequential WSL2 checks on an Intel

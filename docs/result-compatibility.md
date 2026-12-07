@@ -23,10 +23,12 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Change**: incomplete sample sets leave the entire problem unscored and count
   against the failure budget, instead of estimating pass@k from fewer attempts.
   A model importing a nonexistent module scores zero; missing installed files
-  and other infrastructure failures remain unscored.
+  and other infrastructure failures remain unscored. Grading evidence survives
+  diagnostic truncation, imports support primes and quoted name components, and
+  ordinary tactic messages mentioning resource failures score zero.
 - **Identity**: task hashes are unchanged. Identify the scoring implementation
   by commit. Prompts, generation settings, data, and verifier pins are unchanged.
-- **Comparability**: complete runs without invalid imports remain comparable.
+- **Comparability**: complete runs without misclassified compiler errors remain comparable.
   Rescore saved outputs from earlier runs with invalid imports or evaluator
   failures; missing generated attempts must be supplied before full-budget
   scores can be reported. Other benchmarks are unaffected.

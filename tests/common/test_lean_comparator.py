@@ -257,7 +257,7 @@ def staged_grade(tmp_path, monkeypatch):
         assert target_is_directory
         links[path] = target
 
-    def run(command, cwd, env, timeout, limit, *, export_path=None):
+    def run(command, cwd, env, timeout, limit, *, export_path=None, diagnostics=None):
         calls.append((command, cwd, timeout))
         if "--version" in command:
             return 0, "Lake version (Lean version 4.36.0)", ""
@@ -299,8 +299,16 @@ def test_grade_reuses_verified_export_and_isolates_candidate_projects(staged_gra
 @pytest.mark.parametrize(
     "dependency", ["unknown", "tracked", "toolchain", "git_failure", "git_timeout"]
 )
+@pytest.mark.parametrize(
+    ("module", "module_path"),
+    [
+        ("Mathlib.Missing", "Mathlib/Missing.lean"),
+        ("Mathlib.Missing'", "Mathlib/Missing'.lean"),
+        ("Mathlib.«Missing.part»", "Mathlib/Missing.part.lean"),
+    ],
+)
 def test_bad_import_is_rejected_only_when_the_module_is_unknown(
-    staged_grade, monkeypatch, dependency
+    staged_grade, monkeypatch, dependency, module, module_path
 ):
     source, settings, _ = staged_grade
     base = Path(settings["environment_dir"])
@@ -310,7 +318,6 @@ def test_bad_import_is_rejected_only_when_the_module_is_unknown(
     (base / "lake-manifest.json").write_text(json.dumps(manifest))
     settings["manifest_sha256"] = grader.file_hash(base / "lake-manifest.json")
     (source / "settings.json").write_text(json.dumps(settings))
-    module = "Mathlib.ThisModuleDoesNotExist"
     if dependency == "toolchain":
         module = "Init"
         compiled = base / "toolchain/lib/lean/Init.olean"
@@ -326,12 +333,15 @@ def test_bad_import_is_rejected_only_when_the_module_is_unknown(
         if "rev-parse" in command:
             return 0, "fixture-revision", ""
         if "ls-tree" in command:
+            assert command[-1] == module_path
             if dependency == "git_timeout":
                 raise subprocess.TimeoutExpired(command, 3)
             if dependency == "git_failure":
                 return 128, "", "unreadable git tree"
-            return 0, "Mathlib/ThisModuleDoesNotExist.lean\n" if dependency == "tracked" else "", ""
+            return 0, module_path + "\n" if dependency == "tracked" else "", ""
         if "comparator" in command:
+            kwargs["diagnostics"].feed(diagnostic.encode(), stderr=True)
+            kwargs["diagnostics"].finish(stderr=True)
             return 1, "", diagnostic
         return original(command, *args, **kwargs)
 
@@ -491,9 +501,10 @@ import time
 from pathlib import Path
 spec = importlib.util.spec_from_file_location("grader", sys.argv[1])
 grader = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = grader
 spec.loader.exec_module(grader)
 source = Path(sys.argv[2])
-def run(command, cwd, env, timeout, limit, *, export_path=None):
+def run(command, cwd, env, timeout, limit, *, export_path=None, diagnostics=None):
     if "--version" in command:
         return 0, "Lake version (Lean version 4.36.0)", ""
     if "build" in command:
@@ -550,6 +561,7 @@ import subprocess
 import sys
 spec = importlib.util.spec_from_file_location("grader", sys.argv[1])
 grader = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = grader
 spec.loader.exec_module(grader)
 def inspect(source):
     output = subprocess.check_output(["/bin/cat", "/proc/self/coredump_filter"], text=True)
