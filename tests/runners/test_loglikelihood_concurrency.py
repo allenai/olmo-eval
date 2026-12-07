@@ -249,3 +249,39 @@ def test_a_batch_over_the_limit_goes_request_by_request_on_server_providers(
     assert provider.calls == expected_calls
     assert provider.peak[RequestType.LOGLIKELIHOOD] <= max(3, max(expected_calls))
     assert results.qsize() == size
+
+
+def test_streaming_writes_one_metrics_record_per_chunk_of_finished_items() -> None:
+    """Streaming groups metrics as batched mode does, instead of one record per request."""
+    from olmo_eval.runners.asynq.batching.streaming import METRICS_FLUSH_ITEMS
+
+    flushed: list[str] = []
+
+    class Recording(_Harness):
+        def flush_metrics(self, batch_hash: str) -> None:
+            flushed.append(batch_hash)
+
+    total = 2 * METRICS_FLUSH_ITEMS + 5
+
+    async def run() -> None:
+        provider = _Provider()
+        provider.release.set()
+        items: queue.Queue[QueueItem | None] = queue.Queue()
+        for item in _items(loglikelihood=0, completion=total):
+            items.put(item)
+        items.put(None)
+        await asyncio.wait_for(
+            StreamingStrategy(BatchConfig.streaming()).run(
+                items,  # type: ignore[arg-type]
+                Recording(provider, "vllm_server", limit=None),  # type: ignore[arg-type]
+                queue.Queue(),  # type: ignore[arg-type]
+                max_concurrency=256,
+                worker_logger=logging.getLogger(__name__),
+                total_instances=total,
+            ),
+            _WAIT_SECONDS,
+        )
+
+    asyncio.run(run())
+    # Two full groups and the five left over at the end.
+    assert len(flushed) == 3

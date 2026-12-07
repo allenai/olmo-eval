@@ -83,14 +83,18 @@ class HarnessPresets:
 
     @lazy
     def default(name: str) -> HarnessConfig:
-        """Default preset with vllm_server, batched processing and at most 64
-        loglikelihood requests in flight."""
+        """Default preset with vllm_server and at most 64 loglikelihood requests in flight.
+
+        Batching is ``auto``: streaming with 256 requests in flight on a vllm_server the run
+        starts, and batched on an external server (``base_url``), on in-process engines such
+        as SGLang and on API providers.
+        """
 
         return HarnessConfig(
             name=name,
             provider=ProviderConfig(kind=ProviderKind.VLLM_SERVER),
             metrics=MetricsConfig(),
-            batching=BatchConfig.batched(),
+            batching=BatchConfig.auto(),
             loglikelihood_concurrency=DEFAULT_LOGLIKELIHOOD_CONCURRENCY,
         )
 
@@ -111,7 +115,7 @@ class HarnessPresets:
             name=name,
             provider=ProviderConfig(kind=ProviderKind.VLLM_SERVER),
             metrics=MetricsConfig(),
-            batching=BatchConfig.batched(),
+            batching=BatchConfig.auto(),
             loglikelihood_concurrency=DEFAULT_LOGLIKELIHOOD_CONCURRENCY,
             auxiliary_providers={
                 AUTOAIS_PROVIDER: ProviderConfig(

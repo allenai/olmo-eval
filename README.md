@@ -327,7 +327,7 @@ config = HarnessConfig(
 | `sandboxes` | `tuple[SandboxConfig, ...]` | `()` | Sandbox configurations for isolated tool execution |
 | `scaffold_kwargs` | `dict[str, Any]` | `{}` | Scaffold-specific options (e.g., `enable_compaction`) |
 | `metrics` | `MetricsConfig \| None` | `None` | Inference metrics collection config |
-| `batching` | `BatchConfig \| None` | `None` | Batching strategy configuration |
+| `batching` | `BatchConfig \| None` | `None` (`auto` in the `default` preset) | Batching strategy: `batched`, `streaming`, or `auto`, which streams with 256 requests in flight on a `vllm_server` the run starts (unless `provider.max_concurrency` sets a limit) and is batched on an external server (`provider.base_url`) and on every other provider |
 | `max_hard_failure_rate` | `float \| None` | `None` | The failure budget: fraction of a task's instances allowed to produce no output or have no scored output before the task is marked failed, its metrics are withheld and the run exits non-zero (default `0.05`). `1.0` never fails a run on partial failures; a task with nothing scored still fails |
 | `required_secrets` | `tuple[str, ...]` | `()` | Required environment variables |
 
