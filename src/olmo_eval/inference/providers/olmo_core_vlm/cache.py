@@ -343,8 +343,14 @@ def free_kv_caches(model: Any) -> None:
         mixer.free_recurrent_cache()
 
 
-def rope_buffers(model: Any, max_seq_len: int) -> tuple[torch.Tensor, torch.Tensor]:
+def rope_buffers(
+    model: Any, max_seq_len: int
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Full-length RoPE sin/cos tables covering positions ``0..max_seq_len - 1``.
+
+    ``(None, None)`` when no LM attention block uses RoPE (NoPE attention, e.g. Olmo 3.5
+    Small's full-attention layers between recurrent KDA layers): the explicit per-row
+    ``position_ids`` then only drive position-dependent attention scaling (Scalable-Softmax).
 
     Explicit-``position_ids`` RoPE gathers rows from the sin/cos tables, but
     ``RotaryEmbedding.forward`` sizes its internal tables from the current
@@ -361,7 +367,7 @@ def rope_buffers(model: Any, max_seq_len: int) -> tuple[torch.Tensor, torch.Tens
         if (rope := getattr(attention, "rope", None)) is not None
     ]
     if not ropes:
-        raise ValueError("Model has no RoPE modules; cannot run explicit-position decoding")
+        return None, None
     configs = {
         (
             type(rope).__name__,
