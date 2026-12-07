@@ -15,9 +15,11 @@ from pathlib import Path
 import pytest
 import yaml
 
+from olmo_eval.common.execution import ScoringContext
 from olmo_eval.common.scorers.execution import ScoringIncompleteError
 from olmo_eval.common.scorers.lean import LeanComparatorScorer
-from olmo_eval.common.types import Instance, LMOutput
+from olmo_eval.common.types import Instance, LMOutput, Response
+from olmo_eval.evals.tasks.common import get_task
 from olmo_eval.harness.config import HarnessConfig
 from olmo_eval.harness.sandbox import SandboxManager
 
@@ -119,3 +121,23 @@ async def test_mathlib_proof_through_docker(sandbox):
     code = challenge.replace("sorry", "decide")
     output = LMOutput(text=code, extracted_answer=code)
     assert await LeanComparatorScorer().ascore(instance, output, sandbox) == 1, output.metadata
+
+
+@pytest.mark.anyio
+async def test_pass_at_k_through_docker(sandbox):
+    task = get_task("minif2f:pass_at_16")
+    instance = Instance(question=CHALLENGE, metadata={"id": "identity", "theorem_name": "identity"})
+    response = Response(
+        instance=instance,
+        request=task.format_request(instance),
+        outputs=[LMOutput(text=f"```lean4\n{code}```") for code in [CHALLENGE] * 15 + [VALID]],
+    )
+
+    await task.score_responses([response], ScoringContext(execution_env=sandbox.manager))
+
+    assert [output.metadata["execution_result"]["status"] for output in response.outputs] == [
+        "rejected"
+    ] * 15 + ["accepted"]
+    assert task.compute_metrics([response]) == {
+        f"pass_at_{k}": {"lean_comparator": k / 16} for k in (1, 4, 8, 16)
+    }

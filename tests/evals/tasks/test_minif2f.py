@@ -2,18 +2,22 @@
 
 import hashlib
 import json
+import math
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from click.testing import CliRunner
 
 from olmo_eval.cli import main
+from olmo_eval.common.execution import ExecutionResult, ScoringContext, StagingExecutionEnvironment
 from olmo_eval.common.formatters import ChatFormatter
-from olmo_eval.common.types import LMOutput, RequestType, Split
+from olmo_eval.common.scorers.lean import LeanComparatorScorer
+from olmo_eval.common.types import LMOutput, RequestType, Response, Split
 from olmo_eval.common.types.base import compute_task_hash
 from olmo_eval.data import DataLoader, DataSource
 from olmo_eval.evals.tasks.common import get_task
+from olmo_eval.runners.io.builders import build_predictions
 
 HEADER = (
     "import Mathlib\n\nset_option maxHeartbeats 0\n\nopen BigOperators Real Nat Topology Rat\n\n"
@@ -48,8 +52,9 @@ def test_dataset_is_pinned_and_defaults_to_test_without_demonstrations() -> None
     assert config.num_fewshot == 0
 
 
-def test_request_preserves_the_statement_and_original_source() -> None:
-    task = get_task("minif2f")
+@pytest.mark.parametrize("variant", ["", ":pass_at_1", ":pass_at_4", ":pass_at_8", ":pass_at_16"])
+def test_request_preserves_the_statement_and_original_source(variant: str) -> None:
+    task = get_task(f"minif2f{variant}")
     instance = task.process_doc(DOC)
     request = task.format_request(instance)
 
@@ -138,3 +143,62 @@ def test_extraction_policy_is_part_of_task_identity() -> None:
     assert compute_task_hash(config.to_dict()) != compute_task_hash(
         replace(config, answer_extractor=None).to_dict()
     )
+
+
+@pytest.mark.parametrize("num_samples", [1, 4, 8, 16])
+def test_sampled_variants_share_the_protocol_and_set_the_sample_budget(num_samples: int) -> None:
+    base = get_task("minif2f").config
+    config = get_task(f"minif2f:pass_at_{num_samples}").config
+
+    assert config.sampling_params.num_samples == num_samples
+    assert config.sampling_params.temperature == 0.6
+    assert config.sampling_params.top_p == 0.95
+    assert config.sampling_params.max_tokens is None
+    assert [metric.name for metric in config.metrics] == [
+        f"pass_at_{k}" for k in (1, 4, 8, 16) if k <= num_samples
+    ]
+    assert config.primary_metric.name == f"pass_at_{num_samples}"
+    assert all(metric.scorer == LeanComparatorScorer() for metric in config.metrics)
+    assert config.data_source == base.data_source
+    assert config.answer_extractor == base.answer_extractor
+    assert config.sandbox_env == base.sandbox_env
+    assert config.task_settings == base.task_settings
+    assert compute_task_hash(config.to_dict()) != compute_task_hash(base.to_dict())
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("correct", [0, 1, 3, 16])
+async def test_pass_at_k_scores_each_sample_once_and_saves_all_metrics(correct: int) -> None:
+    task = get_task("minif2f:pass_at_16")
+    instance = task.process_doc(DOC)
+    response = Response(
+        instance=instance,
+        request=task.format_request(instance),
+        outputs=[LMOutput(text=f"```lean4\n-- attempt {i}\n{STATEMENT}\n```") for i in range(16)],
+    )
+    env = AsyncMock(spec=StagingExecutionEnvironment)
+    env.is_running = True
+    # Put the successful samples last: lower-k metrics must use the whole pool.
+    env.execute_with_files.side_effect = [
+        ExecutionResult(
+            True, json.dumps({"status": "accepted" if i >= 16 - correct else "rejected"})
+        )
+        for i in range(16)
+    ]
+
+    await task.score_responses([response], ScoringContext(execution_env=env))
+
+    assert env.execute_with_files.await_count == 16
+    expected = {
+        f"pass_at_{k}": {
+            "lean_comparator": pytest.approx(1 - math.comb(16 - correct, k) / math.comb(16, k))
+        }
+        for k in (1, 4, 8, 16)
+    }
+    assert task.compute_metrics([response]) == expected
+    saved = build_predictions([response], task.config.metrics)[0]
+    assert {name: saved["instance_metrics"][name] for name in expected} == expected
+    assert len(saved["model_output"]) == 16
+    assert [row["execution_result"]["status"] for row in saved["model_output"]] == [
+        "accepted" if i >= 16 - correct else "rejected" for i in range(16)
+    ]

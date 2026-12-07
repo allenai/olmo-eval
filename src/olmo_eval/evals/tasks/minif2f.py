@@ -13,10 +13,10 @@ from typing import Any
 from olmo_eval.common.formatters import ChatFormatter
 from olmo_eval.common.metrics import PassAtKMetric
 from olmo_eval.common.scorers.lean import LeanComparatorScorer
-from olmo_eval.common.types import Instance, LMRequest, Split
+from olmo_eval.common.types import Instance, LMRequest, SamplingParams, Split
 from olmo_eval.data import DataSource
 from olmo_eval.evals.extract import extract_lean_code
-from olmo_eval.evals.tasks.common import SandboxEnv, Task, register
+from olmo_eval.evals.tasks.common import SandboxEnv, Task, register, register_variant
 
 MINIF2F_USER_TEMPLATE = """\
 Complete the Lean 4.36.0 proof below.
@@ -78,3 +78,24 @@ class MiniF2F(Task):
     def format_request(self, instance: Instance) -> LMRequest:
         assert self.config.formatter is not None
         return self.config.formatter.format(instance, self.get_fewshot())
+
+
+# Like LiveCodeBench, estimate each supported k from the same pool of samples.
+# Sampling follows its default reasoning regime; this does not claim reference parity.
+PASS_AT_KS = (1, 4, 8, 16)
+for _num_samples in PASS_AT_KS:
+    _metrics = tuple(
+        PassAtKMetric(k=k, scorer=LeanComparatorScorer()) for k in PASS_AT_KS if k <= _num_samples
+    )
+    register_variant(
+        "minif2f",
+        f"pass_at_{_num_samples}",
+        metrics=_metrics,
+        primary_metric=_metrics[-1],
+        sampling_params=SamplingParams(
+            max_tokens=None,
+            temperature=0.6,
+            top_p=0.95,
+            num_samples=_num_samples,
+        ),
+    )

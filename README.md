@@ -2369,12 +2369,35 @@ harness configuration. For a real model, explicitly configure its provider in
 the harness and choose its output-token budget and sampling parameters; the task
 inherits the runner's generation defaults.
 
-The initial task reports pass@1 using the existing metric. The shared scorer can
-also serve pass@k and other Lean tasks: its inputs are `instance.question` (trusted
-Lean source), `instance.metadata["theorem_name"]`, and the extracted generated file.
-Larger sampling budgets and their generation settings should be specified before
-comparing pass@k results. Existing pass@k metrics clamp k to the number of scored
-samples, so incomplete sample sets must not be reported as full-budget results.
+`minif2f` keeps its single-sample pass@1 configuration. The sampled variants use
+the same prompt and Lean scorer, with temperature 0.6, top_p 0.95, and
+`max_tokens=None` (generate up to the model's context limit), following
+LiveCodeBench's default sampling setup in this repository:
+
+| Task | Samples per problem | Metrics reported | Primary metric |
+| --- | ---: | --- | --- |
+| `minif2f:pass_at_1` | 1 | pass@1 | pass@1 |
+| `minif2f:pass_at_4` | 4 | pass@1, @4 | pass@4 |
+| `minif2f:pass_at_8` | 8 | pass@1, @4, @8 | pass@8 |
+| `minif2f:pass_at_16` | 16 | pass@1, @4, @8, @16 | pass@16 |
+
+Each proof is checked once; all metrics reuse its score. Lower-k estimates use
+the complete sample pool, not just the first k outputs. Attempts are independent
+generations without compiler feedback. The sampled `pass_at_1` variant differs
+from the original task's greedy, 512-token default. These sampling choices do not
+claim numerical parity with a published miniF2F evaluation.
+
+Select a variant with `-t minif2f:pass_at_16`. To bound generation, add a task
+override such as `-t minif2f:pass_at_16 -o max_tokens=16384`, choosing a limit that
+fits the model's context after the prompt. The full 244-problem test split at
+16 samples requests 3,904 proofs. Record sampling settings, token limits, and
+scoring failures when comparing results. Existing pass@k metrics clamp k to the
+number of scored samples, so incomplete sample sets must not be reported as
+full-budget results; do not reduce `num_samples` below the variant's largest k.
+
+The shared scorer can also serve other Lean tasks: its inputs are
+`instance.question` (trusted Lean source), `instance.metadata["theorem_name"]`,
+and the extracted generated file.
 
 Preparation and candidate checking have separate wall-clock budgets:
 
@@ -2423,7 +2446,7 @@ uv run --frozen --no-default-groups --extra sandbox --with pytest \
 
 This uses the example harness through `SandboxManager`, including file staging,
 the injected SWE-ReX server, and comparator's nested sandbox. Lightweight fixtures
-check proof rejection, cache reuse/protection, separate deadlines, and a Mathlib
+check proof rejection, pass@k aggregation, cache reuse/protection, separate deadlines, and a Mathlib
 import under a 1.5 GiB container limit. They do not measure full miniF2F throughput.
 Set `OLMO_EVAL_LEAN_TEST_HARNESS` to a custom harness YAML to test a local runtime
 image with an existing Lean environment mounted read-only. This checks the scoring
