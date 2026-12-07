@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import queue
 from dataclasses import replace
 from unittest.mock import AsyncMock, patch
 
@@ -13,10 +14,12 @@ from olmo_eval.cli import main
 from olmo_eval.common.execution import ExecutionResult, ScoringContext, StagingExecutionEnvironment
 from olmo_eval.common.formatters import ChatFormatter
 from olmo_eval.common.scorers.lean import LeanComparatorScorer
-from olmo_eval.common.types import LMOutput, RequestType, Response, Split
+from olmo_eval.common.types import LMOutput, RequestType, Response, SamplingParams, Split
 from olmo_eval.common.types.base import compute_task_hash
 from olmo_eval.data import DataLoader, DataSource
 from olmo_eval.evals.tasks.common import get_task
+from olmo_eval.runners.asynq.results import process_results
+from olmo_eval.runners.asynq.types import ResultItem, TaskTracker
 from olmo_eval.runners.io.builders import build_predictions
 
 HEADER = (
@@ -202,3 +205,67 @@ async def test_pass_at_k_scores_each_sample_once_and_saves_all_metrics(correct: 
     assert [row["execution_result"]["status"] for row in saved["model_output"]] == [
         "accepted" if i >= 16 - correct else "rejected" for i in range(16)
     ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("outputs", "errors", "requested"),
+    [(16, 15, 16), (16, 1, 16), (1, 0, 16), (15, 0, 16), (17, 0, 16), (0, 0, 16), (1, 0, 1)],
+)
+async def test_runner_withholds_incomplete_pass_at_k_scores(outputs, errors, requested) -> None:
+    spec = "minif2f:pass_at_16"
+    task = get_task(
+        spec, config_overrides={"sampling_params": SamplingParams(num_samples=requested)}
+    )
+    instance = task.process_doc(DOC)
+    tracker = TaskTracker(model_name="m", spec=spec, task=task, total_instances=1)
+    result_queue: queue.Queue = queue.Queue()
+    result_queue.put(
+        ResultItem(
+            model_name="m",
+            task_id=spec,
+            instance_idx=0,
+            instance=instance,
+            request=task.format_request(instance),
+            outputs=[LMOutput(text=STATEMENT) for _ in range(outputs)],
+        )
+    )
+    env = AsyncMock(spec=StagingExecutionEnvironment)
+    env.is_running = True
+    statuses = ["accepted"] * (outputs - errors) + ["error"] * errors
+    env.execute_with_files.side_effect = [
+        ExecutionResult(True, json.dumps({"status": status, "reason": "fixture verdict"}))
+        for status in statuses
+    ]
+
+    results = await process_results(
+        trackers={spec: tracker},
+        result_queue=result_queue,
+        workers=[],
+        scoring_context=ScoringContext(execution_env=env),
+        scoring_concurrency=1,
+        total_tasks=1,
+        total_instances=1,
+        model_name="m",
+        save_predictions=False,
+        write_predictions_fn=None,
+        save_requests=False,
+        write_requests_fn=None,
+        max_hard_failure_rate=0.0,
+    )
+
+    result = results[spec]
+    assert result.error is not None
+    assert result.failure_budget_exceeded
+    assert result.instances_unscored == 1
+    saved = result.predictions[0]
+    assert not any(name.startswith("pass_at_") for name in saved["instance_metrics"])
+    for output in saved["model_output"]:
+        assert "sample_metrics" not in output
+        assert output["scoring_errors"]["__response__"]["type"] == "ScoringIncompleteError"
+    if errors:
+        assert env.execute_with_files.await_count == outputs
+        assert [row["execution_result"]["status"] for row in saved["model_output"]] == statuses
+        assert saved["model_output"][-1]["scoring_errors"]["lean_comparator"]["message"]
+    else:
+        env.execute_with_files.assert_not_called()

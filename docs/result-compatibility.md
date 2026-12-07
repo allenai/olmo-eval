@@ -16,6 +16,21 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Comparability**: which earlier results remain comparable and what replaces the old
   behavior, if anything.
 
+## 2026-12-06: Correct miniF2F incomplete sampling and invalid imports (#601)
+
+- **Affected**: `minif2f` and its `pass_at_1`, `pass_at_4`, `pass_at_8`, and
+  `pass_at_16` variants introduced in draft PR #601.
+- **Change**: incomplete sample sets leave the entire problem unscored and count
+  against the failure budget, instead of estimating pass@k from fewer attempts.
+  A model importing a nonexistent module scores zero; missing installed files
+  and other infrastructure failures remain unscored.
+- **Identity**: task hashes are unchanged. Identify the scoring implementation
+  by commit. Prompts, generation settings, data, and verifier pins are unchanged.
+- **Comparability**: complete runs without invalid imports remain comparable.
+  Rescore saved outputs from earlier runs with invalid imports or evaluator
+  failures; missing generated attempts must be supplied before full-budget
+  scores can be reported. Other benchmarks are unaffected.
+
 ## 2026-11-25: Add base model safety suite variant without the \n\n stopping condition (#583)
 - **Affected**: all tasks and variants that use the safety implementation of the llm as a judge
 - **Change**: responses with only whitespace characters count as empty and score 0 instead of relying

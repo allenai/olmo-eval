@@ -163,7 +163,7 @@ def run(
     return code, stdout, stderr
 
 
-def classify(code: int, stdout: str, stderr: str) -> Verdict:
+def classify(code: int, stdout: str, stderr: str, *, invalid_imports: bool = False) -> Verdict:
     """Interpret the pinned CLI conservatively; success requires its exit code."""
     output = stdout + stderr
     if code == 0:
@@ -196,7 +196,7 @@ def classify(code: int, stdout: str, stderr: str) -> Verdict:
     if (
         code == 1
         and final_error == "error: Child exited with 1"
-        and re.search(r"^error: Solution\.lean:\d+:\d+:", output, re.MULTILINE)
+        and (invalid_imports or re.search(r"^error: Solution\.lean:\d+:\d+:", output, re.MULTILINE))
         and "error: build failed" in output
         and not re.search(
             r"out of memory|permission denied|no space left|object file .* does not exist",
@@ -210,6 +210,53 @@ def classify(code: int, stdout: str, stderr: str) -> Verdict:
         "reason": final_error or f"Comparator exited with {code}",
         "output": output,
     }
+
+
+def imports_are_unknown(
+    output: str, base: Path, env: dict[str, str], deadline: float, limit: int
+) -> bool:
+    """Distinguish hallucinated imports from missing installed dependency files."""
+    modules = re.findall(r"^error: Solution\.lean: bad import '([^'\n]+)'$", output, re.MULTILINE)
+    if not modules or any(not re.fullmatch(r"\w+(?:\.\w+)*", name) for name in modules):
+        return False
+    paths = [name.replace(".", "/") for name in modules]
+    for path in paths:
+        if any(
+            file.exists()
+            for file in (
+                base / f"{path}.lean",
+                base / "toolchain/src/lean" / f"{path}.lean",
+                base / "toolchain/lib/lean" / f"{path}.olean",
+            )
+        ):
+            return False
+    manifest = json.loads((base / "lake-manifest.json").read_text(encoding="utf-8"))
+    for package in manifest["packages"]:
+        code, stdout, stderr = run(
+            [
+                "git",
+                "-c",
+                "safe.directory=*",
+                "--literal-pathspecs",
+                "-C",
+                str(base / ".lake/packages" / package["name"]),
+                "ls-tree",
+                "--name-only",
+                "HEAD",
+                "--",
+                *(f"{path}.lean" for path in paths),
+            ],
+            base,
+            env,
+            max(0.001, deadline - time.monotonic()),
+            limit,
+        )
+        if code:
+            raise RuntimeError(f"Could not verify imported modules: {stderr}")
+        # HEAD still records a tracked file even if a damaged image lost it.
+        if stdout.strip():
+            return False
+    return True
 
 
 def remaining(deadline: float) -> float:
@@ -430,7 +477,17 @@ def grade(source: Path) -> Verdict:
                 settings["candidate_timeout"],
                 settings["max_output_len"],
             )
-            verdict = classify(code, stdout, stderr)
+            try:
+                invalid_imports = code == 1 and imports_are_unknown(
+                    stdout + stderr,
+                    base,
+                    env,
+                    candidate_start + settings["candidate_timeout"],
+                    settings["max_output_len"],
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError("Could not verify imported modules before deadline") from exc
+            verdict = classify(code, stdout, stderr, invalid_imports=invalid_imports)
         except subprocess.TimeoutExpired as exc:
             verdict = {
                 "status": "rejected",

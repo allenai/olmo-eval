@@ -17,7 +17,7 @@ from olmo_eval.common.execution import ExecutionResult, ScoringContext, StagingE
 from olmo_eval.common.scorers.code_execution.scripts import lean_comparator as grader
 from olmo_eval.common.scorers.execution import ScoringIncompleteError
 from olmo_eval.common.scorers.lean import LeanComparatorScorer
-from olmo_eval.common.types import Instance, LMOutput, Response
+from olmo_eval.common.types import Instance, LMOutput, Response, SamplingParams
 from olmo_eval.common.types.base import compute_task_hash
 from olmo_eval.evals.tasks.common import get_task
 from olmo_eval.harness.config import HarnessConfig
@@ -117,7 +117,7 @@ async def test_invalid_budgets_do_not_start_execution(field, value):
 async def test_task_pipeline_scores_each_sample_and_uses_existing_pass_at_one():
     from olmo_eval.runners.io.builders import build_predictions
 
-    task = get_task("minif2f")
+    task = get_task("minif2f", config_overrides={"sampling_params": SamplingParams(num_samples=2)})
     env = environment()
     env.execute_with_files.side_effect = [
         ExecutionResult(
@@ -294,6 +294,59 @@ def test_grade_reuses_verified_export_and_isolates_candidate_projects(staged_gra
     assert len(candidates) == 2 and candidates[0][0] != candidates[1][0]
     assert all(timeout == settings["candidate_timeout"] for _, timeout in candidates)
     assert all(not cwd.exists() for cmd, cwd, _ in calls if "--version" not in cmd)
+
+
+@pytest.mark.parametrize(
+    "dependency", ["unknown", "tracked", "toolchain", "git_failure", "git_timeout"]
+)
+def test_bad_import_is_rejected_only_when_the_module_is_unknown(
+    staged_grade, monkeypatch, dependency
+):
+    source, settings, _ = staged_grade
+    base = Path(settings["environment_dir"])
+    package = base / ".lake/packages/mathlib"
+    package.mkdir()
+    manifest = {"packages": [{"name": "mathlib", "rev": "fixture-revision"}]}
+    (base / "lake-manifest.json").write_text(json.dumps(manifest))
+    settings["manifest_sha256"] = grader.file_hash(base / "lake-manifest.json")
+    (source / "settings.json").write_text(json.dumps(settings))
+    module = "Mathlib.ThisModuleDoesNotExist"
+    if dependency == "toolchain":
+        module = "Init"
+        compiled = base / "toolchain/lib/lean/Init.olean"
+        compiled.parent.mkdir(parents=True)
+        compiled.touch()
+    diagnostic = (
+        f"error: Solution.lean: bad import '{module}'\n"
+        "error: build failed\nerror: Child exited with 1"
+    )
+    original = grader.run
+
+    def run(command, *args, **kwargs):
+        if "rev-parse" in command:
+            return 0, "fixture-revision", ""
+        if "ls-tree" in command:
+            if dependency == "git_timeout":
+                raise subprocess.TimeoutExpired(command, 3)
+            if dependency == "git_failure":
+                return 128, "", "unreadable git tree"
+            return 0, "Mathlib/ThisModuleDoesNotExist.lean\n" if dependency == "tracked" else "", ""
+        if "comparator" in command:
+            return 1, "", diagnostic
+        return original(command, *args, **kwargs)
+
+    monkeypatch.setattr(grader, "run", run)
+    verdict = grader.grade(source)
+    assert verdict["status"] == ("rejected" if dependency == "unknown" else "error")
+
+
+@pytest.mark.parametrize("failure", ["permission denied", "out of memory", "no space left"])
+def test_invalid_import_does_not_hide_infrastructure_failure(failure):
+    diagnostic = (
+        f"error: {failure}\nerror: Solution.lean: bad import 'Unknown'\n"
+        "error: build failed\nerror: Child exited with 1"
+    )
+    assert grader.classify(1, "", diagnostic, invalid_imports=True)["status"] == "error"
 
 
 def test_environment_is_verified_even_on_cache_hits(staged_grade):

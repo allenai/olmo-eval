@@ -7,16 +7,23 @@ The zero-shot chat prompt adapts the plan-then-code format of Goedel-Prover-V2
 with concise reasoning, explicit statement preservation, and the pinned Lean environment.
 """
 
-from collections.abc import Iterator
-from typing import Any
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
+from typing import TYPE_CHECKING, Any
 
 from olmo_eval.common.formatters import ChatFormatter
 from olmo_eval.common.metrics import PassAtKMetric
+from olmo_eval.common.scorers.execution import ScoringIncompleteError
 from olmo_eval.common.scorers.lean import LeanComparatorScorer
-from olmo_eval.common.types import Instance, LMRequest, SamplingParams, Split
+from olmo_eval.common.scoring_failures import ScoringState, scoring_state
+from olmo_eval.common.types import Instance, LMRequest, Response, SamplingParams, Split
 from olmo_eval.data import DataSource
 from olmo_eval.evals.extract import extract_lean_code
 from olmo_eval.evals.tasks.common import SandboxEnv, Task, register, register_variant
+
+if TYPE_CHECKING:
+    from olmo_eval.common.execution import ScoringContext
 
 MINIF2F_USER_TEMPLATE = """\
 Complete the Lean 4.36.0 proof below.
@@ -78,6 +85,30 @@ class MiniF2F(Task):
     def format_request(self, instance: Instance) -> LMRequest:
         assert self.config.formatter is not None
         return self.config.formatter.format(instance, self.get_fewshot())
+
+    async def score_responses(
+        self, responses: Sequence[Response], context: ScoringContext | None = None
+    ) -> Sequence[Response]:
+        expected = self.config.sampling_params.num_samples
+        largest_k = max(
+            metric.k for metric in self.config.metrics if isinstance(metric, PassAtKMetric)
+        )
+        if expected < largest_k:
+            raise ScoringIncompleteError(
+                f"miniF2F pass@{largest_k} requires at least {largest_k} samples"
+            )
+        for response in responses:
+            if len(response.outputs) != expected:
+                raise ScoringIncompleteError(
+                    f"miniF2F expected {expected} samples, received {len(response.outputs)}"
+                )
+        scored = await super().score_responses(responses, context)
+        for response in scored:
+            if scoring_state(response) is not ScoringState.SCORED:
+                # The runner retains diagnostics but clears this problem's scores
+                # and counts it against the failure budget, rather than shrinking k.
+                raise ScoringIncompleteError("miniF2F requires a verdict for every sampled proof")
+        return scored
 
 
 # Like LiveCodeBench, estimate each supported k from the same pool of samples.

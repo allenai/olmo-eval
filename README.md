@@ -2391,9 +2391,12 @@ Select a variant with `-t minif2f:pass_at_16`. To bound generation, add a task
 override such as `-t minif2f:pass_at_16 -o max_tokens=16384`, choosing a limit that
 fits the model's context after the prompt. The full 244-problem test split at
 16 samples requests 3,904 proofs. Record sampling settings, token limits, and
-scoring failures when comparing results. Existing pass@k metrics clamp k to the
-number of scored samples, so incomplete sample sets must not be reported as
-full-budget results; do not reduce `num_samples` below the variant's largest k.
+scoring failures when comparing results. miniF2F requires every requested sample
+to have a verifier verdict. A missing output or evaluator failure leaves the
+whole problem unscored and counts against the runner's failure budget, with
+diagnostics preserved in predictions. `num_samples` must be at least the
+variant's largest k. Invalid proofs, including nonexistent imports, score zero;
+missing installed dependencies remain evaluator failures.
 
 The shared scorer can also serve other Lean tasks: its inputs are
 `instance.question` (trusted Lean source), `instance.metadata["theorem_name"]`,

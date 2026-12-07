@@ -72,6 +72,7 @@ async def test_cached_proofs_and_failures_through_docker(sandbox):
         (VALID, 1),
         (CHALLENGE, 0),
         (VALID.replace("rfl", "exact missing_name"), 0),
+        ("import Mathlib.ThisModuleDoesNotExist\n" + VALID, 0),
         (VALID.replace("n = n", "True").replace("rfl", "trivial"), 0),
         (VALID.replace("identity", "other_theorem"), 0),
         (CHALLENGE + '\n#eval IO.println "Your solution is okay!"\n', 0),
