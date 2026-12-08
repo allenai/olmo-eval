@@ -8,7 +8,7 @@ from olmo_eval.common.scorers import MinervaMathScorer
 from olmo_eval.common.types import Instance, SamplingParams, Split
 from olmo_eval.data import DataSource
 from olmo_eval.evals.tasks.common import register, register_variant
-from olmo_eval.evals.tasks.minerva_math import MinervaMathTask
+from olmo_eval.evals.tasks.minerva_math import FINAL_ANSWER_OVERRIDES, MinervaMathTask
 
 _PASS_AT_32_METRICS = {
     "acc": AccuracyMetric(scorer=MinervaMathScorer),
@@ -161,4 +161,16 @@ for _year in (2022, 2023, 2024, 2025, 2026):
         f"aime_{_year}",
         "16k",
         sampling_params=_PASS_AT_32_16K_SAMPLING,
+    )
+    register_variant(f"aime_{_year}", "final_answer", **FINAL_ANSWER_OVERRIDES)
+    # Stack on a sampling variant (``aime_2025:pass_at_32:v2``). A reasoning trace that
+    # never closed is no answer, including a trace the chat template opened: without
+    # this, a ``\boxed{}`` candidate inside a trace cut off at the token limit is
+    # extracted and scored. A finished response is extracted from as before, trace
+    # included; ``final_answer`` is the variant that reads only the text after it.
+    register_variant(
+        f"aime_{_year}",
+        "v2",
+        strip_unclosed_thinking=True,
+        thinking_prefilled="auto",
     )

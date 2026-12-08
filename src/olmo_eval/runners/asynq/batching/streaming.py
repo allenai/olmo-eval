@@ -14,6 +14,11 @@ if TYPE_CHECKING:
     from olmo_eval.runners.asynq.types import QueueItem, ResultItem
 
 from .base import BatchingStrategy
+from .config import DEFAULT_CHUNK_SIZE
+
+# Finished items per inference-metrics record. Batched mode writes one record per chunk;
+# streaming groups the same number, so a run writes about as many records either way.
+METRICS_FLUSH_ITEMS = DEFAULT_CHUNK_SIZE
 
 
 class StreamingStrategy(BatchingStrategy):
@@ -34,16 +39,31 @@ class StreamingStrategy(BatchingStrategy):
         num_workers: int = 1,
     ) -> None:
         """Execute streaming to provider."""
+        import contextlib
         import math
 
-        from olmo_eval.common.beaker_status import BeakerStatusReporter
         from olmo_eval.common.progress import ProgressLogger
-        from olmo_eval.runners.asynq.processing import process_items
+        from olmo_eval.runners.asynq.processing import (
+            _flush_batch_metrics,
+            loglikelihood_limit,
+            process_items,
+        )
 
         concurrency = max_concurrency or 64
         semaphore = asyncio.Semaphore(concurrency)
+        # Loglikelihood requests wait for this one before taking a slot of the overall
+        # limit, so the ones held back leave those slots to other requests.
+        limit = getattr(getattr(harness, "config", None), "loglikelihood_concurrency", None)
+        loglikelihood_semaphore = asyncio.Semaphore(limit) if limit else None
         in_flight: set[asyncio.Task[None]] = set()
         failure: BaseException | None = None
+        # Items finished since the last metrics flush.
+        unflushed: list[QueueItem] = []
+
+        def flush_metrics() -> None:
+            if unflushed:
+                _flush_batch_metrics(harness, list(unflushed), worker_logger)
+                unflushed.clear()
 
         worker_instances = math.ceil(total_instances / num_workers)
         progress = ProgressLogger(
@@ -52,16 +72,27 @@ class StreamingStrategy(BatchingStrategy):
             logger=worker_logger,
             color="green",
         )
-        reporter = BeakerStatusReporter()
-        report_progress = reporter.progress_callback("Processed")
 
         async def process_single(item: QueueItem) -> None:
-            async with semaphore:
+            gate: contextlib.AbstractAsyncContextManager[object] = contextlib.nullcontext()
+            limited = loglikelihood_limit(harness, item) is not None
+            if limited and loglikelihood_semaphore is not None:
+                gate = loglikelihood_semaphore
+            async with gate, semaphore:
                 await process_items(
-                    [item], harness, result_queue, 1, worker_logger, show_progress=False
+                    [item],
+                    harness,
+                    result_queue,
+                    1,
+                    worker_logger,
+                    show_progress=False,
+                    clock=self.clock,
+                    flush_metrics=False,
                 )
                 progress.update(1)
-                report_progress(progress.count, progress.total)
+                unflushed.append(item)
+                if len(unflushed) >= METRICS_FLUSH_ITEMS:
+                    flush_metrics()
 
         def task_done(task: asyncio.Task[None]) -> None:
             nonlocal failure
@@ -110,6 +141,6 @@ class StreamingStrategy(BatchingStrategy):
                 task.cancel()
             if in_flight:
                 await asyncio.gather(*in_flight, return_exceptions=True)
+            flush_metrics()
 
             progress.close()
-            report_progress(progress.count, progress.total, force=True)

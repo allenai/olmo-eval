@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import os
+import copy
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from olmo_eval.common.openai_credentials import secret_available
 from olmo_eval.common.repr import hide_unset
 from olmo_eval.inference.providers.config import ProviderConfig
 
@@ -42,6 +43,10 @@ class HarnessConfig:
     required_secrets: tuple[str, ...] = ()
     max_turns: int | None = None
     max_concurrency: int | None = None
+    # Most loglikelihood requests a worker keeps in flight, below the overall request
+    # limit. None applies no separate limit. In-process engines batch inside the engine
+    # and ignore it.
+    loglikelihood_concurrency: int | None = None
     scoring_concurrency: int | None = None
     scoring_process_pools: Mapping[str, ProcessScoringPoolConfig] = field(default_factory=dict)
     sandboxes: tuple[SandboxConfig, ...] = ()
@@ -51,16 +56,21 @@ class HarnessConfig:
     metrics: MetricsConfig | None = None
     batching: BatchConfig | None = None
     scorer_startup_timeout: float | None = None
-    # Fraction of a task's instances allowed to hard-fail before the task is marked
-    # failed and the run exits non-zero. None means the runner default (0.05). Set to
-    # 1.0 to never fail a run on partial instance failures; a task that saves zero
-    # instances still fails, since it produced no metrics.
+    # The failure budget: fraction of a task's instances allowed to have no output or no
+    # scored output before the task is marked failed and the run exits non-zero. None
+    # means the runner default (0.05). Set to 1.0 to never fail a run on partial
+    # failures; a task with nothing scored still fails, since it produced no metrics.
     max_hard_failure_rate: float | None = None
 
     # Cache for resolved tools
     _resolved_tools_cache: tuple[Tool, ...] | None = field(
         default=None, repr=False, compare=False, hash=False
     )
+
+    def __post_init__(self) -> None:
+        limit = self.loglikelihood_concurrency
+        if limit is not None and (type(limit) is not int or limit < 1):
+            raise ValueError("loglikelihood_concurrency must be a positive integer or None")
 
     @property
     def tool_names(self) -> tuple[str, ...]:
@@ -116,11 +126,7 @@ class HarnessConfig:
         Returns:
             List of missing secret names (empty if all present).
         """
-        missing = []
-        for secret in self.required_secrets:
-            if not os.getenv(secret):
-                missing.append(secret)
-        return missing
+        return [secret for secret in self.required_secrets if not secret_available(secret)]
 
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for serialization.
@@ -146,6 +152,8 @@ class HarnessConfig:
             d["max_turns"] = self.max_turns
         if self.max_concurrency is not None:
             d["max_concurrency"] = self.max_concurrency
+        if self.loglikelihood_concurrency is not None:
+            d["loglikelihood_concurrency"] = self.loglikelihood_concurrency
         if self.scoring_concurrency is not None:
             d["scoring_concurrency"] = self.scoring_concurrency
         if self.scoring_process_pools:
@@ -155,7 +163,11 @@ class HarnessConfig:
         if self.sandboxes:
             d["sandboxes"] = [s.to_dict() for s in self.sandboxes]
         if self.scaffold_kwargs:
-            d["scaffold_kwargs"] = self.scaffold_kwargs
+            # Copied so a caller that writes into the result cannot change
+            # this config. Presets are cached for the life of the process, so
+            # sharing the dict would let one caller's edits leak into every
+            # later config built from the same preset.
+            d["scaffold_kwargs"] = copy.deepcopy(self.scaffold_kwargs)
         if self.sandbox_pool_instances is not None:
             d["sandbox_pool_instances"] = self.sandbox_pool_instances
         if self.sandbox_pool_min_instances is not None:
@@ -220,6 +232,7 @@ class HarnessConfig:
             required_secrets=tuple(data.get("required_secrets", [])),
             max_turns=data.get("max_turns"),
             max_concurrency=data.get("max_concurrency"),
+            loglikelihood_concurrency=data.get("loglikelihood_concurrency"),
             scoring_concurrency=data.get("scoring_concurrency"),
             scoring_process_pools=scoring_process_pools,
             sandboxes=sandboxes,
@@ -304,6 +317,7 @@ def harness_config(
     required_secrets: Sequence[str] = (),
     max_turns: int | None = None,
     max_concurrency: int | None = None,
+    loglikelihood_concurrency: int | None = None,
     scoring_concurrency: int | None = None,
     scoring_process_pools: Mapping[str, ProcessScoringPoolConfig] | None = None,
     sandboxes: Sequence[SandboxConfig] = (),
@@ -328,6 +342,8 @@ def harness_config(
         required_secrets: Environment variable names for tools.
         max_turns: Maximum turns for agent scaffolds (None = scaffold default).
         max_concurrency: Maximum concurrent tool executions for agent scaffolds.
+        loglikelihood_concurrency: Most loglikelihood requests a worker keeps in flight,
+            below the overall limit (None = no separate limit).
         scoring_concurrency: Maximum concurrent scoring operations (default 8).
         scoring_process_pools: Named process pools for CPU-heavy process scorers.
         sandboxes: Sandbox configurations for isolated tool execution.
@@ -338,10 +354,10 @@ def harness_config(
         batching: Batching strategy configuration (None = sequential).
         scorer_startup_timeout: Timeout for scorer worker startup. If None, derived from
             sandbox configs (max startup_timeout + 60s buffer) or defaults to 60s.
-        max_hard_failure_rate: Fraction of a task's instances allowed to hard-fail
-            before the task is marked failed. If None, defaults to 0.05. Set to 1.0 to
-            never fail a run on partial instance failures; a task that saves zero
-            instances still fails.
+        max_hard_failure_rate: The failure budget: fraction of a task's instances
+            allowed to have no output or no scored output before the task is marked
+            failed. If None, defaults to 0.05. Set to 1.0 to never fail a run on partial
+            failures; a task with nothing scored still fails.
 
     Returns:
         A new HarnessConfig instance.
@@ -357,6 +373,7 @@ def harness_config(
         required_secrets=tuple(required_secrets),
         max_turns=max_turns,
         max_concurrency=max_concurrency,
+        loglikelihood_concurrency=loglikelihood_concurrency,
         scoring_concurrency=scoring_concurrency,
         scoring_process_pools=scoring_process_pools or {},
         sandboxes=tuple(sandboxes),

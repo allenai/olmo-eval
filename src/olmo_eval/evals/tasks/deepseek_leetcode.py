@@ -124,3 +124,44 @@ class DeepSeekLeetCodeOlmo3BaseV2(DeepSeekLeetCode):
         DeepSeekLeetCode.sampling_params,
         truncate_prompt_tokens=2048,
     )
+
+
+@register("deepseek_leetcode:olmo3base:v3")
+class DeepSeekLeetCodeOlmo3BaseV3(DeepSeekLeetCodeOlmo3BaseV2):
+    """v2 with the import header DeepSeek-Coder's harness puts before every program
+    (IMPORT_HELPER["python"] in Evaluation/LeetCode/human_eval/evaluation.py). 135 of
+    the 180 prompts use List or Optional without importing them."""
+
+    IMPORT_HEADER = (
+        "import math\nimport re\nimport sys\nimport copy\nimport datetime\n"
+        "import itertools\nimport collections\nimport heapq\nimport functools\n"
+        "import hashlib\nimport numpy\nimport numpy as np\nimport string\n"
+        "from typing import *\nfrom collections import *\nfrom functools import *\n"
+    )
+    # Gives v3 its own task hash
+    task_settings = {"import_header": "deepseek_coder"}
+
+    def _extract_answers(self, responses: Sequence[Response]) -> None:
+        super()._extract_answers(responses)
+        for response in responses:
+            for output in response.outputs:
+                if output.extracted_answer is not None:
+                    output.extracted_answer = self.IMPORT_HEADER + output.extracted_answer
+
+
+@register("deepseek_leetcode:olmo3base:v4")
+class DeepSeekLeetCodeOlmo3BaseV4(DeepSeekLeetCodeOlmo3BaseV3):
+    """v3 with the prompt ending at the newline after the method signature.
+
+    The dataset's `prompt` ends in the body's indentation (8 spaces), so the model continues
+    from bare whitespace. Depending on the tokenizer it then stops at once (empty output) or
+    writes its usual leading space, indenting the first line by 9 and failing with an
+    IndentationError. HumanEval's prompts end at the newline, and DeepSeek-Coder's harness,
+    for a completion that continues the code, joins the stripped signature, a newline and
+    the model's own indented body; v4 does the same by dropping the trailing spaces and tabs.
+    """
+
+    task_settings = {"import_header": "deepseek_coder", "prompt_trailing_whitespace": "stripped"}
+
+    def process_doc(self, doc: dict[str, Any], index: int = 0) -> Instance:
+        return super().process_doc({**doc, "prompt": doc["prompt"].rstrip(" \t")}, index)

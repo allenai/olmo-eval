@@ -2,17 +2,35 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+from collections.abc import Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from olmo_eval.common.beaker_status import BeakerStatusReporter
 from olmo_eval.common.logging import get_logger
-from olmo_eval.common.types import LMOutput, LMRequest, LogProbEntry, RequestType, SamplingParams
+from olmo_eval.common.types import (
+    CONTEXT_CUT_TOKENS_KEY,
+    PROMPT_OPENS_THINK_KEY,
+    THINK_CLOSED_KEY,
+    LMOutput,
+    LMRequest,
+    LogProbEntry,
+    RequestType,
+    SamplingParams,
+)
 from olmo_eval.common.types.tools import ToolCall
 from olmo_eval.inference.base import InferenceProvider
+from olmo_eval.inference.errors import (
+    CONTEXT_OVERFLOW_KEY,
+    REQUEST_ERROR_KEY,
+    is_context_overflow,
+)
 from olmo_eval.inference.hf_cache import refresh_hf_cache
+from olmo_eval.inference.request_utils import THINK_CLOSE, prompt_opens_think
 from olmo_eval.inference.tokenizer_utils import encode_context_and_continuation
 from olmo_eval.inference.utils import run_async
 
@@ -119,6 +137,63 @@ class TokenizerBosOverride:
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._tokenizer, name)
+
+
+def _contains(sequence: Sequence[int], run: Sequence[int]) -> bool:
+    """Whether ``run`` occurs in ``sequence`` as a contiguous run."""
+    width = len(run)
+    return any(
+        list(sequence[start : start + width]) == list(run)
+        for start in range(len(sequence) - width + 1)
+    )
+
+
+def server_think_closed(
+    text: str,
+    *,
+    token_ids: Sequence[int] | None,
+    token_strings: Sequence[str] | None,
+    close_ids: Sequence[int] | None,
+) -> bool | None:
+    """Whether a server generation that started inside a trace closed it; None if unshown.
+
+    A reasoning parser removes ``</think>`` from the returned text, and a decoder drops
+    a tag the tokenizer marks special, so the text alone can only show that the trace
+    closed. The rest comes from what the server returned for this choice:
+
+    - its generated token ids, when the server sent them, searched for the ids of
+      ``</think>`` (``close_ids``);
+    - otherwise its logprob token strings joined together. Finding the tag there shows
+      the trace closed. Not finding it shows the trace stayed open only when the tag is
+      ordinary text spanning several tokens, whose pieces always appear; a single-token
+      tag can be decoded to nothing.
+
+    Nothing is read from the finish reason or from a separate reasoning field: a trace
+    can stop at end of turn unclosed, and a parser can return an unfinished trace as
+    reasoning.
+    """
+    if THINK_CLOSE in text:
+        return True
+    if token_ids is not None and close_ids:
+        return _contains(token_ids, close_ids)
+    if not token_strings or any(token.startswith("token_id:") for token in token_strings):
+        return None
+    if THINK_CLOSE in "".join(token_strings):
+        return True
+    if close_ids is not None and len(close_ids) > 1:
+        return False
+    return None
+
+
+def _choice_token_ids(choice: Any) -> list[int] | None:
+    """The generated token ids a server attached to a choice (``return_token_ids``)."""
+    extra = getattr(choice, "model_extra", None)
+    value = getattr(choice, "token_ids", None)
+    if not isinstance(value, list) and isinstance(extra, dict):
+        value = extra.get("token_ids")
+    if isinstance(value, list) and all(isinstance(item, int) for item in value):
+        return value
+    return None
 
 
 def _cut_at_stop_sequence(text: str, stop_sequences: list[str] | None) -> str:
@@ -243,6 +318,10 @@ class VLLMServerProvider(InferenceProvider):
     This provider can either connect to an existing vLLM server (if base_url
     is provided) or start and manage its own server subprocess.
 
+    Tool schemas are sent to ``/v1/chat/completions``, but the server only
+    returns parsed ``tool_calls`` when it was started with
+    ``--enable-auto-tool-choice``; see :attr:`_tool_calls_parsed`.
+
     Example:
         # Auto-start server (managed lifecycle)
         provider = VLLMServerProvider("meta-llama/Llama-3.1-8B-Instruct")
@@ -250,6 +329,8 @@ class VLLMServerProvider(InferenceProvider):
         # Or connect to existing server
         provider = VLLMServerProvider("model", base_url="http://localhost:8000/v1")
     """
+
+    supports_tools = True
 
     def __init__(
         self,
@@ -273,6 +354,8 @@ class VLLMServerProvider(InferenceProvider):
         completion_use_prompt_token_ids: bool | None = None,
         completion_client_side_stop_trim: bool | None = None,
         completion_sentencepiece_cleanup: bool | None = None,
+        enable_lora: bool = False,
+        lora_modules: list[str] | None = None,
         **server_kwargs: Any,
     ) -> None:
         """Initialize the provider.
@@ -299,14 +382,21 @@ class VLLMServerProvider(InferenceProvider):
             add_bos_token: Optional provider-level BOS override for local tokenization paths.
                 This matches the old oe-eval-internal runtime behavior and is not forwarded
                 as a vLLM server CLI argument.
-            prompt_logprobs: Number of prompt logprobs to request for loglikelihood scoring.
-                Defaults to 5 in the current runtime.
+            prompt_logprobs: Number of top prompt logprobs to request for loglikelihood
+                scoring. Defaults to 1, as the inline vLLM provider uses. vLLM always
+                returns the prompt token's own logprob alongside the top ones, so 1 is
+                enough for the summed logprob and for is_greedy; a larger value only
+                adds response payload for the server to detokenize and serialize.
             completion_use_prompt_token_ids: If True, locally tokenize completion prompts
                 and send token IDs to /completions instead of raw prompt strings.
             completion_client_side_stop_trim: If True, trim completion text at the first
                 stop sequence client-side after generation.
             completion_sentencepiece_cleanup: If True, replace SentencePiece space markers
                 with actual spaces in completion outputs.
+            enable_lora: Enable LoRA (Low-Rank Adaptation) support for model loading (server mode).
+            lora_modules: List of LoRA module paths to load (format: "module_name=/path/to/lora").
+                Only used if enable_lora is True (server mode). Raises an error if more than one
+                is passed.
             **server_kwargs: Additional vLLM server arguments.
         """
         super().__init__(model_name)
@@ -316,7 +406,7 @@ class VLLMServerProvider(InferenceProvider):
         self.max_retries = max_retries
         self.chat_template_kwargs = chat_template_kwargs
         self._add_bos_token = add_bos_token
-        self._prompt_logprobs = prompt_logprobs if prompt_logprobs is not None else 5
+        self._prompt_logprobs = prompt_logprobs if prompt_logprobs is not None else 1
         self._completion_use_prompt_token_ids = bool(completion_use_prompt_token_ids)
         self._completion_client_side_stop_trim = bool(completion_client_side_stop_trim)
         self._completion_sentencepiece_cleanup = bool(completion_sentencepiece_cleanup)
@@ -329,17 +419,37 @@ class VLLMServerProvider(InferenceProvider):
         self._raw_http_client: httpx.AsyncClient | None = None
         self._openai_module: Any = None
         self._tokenizer: Any = None
+        # What rendered prompts end with, by their last token ids, and the ids of
+        # ``</think>``; both are asked of the server and kept.
+        self._prompt_tail_opens_think: dict[tuple[int, ...], bool] = {}
+        self._think_close_ids: list[int] | None = None
+        self._think_close_lookup_lock = asyncio.Lock()
+        self._think_close_lookup: asyncio.Task[list[int] | None] | None = None
         self._server: VLLMServerProcess | None = None  # type: ignore[possibly-unresolved-reference]
         if max_model_len is not None and max_model_len <= 0:
             raise ValueError("max_model_len must be positive when set")
         self._max_length: int | None = max_model_len
         self._max_length_source: str | None = "configured" if max_model_len is not None else None
         self._max_length_discovery_attempted = max_model_len is not None
+        self._enable_lora = enable_lora
+        self._lora_modules = lora_modules
+        self._request_model_name = model_name
+        if lora_modules and len(lora_modules) > 1:
+            raise ValueError("the vllm server provider can accept only one lora module")
+        if enable_lora and lora_modules:
+            self._request_model_name = lora_modules[0].split("=", 1)[0]
+
+        #: Whether replies will carry parsed ``tool_calls``: True for a managed
+        #: server started with tool choice enabled, False for one started
+        #: without it, and None for an external server, whose flags are not
+        #: knowable from here.
+        self._tool_calls_parsed: bool | None = None
 
         if base_url:
             # Connect to existing server
             self.base_url = base_url
         else:
+            self._tool_calls_parsed = bool(enable_auto_tool_choice)
             # Start our own server
             from .vllm_server_utils import VLLMServerProcess
 
@@ -367,6 +477,10 @@ class VLLMServerProvider(InferenceProvider):
                     srv_kwargs["tool_call_parser"] = tool_call_parser
             if trust_remote_code:
                 srv_kwargs["trust_remote_code"] = True
+            if enable_lora:
+                srv_kwargs["enable_lora"] = True
+            if lora_modules:
+                srv_kwargs["lora_modules"] = lora_modules
             self._server = VLLMServerProcess(
                 model_name=model_name,
                 tensor_parallel_size=tensor_parallel_size,
@@ -552,7 +666,7 @@ class VLLMServerProvider(InferenceProvider):
 
         # Use remote tokenizer by default (no transformers dependency)
         if self._tokenizer is None:
-            self._tokenizer = RemoteTokenizer(self.base_url, self.model_name)
+            self._tokenizer = RemoteTokenizer(self.base_url, self._request_model_name)
         return self._tokenizer
 
     def get_tokenizer(self) -> Any:
@@ -565,17 +679,87 @@ class VLLMServerProvider(InferenceProvider):
         """Generate completions for a single request."""
         client = self._get_or_create_client()
 
+        cut_tokens = 0
+        if request.context_fit is not None:
+            request, cut_tokens = await self._fit_context(request, params)
+
         # Route to completions endpoint for COMPLETION requests without messages
-        use_completions = (
+        if self._uses_completions(request):
+            outputs = await self._generate_completion(client, request, params)
+        else:
+            outputs = await self._generate_chat(client, request, params)
+        if cut_tokens:
+            for output in outputs:
+                output.metadata[CONTEXT_CUT_TOKENS_KEY] = cut_tokens
+        return outputs
+
+    @staticmethod
+    def _uses_completions(request: LMRequest) -> bool:
+        """Whether a request goes to /v1/completions rather than chat completions."""
+        return bool(
             request.request_type == RequestType.COMPLETION
             and not request.messages
             and request.prompt
         )
 
-        if use_completions:
-            return await self._generate_completion(client, request, params)
-        else:
-            return await self._generate_chat(client, request, params)
+    #: How many times to recount and cut a ContextFit text. A cut can merge or
+    #: split tokens at its edge, so one pass may leave the prompt a token over.
+    _CONTEXT_FIT_PASSES = 3
+
+    async def _fit_context(
+        self, request: LMRequest, params: SamplingParams
+    ) -> tuple[LMRequest, int]:
+        """Cut the end of the request's ContextFit text until the prompt fits.
+
+        The prompt is counted as the server renders it, chat template included,
+        against the smaller of ``context_fit.max_prompt_tokens`` and the room the
+        context window leaves for ``max_tokens``. Like HELMET's ``tokenize``, the
+        overflow is removed from the end of the text, measured with the model's
+        own tokenizer. Returns the request to send and how many tokens of the
+        text were cut; a prompt that cannot be counted is sent unchanged.
+        """
+        fit = request.context_fit
+        if fit is None:
+            return request, 0
+        budget = fit.max_prompt_tokens
+        if self.max_length is not None:
+            room = self.max_length - (params.max_tokens or 0)
+            budget = room if budget is None else min(budget, room)
+        if budget is None:
+            return request, 0
+
+        text, cut_tokens = fit.text, 0
+        for _ in range(self._CONTEXT_FIT_PASSES):
+            prompt_tokens = await self._count_request_tokens(request)
+            if prompt_tokens is None or prompt_tokens <= budget or not text:
+                break
+            tokenizer = self._get_tokenizer(require_local=True)
+            offsets = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)[
+                "offset_mapping"
+            ]
+            overflow = min(prompt_tokens - budget, len(offsets))
+            kept = text[: offsets[-overflow][0]] if overflow < len(offsets) else ""
+            request = _replace_context_text(request, text, kept)
+            text, cut_tokens = kept, cut_tokens + overflow
+        return request, cut_tokens
+
+    async def _count_request_tokens(self, request: LMRequest) -> int | None:
+        """Return a request's prompt length as the server will tokenize it."""
+        if self._uses_completions(request):
+            return await self._count_tokens(
+                {
+                    "model": self._request_model_name,
+                    "prompt": request.prompt,
+                    "add_special_tokens": bool(self._add_bos_token),
+                }
+            )
+        messages = (
+            [dict(m) for m in request.messages]
+            if request.messages
+            else [{"role": "user", "content": request.prompt}]
+        )
+        tools = [t.to_openai() for t in request.tools] if request.tools else None
+        return await self._count_chat_tokens(messages, tools)
 
     def describe_request(
         self,
@@ -738,8 +922,12 @@ class VLLMServerProvider(InferenceProvider):
 
         return None
 
-    def _completion_usage_metadata(self, usage: Any) -> dict[str, Any]:
-        """Extract completion usage metadata from SDK or raw JSON responses."""
+    def _completion_usage_metadata(self, usage: Any, num_choices: int = 1) -> dict[str, Any]:
+        """Extract per-output token counts from SDK or raw JSON response usage.
+
+        Response usage sums completion tokens over all choices, so the count
+        describes a single output only when the response has one choice.
+        """
         if not usage:
             return {}
 
@@ -753,7 +941,7 @@ class VLLMServerProvider(InferenceProvider):
         metadata: dict[str, Any] = {}
         if prompt_tokens is not None:
             metadata["prompt_tokens"] = prompt_tokens
-        if completion_tokens is not None:
+        if completion_tokens is not None and num_choices == 1:
             metadata["completion_tokens"] = completion_tokens
         return metadata
 
@@ -764,9 +952,30 @@ class VLLMServerProvider(InferenceProvider):
         logprobs_payload: Any,
         usage: Any,
         stop_sequences: list[str] | None,
+        finish_reason: str | None = None,
+        num_choices: int = 1,
+        opens_think: bool | None = None,
+        close_ids: Sequence[int] | None = None,
     ) -> LMOutput:
         """Create a standardized LMOutput from completion response payloads."""
-        metadata = self._completion_usage_metadata(usage)
+        metadata = self._completion_usage_metadata(usage, num_choices)
+        metadata["finish_reason"] = finish_reason
+        if opens_think is not None:
+            metadata[PROMPT_OPENS_THINK_KEY] = opens_think
+        if opens_think:
+            payload_tokens = (
+                logprobs_payload.get("tokens")
+                if isinstance(logprobs_payload, dict)
+                else getattr(logprobs_payload, "tokens", None)
+            )
+            closed = server_think_closed(
+                text,
+                token_ids=None,
+                token_strings=payload_tokens if isinstance(payload_tokens, list) else None,
+                close_ids=close_ids,
+            )
+            if closed is not None:
+                metadata[THINK_CLOSED_KEY] = closed
         processed_text = self._postprocess_completion_text(text, stop_sequences)
 
         logprob_entries: list[LogProbEntry] | None = None
@@ -793,7 +1002,7 @@ class VLLMServerProvider(InferenceProvider):
     ) -> list[LMOutput]:
         """Generate using the /v1/completions endpoint."""
         kwargs: dict[str, Any] = {
-            "model": self.model_name,
+            "model": self._request_model_name,
             "prompt": request.prompt,
             "n": params.num_samples,
             "logprobs": 1,  # Request logprobs for metrics
@@ -802,7 +1011,7 @@ class VLLMServerProvider(InferenceProvider):
         # rather than sending null, which some OpenAI-compatible servers reject.
         if params.max_tokens is not None:
             kwargs["max_tokens"] = params.max_tokens
-        extra_body: dict[str, Any] = {"add_special_tokens": False}
+        extra_body: dict[str, Any] = {"add_special_tokens": bool(self._add_bos_token)}
 
         # Always send temperature explicitly to avoid server defaults (OpenAI API defaults to 1.0)
         kwargs["temperature"] = params.temperature
@@ -813,6 +1022,9 @@ class VLLMServerProvider(InferenceProvider):
         stop_sequences = self._get_completion_stop_sequences(params)
         if stop_sequences:
             kwargs["stop"] = stop_sequences
+        # Asked of the server only for a task that reads the record.
+        opens_think = prompt_opens_think(request.prompt or "") if request.record_thinking else None
+        close_ids = await self._get_think_close_ids() if opens_think else None
         truncate_prompt_tokens, truncation_side = self._get_prompt_truncation(params)
         if truncate_prompt_tokens is not None:
             extra_body["truncate_prompt_tokens"] = truncate_prompt_tokens
@@ -831,14 +1043,19 @@ class VLLMServerProvider(InferenceProvider):
             response.raise_for_status()
             data = response.json()
             usage = data.get("usage")
+            choices = data.get("choices", [])
             return [
                 self._build_completion_output(
                     text=choice.get("text") or "",
+                    finish_reason=choice.get("finish_reason"),
                     logprobs_payload=choice.get("logprobs"),
                     usage=usage,
                     stop_sequences=stop_sequences,
+                    num_choices=len(choices),
+                    opens_think=opens_think,
+                    close_ids=close_ids,
                 )
-                for choice in data.get("choices", [])
+                for choice in choices
             ]
 
         if extra_body:
@@ -848,12 +1065,191 @@ class VLLMServerProvider(InferenceProvider):
         return [
             self._build_completion_output(
                 text=choice.text or "",
+                finish_reason=getattr(choice, "finish_reason", None),
                 logprobs_payload=getattr(choice, "logprobs", None),
                 usage=usage,
                 stop_sequences=stop_sequences,
+                num_choices=len(response.choices),
+                opens_think=opens_think,
+                close_ids=close_ids,
             )
             for choice in response.choices
         ]
+
+    #: Room left for the turn markers the chat template adds around a reply.
+    _CONTEXT_MARGIN_TOKENS = 2
+
+    #: What to ask for when the prompt already fills the window. The request
+    #: will be rejected either way; this keeps the number recognisable.
+    _NO_ROOM_MAX_TOKENS = 1000
+
+    async def _fit_max_tokens(
+        self, max_tokens: int, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
+    ) -> int:
+        """Shrink ``max_tokens`` to the room the prompt leaves in the context window.
+
+        Returns ``max_tokens`` unchanged when the window or the prompt length
+        cannot be established, so a server that does not report them behaves as
+        it did before.
+        """
+        context_length = self.max_length
+        if context_length is None:
+            return max_tokens
+
+        prompt_tokens = await self._count_chat_tokens(messages, tools)
+        if prompt_tokens is None:
+            return max_tokens
+
+        if context_length < prompt_tokens + self._CONTEXT_MARGIN_TOKENS:
+            return self._NO_ROOM_MAX_TOKENS
+        return min(max_tokens, context_length - prompt_tokens - self._CONTEXT_MARGIN_TOKENS)
+
+    async def _count_chat_tokens(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
+    ) -> int | None:
+        """Return the prompt's token count as the server's chat template renders it."""
+        payload: dict[str, Any] = {"model": self._request_model_name, "messages": messages}
+        if tools:
+            payload["tools"] = tools
+        if self.chat_template_kwargs:
+            payload["chat_template_kwargs"] = dict(self.chat_template_kwargs)
+        return await self._count_tokens(payload)
+
+    async def _request_opens_think(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
+    ) -> bool | None:
+        """Whether this request's rendered prompt ends by opening ``<think>``; None if unknown.
+
+        The server renders the template, and what it renders can depend on the request
+        (a system turn, tools, earlier turns, template arguments). So the server is
+        asked to tokenize this request as it will be sent, and the last tokens are
+        detokenized: token strings are byte-level for some tokenizers (a newline is
+        "Ċ"), so the tail is read as the text the other providers render. Requests
+        whose prompts end in the same tokens share one detokenize call. That leaves one
+        tokenize call per request, on top of the one context fitting may make.
+
+        A server that cannot answer leaves the question open (None), which is recorded
+        on the output as such and logged once as an error.
+        """
+        base_url = self.base_url.rstrip("/").removesuffix("/v1")
+        payload: dict[str, Any] = {
+            "model": self._request_model_name,
+            "messages": messages,
+            "add_generation_prompt": True,
+            "return_token_strs": True,
+        }
+        if tools:
+            payload["tools"] = tools
+        if self.chat_template_kwargs:
+            payload["chat_template_kwargs"] = dict(self.chat_template_kwargs)
+        cache: dict[tuple[int, ...], bool] = self.__dict__.setdefault(
+            "_prompt_tail_opens_think", {}
+        )
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as http_client:
+                response = await http_client.post(f"{base_url}/tokenize", json=payload)
+                response.raise_for_status()
+                tokenized = response.json()
+                tokens = tokenized["tokens"]
+                if not isinstance(tokens, list) or not tokens:
+                    raise ValueError("the server returned no prompt tokens")
+                tail = tuple(tokens[-16:])
+                if tail not in cache:
+                    response = await http_client.post(
+                        f"{base_url}/detokenize",
+                        json={"model": self._request_model_name, "tokens": list(tail)},
+                    )
+                    response.raise_for_status()
+                    text = response.json()["prompt"]
+                    if not isinstance(text, str):
+                        raise ValueError("the server returned no detokenized text")
+                    opens = prompt_opens_think(text)
+                    if not opens:
+                        token_strs = tokenized.get("token_strs")
+                        if not isinstance(token_strs, list) or len(token_strs) != len(tokens):
+                            raise ValueError("the server returned no aligned prompt token strings")
+                        if token_strs[-len(tail) :].count("<think>") > text.count("<think>"):
+                            raise ValueError("detokenizing the prompt dropped a <think> token")
+                    cache[tail] = opens
+                return cache[tail]
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            if not self.__dict__.get("_prompt_tail_error_logged"):
+                self._prompt_tail_error_logged = True
+                logger.error(
+                    "Could not read the end of the rendered chat prompt, so outputs are "
+                    "recorded with prompt_opens_think unknown and tasks with "
+                    "thinking_prefilled=auto will not score them: %s",
+                    exc,
+                )
+            return None
+
+    async def _get_think_close_ids(self) -> list[int] | None:
+        """Share an in-flight lookup, keeping the result only if the server answered."""
+        async with self._think_close_lookup_lock:
+            if self._think_close_ids is not None:
+                return self._think_close_ids
+            if self._think_close_lookup is None or self._think_close_lookup.done():
+                self._think_close_lookup = asyncio.create_task(self._lookup_think_close_ids())
+            lookup = self._think_close_lookup
+        return await asyncio.shield(lookup)
+
+    async def _lookup_think_close_ids(self) -> list[int] | None:
+        base_url = self.base_url.rstrip("/").removesuffix("/v1")
+        ids: list[int] | None = None
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as http_client:
+                response = await http_client.post(
+                    f"{base_url}/tokenize",
+                    json={
+                        "model": self._request_model_name,
+                        "prompt": THINK_CLOSE,
+                        "add_special_tokens": False,
+                    },
+                )
+                response.raise_for_status()
+                tokens = response.json()["tokens"]
+                if (
+                    not isinstance(tokens, list)
+                    or not tokens
+                    or any(type(t) is not int for t in tokens)
+                ):
+                    raise ValueError("the server returned no valid closing-tag token ids")
+                ids = tokens
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            logger.warning("Could not tokenize %s on the server: %s", THINK_CLOSE, exc)
+        if ids is not None:
+            self._think_close_ids = ids
+        return ids
+
+    async def _count_tokens(self, payload: dict[str, Any]) -> int | None:
+        """Return the token count the server's /tokenize endpoint gives a payload."""
+        base_url = self.base_url.rstrip("/").removesuffix("/v1")
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as http_client:
+                response = await http_client.post(f"{base_url}/tokenize", json=payload)
+                response.raise_for_status()
+                data = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("Could not count prompt tokens: %s", exc)
+            return None
+
+        count = data.get("count")
+        if count is None:
+            tokens = data.get("tokens")
+            count = len(tokens) if isinstance(tokens, list) else None
+        return int(count) if count is not None else None
+
+    def _refuse_tools_without_parsing(self, requests: Sequence[LMRequest]) -> None:
+        """Fail when tool requests would go to a server that returns no tool calls."""
+        if self._tool_calls_parsed is not False or not any(r.tools for r in requests):
+            return
+        raise ValueError(
+            "This vLLM server was started without --enable-auto-tool-choice, so it "
+            "answers in plain text and returns no tool_calls. Every instance of a "
+            "tool-calling task would score as if the model called nothing. Remove the "
+            "provider.kwargs.enable_auto_tool_choice=false override, or run a task "
+            "variant that writes the functions into the prompt instead."
+        )
 
     async def _generate_chat(
         self, client: AsyncOpenAI, request: LMRequest, params: SamplingParams
@@ -872,14 +1268,17 @@ class VLLMServerProvider(InferenceProvider):
 
         # Build request kwargs
         kwargs: dict[str, Any] = {
-            "model": self.model_name,
+            "model": self._request_model_name,
             "messages": messages,
             "n": params.num_samples,
         }
         # max_tokens=None means "generate to the context limit"; omit the field
         # rather than sending null, which some OpenAI-compatible servers reject.
-        if params.max_tokens is not None:
-            kwargs["max_tokens"] = params.max_tokens
+        max_tokens = params.max_tokens
+        if max_tokens is not None and params.fit_max_tokens_to_context:
+            max_tokens = await self._fit_max_tokens(max_tokens, messages, tools)
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
 
         # Always send temperature explicitly to avoid server defaults (OpenAI API defaults to 1.0)
         kwargs["temperature"] = params.temperature
@@ -908,6 +1307,17 @@ class VLLMServerProvider(InferenceProvider):
         if extra_body:
             kwargs["extra_body"] = extra_body
 
+        # Whether this prompt opens a reasoning trace, and what would show that it closed.
+        # Only for a task that reads the record: the lookup is an extra server call and
+        # can add a field to the request, and every other request is sent as it always was.
+        opens_think: bool | None = False
+        if request.record_thinking:
+            opens_think = await self._request_opens_think(messages, tools)
+        close_ids = await self._get_think_close_ids() if opens_think else None
+        if close_ids is not None and len(close_ids) == 1:
+            # A single-token tag can decode to nothing, so ask for the generated ids.
+            kwargs.setdefault("extra_body", {})["return_token_ids"] = True
+
         response = await client.chat.completions.create(**kwargs)
 
         # Capture usage for accurate metrics
@@ -929,12 +1339,11 @@ class VLLMServerProvider(InferenceProvider):
 
             # Convert logprobs to standard format
             logprob_entries: list[LogProbEntry] | None = None
-            metadata: dict[str, Any] = {}
+            metadata: dict[str, Any] = {"finish_reason": getattr(choice, "finish_reason", None)}
 
-            # Store token counts from server for accurate metrics
-            if usage:
-                metadata["prompt_tokens"] = usage.prompt_tokens
-                metadata["completion_tokens"] = usage.completion_tokens
+            metadata.update(self._completion_usage_metadata(usage, len(response.choices)))
+            if request.record_thinking:
+                metadata[PROMPT_OPENS_THINK_KEY] = opens_think
 
             logprobs_data = getattr(choice, "logprobs", None)
             if logprobs_data and hasattr(logprobs_data, "content") and logprobs_data.content:
@@ -949,11 +1358,23 @@ class VLLMServerProvider(InferenceProvider):
                 # Compute metadata from logprobs
                 sum_logits = sum(entry["logprob"] for entry in logprob_entries)
                 num_tokens = len(logprob_entries)
-                metadata = {
-                    "sum_logits": sum_logits,
-                    "num_tokens": num_tokens,
-                    "num_tokens_all": num_tokens,
-                }
+                metadata.update(
+                    {
+                        "sum_logits": sum_logits,
+                        "num_tokens": num_tokens,
+                        "num_tokens_all": num_tokens,
+                    }
+                )
+
+            if opens_think:
+                closed = server_think_closed(
+                    text,
+                    token_ids=_choice_token_ids(choice),
+                    token_strings=[entry["token"] for entry in logprob_entries or ()],
+                    close_ids=close_ids,
+                )
+                if closed is not None:
+                    metadata[THINK_CLOSED_KEY] = closed
 
             outputs.append(
                 LMOutput(
@@ -986,21 +1407,45 @@ class VLLMServerProvider(InferenceProvider):
         Returns:
             List of output lists, one per request.
         """
-        from olmo_eval.inference.dispatch import dispatch_concurrent
+        from olmo_eval.inference.utils import dispatch_requests
 
+        # Validate tool support for the whole batch before dispatching requests.
+        self._refuse_tools_without_parsing(requests)
         params = self._default_sampling_params(sampling_params)
 
         async def process(req: LMRequest) -> list[LMOutput]:
-            return await self._generate_single_async(req, params)
+            return await self._generate_or_mark_overflow(req, params)
 
-        results = await dispatch_concurrent(
+        results = await dispatch_requests(
             requests,
             process,
             max_in_flight=self.max_concurrency,
             max_retries=self.max_retries,
-            on_progress=self._beaker_reporter.progress_callback("vLLM gen", units="req/sec"),
         )
-        return [r if r is not None else [] for r in results]
+        return results
+
+    async def _generate_or_mark_overflow(
+        self, request: LMRequest, params: SamplingParams
+    ) -> list[LMOutput]:
+        """Generate, recording a context overflow on the reply instead of raising.
+
+        A prompt too long for the window fails the same way every time, so it is
+        not worth retrying; marking it lets the caller see why the request failed.
+        """
+        try:
+            return await self._generate_single_async(request, params)
+        except Exception as exc:
+            if not is_context_overflow(exc):
+                raise
+            return [
+                LMOutput(
+                    text="",
+                    metadata={
+                        REQUEST_ERROR_KEY: f"context overflow: {exc}",
+                        CONTEXT_OVERFLOW_KEY: True,
+                    },
+                )
+            ]
 
     def generate(
         self,
@@ -1073,6 +1518,7 @@ class VLLMServerProvider(InferenceProvider):
             max_len = request.max_length if request.max_length is not None else self.max_length
             if max_len is not None and max_len <= 1:
                 raise ValueError("max_length must be greater than 1 for loglikelihood requests")
+            overflow = 0
             if max_len is not None and len(full_tokens) > max_len - 1:
                 full_tokens = full_tokens[-(max_len - 1) :]
                 overflow = len(context_enc) + len(continuation_enc) - (max_len - 1)
@@ -1088,7 +1534,7 @@ class VLLMServerProvider(InferenceProvider):
             resp = await http_client.post(
                 f"{self.base_url}/completions",
                 json={
-                    "model": self.model_name,
+                    "model": self._request_model_name,
                     "prompt": full_tokens,
                     "max_tokens": 1,
                     "temperature": params.temperature,
@@ -1165,7 +1611,10 @@ class VLLMServerProvider(InferenceProvider):
                         "total_logprob": total,
                         "sum_logits": total,
                         "num_tokens": num_tokens,
-                        "num_tokens_all": num_tokens,
+                        # Context plus continuation as sent (after truncation), matching the
+                        # offline vllm provider. Used for token accounting, not scoring.
+                        "num_tokens_all": len(full_tokens),
+                        "prompt_truncated_tokens": overflow,
                         "is_greedy": is_greedy,
                     },
                 )
@@ -1194,7 +1643,7 @@ class VLLMServerProvider(InferenceProvider):
         Returns:
             List of output lists with logprobs populated.
         """
-        from olmo_eval.inference.dispatch import dispatch_concurrent
+        from olmo_eval.inference.utils import dispatch_requests
 
         params = self._default_sampling_params(sampling_params)
         if params.truncate_prompt_tokens is not None or params.truncation_side is not None:
@@ -1202,26 +1651,14 @@ class VLLMServerProvider(InferenceProvider):
                 "truncate_prompt_tokens or truncation_side has been set in the params, "
                 "but is not supported for loglikelihood requests and will not be used."
             )
-        results = await dispatch_concurrent(
+        results = await dispatch_requests(
             requests,
             lambda request: self._logprobs_single_async(request, params),
             max_in_flight=self.max_concurrency,
             max_retries=self.max_retries,
         )
 
-        # Log if any requests failed (result is None)
-        failed_count = sum(1 for r in results if r is None)
-        if failed_count > 0:
-            # Try to get the actual error by running one request directly
-            try:
-                await self._logprobs_single_async(requests[0], params)
-            except Exception as e:
-                logger.error(
-                    f"alogprobs: {failed_count}/{len(requests)} requests failed. First error: {e!r}"
-                )
-
-        # Replace None with empty list for failed requests
-        return [r if r is not None else [] for r in results]
+        return results
 
     def logprobs(
         self,
@@ -1237,3 +1674,21 @@ class VLLMServerProvider(InferenceProvider):
             List of output lists with logprobs populated.
         """
         return run_async(self.alogprobs(requests, sampling_params))
+
+
+def _replace_context_text(request: LMRequest, text: str, kept: str) -> LMRequest:
+    """Return ``request`` with its one occurrence of ``text`` replaced by ``kept``."""
+    if request.messages:
+        holders = [
+            i
+            for i, message in enumerate(request.messages)
+            if isinstance(message.get("content"), str) and text in message["content"]
+        ]
+        if len(holders) == 1 and request.messages[holders[0]]["content"].count(text) == 1:
+            messages = list(request.messages)
+            message = messages[holders[0]]
+            messages[holders[0]] = {**message, "content": message["content"].replace(text, kept)}
+            return replace(request, messages=tuple(messages))
+    elif request.prompt.count(text) == 1:
+        return replace(request, prompt=request.prompt.replace(text, kept))
+    raise ValueError("A request's ContextFit text must occur exactly once in its prompt")

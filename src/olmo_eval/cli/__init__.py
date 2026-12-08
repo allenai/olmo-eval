@@ -15,7 +15,6 @@ from rich.table import Table
 import olmo_eval.evals  # noqa: F401 - triggers suite registration
 import olmo_eval.evals.tasks  # noqa: F401 - triggers task registration
 from olmo_eval.cli.beaker import beaker
-from olmo_eval.cli.metrics import metrics
 from olmo_eval.cli.results import results
 from olmo_eval.cli.run import run
 from olmo_eval.cli.run_external import run_external
@@ -23,6 +22,7 @@ from olmo_eval.cli.suite import suite
 from olmo_eval.cli.task import task
 from olmo_eval.cli.utils import console
 from olmo_eval.common.constants import get_model_presets
+from olmo_eval.common.openai_credentials import describe_secret
 from olmo_eval.evals.suites import get_suite, list_suites
 from olmo_eval.evals.tasks.common import list_tasks, list_variants
 
@@ -30,14 +30,37 @@ from olmo_eval.evals.tasks.common import list_tasks, list_variants
 @click.group()
 def main() -> None:
     """olmo-eval command line interface."""
-    pass
+    from olmo_eval.upload.auth import take_upload_credentials_from_env
+
+    take_upload_credentials_from_env()
+
+
+def entrypoint() -> None:
+    """The `olmo-eval` console script: `main`, with a forced exit for a process that fails.
+
+    A failed run that started in-process vLLM workers can be kept alive by a thread or child
+    process that never ends, and on Beaker the job then holds its GPUs until stopped by hand
+    and `--retries` never fires. The exit watchdog is armed here, where the process exits,
+    with the code it exits with; callers that run `main` in-process (tests) never arm it.
+    """
+    from olmo_eval.common.shutdown import force_exit_after
+
+    try:
+        main()
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        if code:
+            force_exit_after(code)
+        raise
+    except BaseException:
+        force_exit_after(1)
+        raise
 
 
 # Register command groups
 main.add_command(run)
 main.add_command(beaker)
 main.add_command(results)
-main.add_command(metrics)
 main.add_command(task)
 main.add_command(suite)
 main.add_command(run_external)
@@ -251,7 +274,7 @@ def external_evals(filter: str) -> None:
 
         # Required secrets
         if eval_instance.required_secrets:
-            secrets_str = ", ".join(eval_instance.required_secrets)
+            secrets_str = ", ".join(describe_secret(s) for s in eval_instance.required_secrets)
             details.add_row("Required Secrets", f"[red]{secrets_str}[/red]")
 
         # Setup commands - only for sandboxed evals

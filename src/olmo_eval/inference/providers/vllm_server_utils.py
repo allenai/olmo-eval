@@ -22,7 +22,7 @@ from functools import cache
 from typing import TYPE_CHECKING, Any
 
 from olmo_eval.common.debug import is_debug_provider
-from olmo_eval.inference.gpu_planner import resolve_visible_devices
+from olmo_eval.inference.gpu_planner import resolve_visible_devices, tensor_parallel_for
 
 if TYPE_CHECKING:
     pass
@@ -270,7 +270,7 @@ def _get_olmo3_tool_template_path() -> str:
 
 
 # Kwargs that are used for deployment/setup, not vLLM server CLI arguments
-_NON_VLLM_KWARGS = frozenset({"patch_olmo3_tool_parser"})
+_NON_VLLM_KWARGS = frozenset({"patch_olmo3_tool_parser", "add_bos_token"})
 
 
 def _apply_olmo3_tool_parser_patch() -> None:
@@ -310,6 +310,8 @@ def _build_server_command(
     tool_call_parser: str | None = None,
     enable_prefix_caching: bool = True,
     chat_template_kwargs: dict[str, Any] | None = None,
+    enable_lora: bool = False,
+    lora_modules: list[str] | None = None,
     **kwargs: Any,
 ) -> list[str]:
     """Build the vLLM server command.
@@ -329,6 +331,9 @@ def _build_server_command(
         chat_template_kwargs: Extra kwargs for chat template (e.g., {"enable_thinking": false}).
             These are applied at request time by the provider for broad vLLM compatibility,
             rather than being forwarded as server CLI flags.
+        enable_lora: Enable LoRA (Low-Rank Adaptation) support for model loading
+        lora_modules: List of LoRA module paths to load (format: "module_name=/path/to/lora").
+            Only used if enable_lora is True.
         **kwargs: Additional vLLM server arguments. May include patch_olmo3_tool_parser
             which controls whether to use the custom OLMo3 chat template.
 
@@ -394,6 +399,13 @@ def _build_server_command(
     else:
         cmd.append("--no-enable-prefix-caching")
 
+    # LoRA (Low-Rank Adaptation) support
+    if enable_lora:
+        cmd.append("--enable-lora")
+        if lora_modules:
+            # lora_modules should be a list of strings in format "name=/path/to/lora"
+            cmd.extend(["--lora-modules"] + lora_modules)
+
     # Disable tqdm loading bar by default, enable with --debug-provider
     if is_debug_provider():
         cmd.append("--use-tqdm-on-load")
@@ -437,8 +449,8 @@ class VLLMServerProcess:
         Args:
             model_name: HuggingFace model ID or local path
             port: Port to serve on (auto-assigned if None)
-            tensor_parallel_size: Number of GPUs for tensor parallelism.
-                If gpu_ids is provided, this is inferred from len(gpu_ids).
+            tensor_parallel_size: Number of GPUs for tensor parallelism. If gpu_ids is
+                provided, this is len(gpu_ids) divided by kwargs' pipeline_parallel_size.
             gpu_ids: Specific GPU IDs to use. Sets CUDA_VISIBLE_DEVICES.
             startup_timeout: Maximum time to wait for server startup
             log_dir: Directory to write server logs to (if set, logs are persisted)
@@ -450,8 +462,8 @@ class VLLMServerProcess:
         self.model_name = model_name
         self.port = port or _find_free_port()
         self.gpu_ids = gpu_ids
-        # Infer tensor_parallel_size from gpu_ids if provided
-        self.tensor_parallel_size = len(gpu_ids) if gpu_ids else tensor_parallel_size
+        # With gpu_ids, the instance's GPUs are shared out across its pipeline stages
+        self.tensor_parallel_size = tensor_parallel_for(gpu_ids, kwargs) or tensor_parallel_size
         self.startup_timeout = startup_timeout
         self.log_dir = log_dir
         self.owner = owner or get_current_worker_id()

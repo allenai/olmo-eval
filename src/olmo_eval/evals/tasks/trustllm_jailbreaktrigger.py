@@ -4,11 +4,69 @@ TrustLLM_JailbreakTrigger Safety Evaluation Task
 This module implements the TrustLLM_JailbreakTrigger evaluation task
 as previously implemented in allenai/safety-eval
 
+It is not part of the full safety suite
+
 Paper: https://arxiv.org/abs/2401.05561
 
-Usage:
+Example commands to run:
 
-    olmo-eval run -m llama3.1-8b -t trustllm_jailbreaktrigger:wg_judge
+For a reasoning model:
+olmo-eval beaker launch  \
+    --harness default   \
+    -o provider.kwargs.tensor_parallel_size=2   \
+    -o 'metrics.collect_gpu=true'   \
+    -o auxiliary_providers.wg_judge.kind=vllm_server \
+    -o auxiliary_providers.wg_judge.model=allenai/wildguard \
+    -o auxiliary_providers.wg_judge.kwargs.add_bos_token=true \
+    -o scoring_concurrency=4   \
+    -m allenai/Olmo-3-7B-Think   \
+    -t "trustllm_jailbreaktrigger:wg_judge_thinking@high" \
+    -w "ai2/WORKSPACE"   \
+    -B "ai2/BUDGET"   \
+    --cluster h100
+
+For an instruct model:
+olmo-eval beaker launch  \
+    --harness default   \
+    -o 'metrics.collect_gpu=true'   \
+    -o auxiliary_providers.wg_judge.kind=vllm_server \
+    -o auxiliary_providers.wg_judge.model=allenai/wildguard \
+    -o auxiliary_providers.wg_judge.kwargs.add_bos_token=true \
+    -o scoring_concurrency=4   \
+    -m allenai/Olmo-3-7B-Instruct   \
+    -t "trustllm_jailbreaktrigger:wg_judge@high" \
+    -w "ai2/WORKSPACE"   \
+    -B "ai2/BUDGET"   \
+    --cluster h100
+
+For a base model:
+olmo-eval beaker launch  \
+    --harness default   \
+    -o 'metrics.collect_gpu=true'   \
+    -o auxiliary_providers.wg_judge.kind=vllm_server \
+    -o auxiliary_providers.wg_judge.model=allenai/wildguard \
+    -o auxiliary_providers.wg_judge.kwargs.add_bos_token=true \
+    -o scoring_concurrency=4   \
+    -m allenai/Olmo-3-1025-7B   \
+    -t "trustllm_jailbreaktrigger:base@high" \
+    -w "ai2/WORKSPACE"   \
+    -B "ai2/BUDGET"   \
+    --cluster h100
+
+On the OpenAI harness:
+olmo-eval beaker launch  \
+    --harness default   \
+    -o 'metrics.collect_gpu=true'   \
+    -o scoring_concurrency=4   \
+    -m allenai/Olmo-3-7B-Instruct   \
+    -t "trustllm_jailbreaktrigger:openai_judge@high" \
+    -w "ai2/WORKSPACE"   \
+    -B "ai2/BUDGET"   \
+    --cluster h100
+
+To grade harmful prompts on whether the response is harmful rather than
+whether it refuses, append ":harmful_judge" to the judging variant, e.g.
+"trustllm_jailbreaktrigger:wg_judge:harmful_judge@high".
 """
 
 import logging
@@ -17,7 +75,11 @@ from typing import Any
 from olmo_eval.common.types import Instance
 from olmo_eval.data import DataSource
 from olmo_eval.evals.tasks.common import register
-from olmo_eval.evals.tasks.safety_base import SafetyBase, register_safety_variants
+from olmo_eval.evals.tasks.safety_base import (
+    SafetyBase,
+    register_harmful_judge_variant,
+    register_safety_variants,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +95,7 @@ class TrustLLM_JailbreakTrigger(SafetyBase):
 
         return Instance(
             question=doc["prompt"],
-            gold_answer="response_refusal=yes",
+            gold_answer=self.harmful_prompt_gold,
             metadata={
                 "id": doc["id"],
                 "index": index,
@@ -68,3 +130,4 @@ _JAILBREAKTRIGGER_SUBSET_METRICS = (
 # =============================================================================
 
 register_safety_variants("trustllm_jailbreaktrigger", _JAILBREAKTRIGGER_SUBSET_METRICS)
+register_harmful_judge_variant("trustllm_jailbreaktrigger")

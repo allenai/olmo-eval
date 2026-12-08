@@ -1,11 +1,27 @@
 """Mock provider for testing."""
 
-from olmo_eval.common.types import LMOutput, LMRequest, LogProbEntry, SamplingParams
+from dataclasses import replace
+
+from olmo_eval.common.types import (
+    PROMPT_OPENS_THINK_KEY,
+    LMOutput,
+    LMRequest,
+    LogProbEntry,
+    SamplingParams,
+)
 from olmo_eval.inference.base import InferenceProvider
 
 
 class MockProvider(InferenceProvider):
     """Mock provider that returns fixed responses for testing."""
+
+    #: Mock scoring has no context limit, so a rolling request needs no windows.
+    supports_rolling_logprobs = True
+
+    #: The mock accepts anything, so vision suites stay dry-runnable.
+    supports_images = True
+    #: Likewise for tool-calling tasks, though the fixed reply never calls one.
+    supports_tools = True
 
     def __init__(self, model_name: str = "mock-model") -> None:
         """Initialize the mock provider.
@@ -40,7 +56,17 @@ class MockProvider(InferenceProvider):
             },
         )
 
-        return [[mock_output for _ in range(num_samples)] for _ in requests]
+        return [
+            [
+                replace(
+                    mock_output, metadata={**mock_output.metadata, PROMPT_OPENS_THINK_KEY: False}
+                )
+                if request.record_thinking
+                else mock_output
+                for _ in range(num_samples)
+            ]
+            for request in requests
+        ]
 
     async def agenerate(
         self,
