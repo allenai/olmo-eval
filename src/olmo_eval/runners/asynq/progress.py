@@ -178,6 +178,7 @@ _OPERATIONAL_HARNESS_KEYS = frozenset(
         "provider",
         "metrics",
         "max_concurrency",
+        "loglikelihood_concurrency",
         "scoring_concurrency",
         "scoring_process_pools",
         "sandbox_pool_instances",

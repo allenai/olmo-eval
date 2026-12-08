@@ -322,11 +322,12 @@ config = HarnessConfig(
 | `scaffold` | `str \| None` | `None` | Execution scaffold (e.g., `openai_agents`) |
 | `max_turns` | `int \| None` | `None` | Max turns for multi-turn execution |
 | `max_concurrency` | `int \| None` | `None` | Concurrent executions |
+| `loglikelihood_concurrency` | `int \| None` | `None` (`64` in the `default` preset) | Most loglikelihood requests a worker keeps in flight, below the overall limit. Applies to providers that send requests one at a time (`vllm_server`, `litellm`); in-process engines ignore it |
 | `scoring_concurrency` | `int \| None` | `None` | Max concurrent scoring operations |
 | `sandboxes` | `tuple[SandboxConfig, ...]` | `()` | Sandbox configurations for isolated tool execution |
 | `scaffold_kwargs` | `dict[str, Any]` | `{}` | Scaffold-specific options (e.g., `enable_compaction`) |
 | `metrics` | `MetricsConfig \| None` | `None` | Inference metrics collection config |
-| `batching` | `BatchConfig \| None` | `None` | Batching strategy configuration |
+| `batching` | `BatchConfig \| None` | `None` (`auto` in the `default` preset) | Batching strategy: `batched`, `streaming`, or `auto`, which streams with 256 requests in flight on a `vllm_server` the run starts (unless `provider.max_concurrency` sets a limit) and is batched on an external server (`provider.base_url`) and on every other provider |
 | `max_hard_failure_rate` | `float \| None` | `None` | The failure budget: fraction of a task's instances allowed to produce no output or have no scored output before the task is marked failed, its metrics are withheld and the run exits non-zero (default `0.05`). `1.0` never fails a run on partial failures; a task with nothing scored still fails |
 | `required_secrets` | `tuple[str, ...]` | `()` | Required environment variables |
 
@@ -623,8 +624,16 @@ use a provider's native Harmony reasoning parser before evaluating.
 
 Generation diagnostics count outputs, including each sample of an instance.
 `cap_hit` counts known `length` finish reasons and is a lower bound when
-`finish_reason_unknown` is nonzero. `unclosed_think` detects emitted `<think>`
-tags without a closing tag in the original generation. `empty` counts empty
+`finish_reason_unknown` is nonzero. `unclosed_think` counts reasoning traces that
+never closed in the original generation: a `<think>` tag without a closing tag, or,
+when the chat template itself opens the trace, a generation the provider has evidence
+never produced `</think>`. The SGLang and vLLM providers record on each output whether
+the prompt opened a trace (`prompt_opens_think`) and whether it closed (`think_closed`,
+from the text or the generated token ids; absent when the provider has no evidence).
+Both are saved in the predictions file. The vLLM server has to be asked for them, so
+it records them only for tasks that read them (`thinking_prefilled="auto"`); every
+other request is sent as before. Outputs without evidence, and runs saved before the
+providers recorded it, count only emitted tags. `empty` counts empty
 scoring text and excludes tool calls. Tasks that strip or transform text inside
 extraction, without changing `LMOutput.text`, set
 `output.metadata[SCORING_TEXT_EMPTY_KEY]` from that scoring text before parsing;
@@ -1113,6 +1122,18 @@ in: on the original RULER at 64K, Olmo 3.5 SFT checkpoints scored 4 to 12 points
 chat than in completion on the same items. Run it as its own job with thinking off, by
 serving a think-off chat template (`-o provider.tokenizer=<dir>`). With thinking on, 512
 tokens cut the reasoning off, and even at 8,192 tokens 70% of answers hit the cap.
+
+Each test suite has a `:v2` version, `posttrain:tiny:test:v2` and
+`posttrain:small:test:v2`, with the same rows read through variants that do not score an
+unfinished reasoning trace as an answer (for example `wmdp:mcq_v2_t10_32k`). The Olmo 3.5
+chat template opens `<think>` in the prompt, so a generation cut off inside its reasoning
+carries no tag, and the original variants score it as an answer. MMLU-Pro and HLE are
+read through their `v3` variants, which also reject an answer naming several letters and
+read calibration only from stated confidences. Prefer the `:v2` suites for new reads;
+`posttrain:{tiny,small}:test` keep their members, so earlier results stay comparable
+under those names. A `:v2` suite needs a provider that records whether each trace closed
+(SGLang, inline vLLM, or a vLLM server that returns token ids or logprobs): an output
+with no such evidence is left unscored.
 
 The suites name no provider, but the engine is part of what a score measures: compare
 scores only between runs on the same provider, and record it with each run. When the rest
