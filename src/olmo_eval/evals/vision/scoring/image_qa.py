@@ -18,14 +18,14 @@ from olmo_eval.evals.vision.scoring.math_vista_offline import (
     math_vista_score_from_extraction,
     math_vista_score_offline,
 )
-from olmo_eval.evals.vision.scoring.multiple_choice import mmmu_score
+from olmo_eval.evals.vision.scoring.multiple_choice import _score_mmmu
 from olmo_eval.evals.vision.scoring.vqa_normalization import (
+    _score_real_world_qa,
     anls_metric,
     clean_prediction,
-    real_world_qa_score,
     relaxed_correctness,
     scifi_relaxed_correctness,
-    select_mc_option,
+    select_mc_option_with_validity,
     vqa_score,
 )
 
@@ -110,6 +110,12 @@ class ScifiRelaxedScorer(Scorer):
         return float(max(scifi_relaxed_correctness(ans, pred) for ans in answers))
 
 
+def _set_answer_validity(output: LMOutput, valid: bool) -> None:
+    if output.metadata is None:
+        output.metadata = {}
+    output.metadata["answer_format_correct"] = 1.0 if valid else 0.0
+
+
 @dataclass(frozen=True, slots=True)
 class MmmuScorer(Scorer):
     """Official MMMU scoring (multiple-choice parsing or open matching)."""
@@ -119,13 +125,17 @@ class MmmuScorer(Scorer):
     def score(self, instance: Instance, output: LMOutput) -> float:
         pred = clean_prediction(response_text(output))
         meta = instance.metadata
-        return mmmu_score(
+        score, extracted, valid = _score_mmmu(
             _answers(instance),
             pred,
             question_type=meta["question_type"],
             options=meta.get("options") or [],
             stable_id=str(meta.get("example_id", "")),
         )
+        _set_answer_validity(output, valid)
+        if extracted is not None:
+            output.extracted_answer = extracted
+        return score
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,7 +147,11 @@ class RealWorldQaScorer(Scorer):
     def score(self, instance: Instance, output: LMOutput) -> float:
         pred = clean_prediction(response_text(output))
         meta = instance.metadata
-        return float(real_world_qa_score(meta["answer"], pred, meta["question_type"]))
+        score, extracted, valid = _score_real_world_qa(meta["answer"], pred, meta["question_type"])
+        _set_answer_validity(output, valid)
+        if extracted is not None:
+            output.extracted_answer = extracted
+        return score
 
 
 def _mark_extraction_failed(output: LMOutput, exc: Exception) -> None:
@@ -193,10 +207,9 @@ class Ai2dScorer(Scorer):
         pred = clean_prediction(response_text(output))
         meta = instance.metadata
         options = list(meta["option_names"])
-        pred_idx = select_mc_option(pred, options)
+        pred_idx, valid = select_mc_option_with_validity(pred, options)
         is_correct = float(pred_idx == meta["answer_idx"])
-        if output.metadata is None:
-            output.metadata = {}
+        _set_answer_validity(output, valid)
         output.metadata["ai2d_result"] = {
             "is_correct": is_correct,
             "abc_label": bool(meta["abc_label"]),

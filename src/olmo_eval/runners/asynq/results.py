@@ -239,6 +239,8 @@ async def process_results(
                     error=error,
                 )
 
+        if scored.doc_id is None:
+            scored.doc_id = instance_idx
         scored_responses[spec][instance_idx] = scored
         instances_scored[spec] += 1
         scoring_progress.update(1)
@@ -352,6 +354,7 @@ async def process_results(
                 outputs=result_item.outputs,
                 trajectory=trajectory,
                 request_trace=result_item.request_trace,
+                doc_id=result_item.instance_idx,
             )
 
             # Score inline as an async task

@@ -151,8 +151,13 @@ async def finalize_task(tracker: TaskTracker) -> TaskResult:
             error_summary=summary,
         )
 
-    # Sort responses by index (only successful ones)
-    responses = [tracker.responses[i] for i in sorted(tracker.responses.keys())]
+    # Sort responses by index (only successful ones) and preserve immutable doc_id.
+    responses = []
+    for i in sorted(tracker.responses.keys()):
+        resp = tracker.responses[i]
+        if resp.doc_id is None:
+            resp.doc_id = i
+        responses.append(resp)
 
     # Score and compute metrics
     tracker.task.strip_thinking_traces(responses)

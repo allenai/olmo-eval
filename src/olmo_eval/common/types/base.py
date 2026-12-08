@@ -287,6 +287,7 @@ class Response:
     scores: dict[str, float] = field(default_factory=dict)
     trajectory: AgentTrajectory | None = None
     request_trace: dict[str, Any] | None = None
+    doc_id: int | None = None
 
 
 @dataclass
