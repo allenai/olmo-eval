@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import multiprocessing as mp
+import os
 import queue
 import time
 
@@ -12,6 +13,33 @@ from olmo_eval.runners.asynq.types import WORKER_FATAL
 logger = get_logger(__name__)
 
 DEFAULT_PROVIDER_INIT_TIMEOUT_SECONDS = 900.0
+PROVIDER_INIT_TIMEOUT_ENV = "OLMO_EVAL_PROVIDER_INIT_TIMEOUT"
+
+
+def provider_init_timeout_seconds() -> float:
+    """Provider init timeout: ``$OLMO_EVAL_PROVIDER_INIT_TIMEOUT`` (seconds) if set, else 900 s.
+
+    Large models loaded by several workers at once (e.g. a 73B checkpoint built on CPU by
+    4 workers) can take well over the default to initialize.
+    """
+    raw = os.environ.get(PROVIDER_INIT_TIMEOUT_ENV, "").strip()
+    if not raw:
+        return DEFAULT_PROVIDER_INIT_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        logger.warning(
+            f"Ignoring invalid {PROVIDER_INIT_TIMEOUT_ENV}={raw!r}; using "
+            f"{DEFAULT_PROVIDER_INIT_TIMEOUT_SECONDS:.0f}s"
+        )
+        return DEFAULT_PROVIDER_INIT_TIMEOUT_SECONDS
+    if value <= 0:
+        logger.warning(
+            f"Ignoring non-positive {PROVIDER_INIT_TIMEOUT_ENV}={raw!r}; using "
+            f"{DEFAULT_PROVIDER_INIT_TIMEOUT_SECONDS:.0f}s"
+        )
+        return DEFAULT_PROVIDER_INIT_TIMEOUT_SECONDS
+    return value
 
 
 def terminate_workers(
@@ -142,7 +170,7 @@ def wait_for_init_times(
     num_workers: int,
     workers: list[mp.process.BaseProcess] | None = None,
     result_queue: mp.Queue | None = None,
-    timeout: float = DEFAULT_PROVIDER_INIT_TIMEOUT_SECONDS,
+    timeout: float | None = None,
     check_interval: float = 1.0,
 ) -> dict[str, float]:
     """Wait for all workers to report their initialization times.
@@ -152,7 +180,8 @@ def wait_for_init_times(
         num_workers: Expected number of workers.
         workers: Optional list of worker processes to check for crashes.
         result_queue: Optional queue to check for fatal error markers.
-        timeout: Maximum time to wait for all init times.
+        timeout: Maximum time to wait for all init times. ``None`` reads
+            ``$OLMO_EVAL_PROVIDER_INIT_TIMEOUT`` (default 900 s).
         check_interval: How often to check for new entries.
 
     Returns:
@@ -161,6 +190,8 @@ def wait_for_init_times(
     Raises:
         RuntimeError: If a worker crashes during initialization.
     """
+    if timeout is None:
+        timeout = provider_init_timeout_seconds()
     collected: dict[str, float] = {}
     start_time = time.time()
 
@@ -195,6 +226,8 @@ def wait_for_init_times(
 
 __all__ = [
     "DEFAULT_PROVIDER_INIT_TIMEOUT_SECONDS",
+    "PROVIDER_INIT_TIMEOUT_ENV",
+    "provider_init_timeout_seconds",
     "terminate_workers",
     "check_workers_alive",
     "wait_for_workers_ready",

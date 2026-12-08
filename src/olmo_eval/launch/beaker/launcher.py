@@ -18,6 +18,7 @@ Example:
 
 from __future__ import annotations
 
+import os
 import json
 import logging
 import re
@@ -392,6 +393,13 @@ class BeakerJobConfig:
             BeakerWekaBucket("oe-training-default"),
             BeakerWekaBucket("oe-eval-default"),
             BeakerWekaBucket("oe-adapt-default"),
+            # Extra buckets, comma-separated, e.g. OLMO_EVAL_EXTRA_WEKA_BUCKETS=olmo-3p5-post-checkpoints
+            # (main's --weka-bucket, allenai/olmo-eval#462, is not on this branch).
+            *(
+                BeakerWekaBucket(name.strip())
+                for name in os.environ.get("OLMO_EVAL_EXTRA_WEKA_BUCKETS", "").split(",")
+                if name.strip()
+            ),
         ]
     )
     nfs: bool = False
@@ -1093,8 +1101,21 @@ class BeakerLauncher:
 
         # Inject BEAKER_TOKEN so the running job can post status updates back to
         # the workload description via BeakerStatusReporter.
+        # Status reporting is cosmetic (the reporter disables itself without a token), so a
+        # workspace without the user's token secret launches without it instead of failing.
         if not any(name == "BEAKER_TOKEN" for name, _ in env_secrets):
-            env_secrets.append(("BEAKER_TOKEN", f"{self.beaker.user_name}_BEAKER_TOKEN"))
+            from beaker.exceptions import BeakerSecretNotFound
+
+            token_secret = f"{self.beaker.user_name}_BEAKER_TOKEN"
+            try:
+                self.beaker.secret.get(token_secret)
+                env_secrets.append(("BEAKER_TOKEN", token_secret))
+            except BeakerSecretNotFound:
+                log.warning(
+                    "No Beaker secret %s in workspace %s; the job will not post status updates",
+                    token_secret,
+                    config.workspace,
+                )
 
         # Inject AWS credentials if requested
         if config.inject_aws_credentials:

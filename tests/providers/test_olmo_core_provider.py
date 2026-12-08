@@ -1755,6 +1755,61 @@ class TestCachedDecodeState:
         assert torch.allclose(out[0, :, 0, 0], torch.tensor([1.0, 4.0, 4.0, 4.0, 5.0]).log() * 0.5)
         assert torch.allclose(out[1, 2:, 0, 0], torch.tensor([2.0, 2.0, 3.0]).log() * 0.5)
 
+        # Explicit position_ids (clamped at the pad) give the same counts as the cache slots.
+        module.kv_cache_manager._position_mirror = 0
+        position_ids = (torch.arange(5)[None, :] - leftpad[:, None]).clamp_min(0)
+        by_position = module._apply_scalable_softmax(q[:, :5], None, position_ids=position_ids)
+        assert torch.allclose(by_position[0], prefill[0])
+        assert torch.allclose(by_position[1, 2:], prefill[1, 2:])
+        module.kv_cache_manager._position_mirror = 99  # position_ids win over the cache slot
+        step_ids = torch.tensor([[5], [3]])
+        assert torch.allclose(
+            module._apply_scalable_softmax(q[:, 5:6], None, position_ids=step_ids, start_pos=5),
+            step,
+        )
+
+    def test_cached_scalable_softmax_passes_the_builds_own_kwargs_through_uncached(self) -> None:
+        from olmo_eval.inference.providers.olmo_core_vlm import cache
+
+        seen = []
+
+        class Base:
+            scalable_softmax = True
+            kv_cache_manager = None
+
+            def _apply_scalable_softmax(self, q, cu_doc_lens, position_ids=None, start_pos=None):
+                seen.append((cu_doc_lens, position_ids, start_pos))
+                return q
+
+        module = cache._cached_attention_class(Base)()
+        assert module._apply_scalable_softmax("q", None, position_ids="p", start_pos=3) == "q"
+        assert seen == [(None, "p", 3)]
+
+    def test_native_recurrent_cache_is_preferred_over_the_restated_forward(self) -> None:
+        from olmo_eval.inference.providers.olmo_core_vlm import cache
+
+        torch = self.torch
+        calls = []
+
+        class KimiDeltaAttention(torch.nn.Module):
+            cp_enabled = False
+
+            def init_recurrent_cache(self, batch_size, leftpad=None):
+                calls.append(("init", batch_size, None if leftpad is None else leftpad.tolist()))
+
+            def free_recurrent_cache(self):
+                calls.append(("free",))
+
+        kda = KimiDeltaAttention()
+        model = SimpleNamespace(lm=SimpleNamespace(blocks={"0": SimpleNamespace(attention=kda)}))
+        assert cache.enable_kv_cache(model)
+        assert type(kda) is KimiDeltaAttention  # used as it is, no restated subclass
+        cache.prepare_kv_caches(model, 2, 16, leftpad=torch.tensor([0, 3]))
+        cache.prepare_kv_caches(model, 2, 16, leftpad=torch.tensor([0, 0]))
+        cache.free_kv_caches(model)
+        assert calls == [("init", 2, [0, 3]), ("init", 2, None), ("free",)]
+        assert not hasattr(kda, "_decode")
+
     def _running_sum_modules(self):
         """A toy recurrent mixer (a running sum of a projection) and two cached versions of it:
         one that keeps its state between forwards and one that forgets it."""
