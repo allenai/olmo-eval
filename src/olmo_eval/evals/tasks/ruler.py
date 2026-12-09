@@ -20,17 +20,6 @@ from dataclasses import dataclass, replace
 from typing import Any, cast
 
 from olmo_eval.common.formatters import ChatFormatter, PPLFormatter
-from olmo_eval.evals.tasks.ruler_ablations import (
-    VT_TRACK_VARIANTS,
-    VT_VARIANTS,
-    VTDistractorScorer,
-    VTExactSetScorer,
-    fwe_ablate,
-    fwe_variants,
-    qa_drop_gold,
-    vt_prompt,
-    vt_track,
-)
 from olmo_eval.common.metrics import Metric, RecallMetric
 from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.types import (
@@ -47,6 +36,20 @@ from olmo_eval.data.ruler_loader import download_ruler_data, load_ruler_dataset
 from olmo_eval.data.ruler_tasks import RULER_TASKS
 from olmo_eval.evals.tasks.common.base import Task, TaskConfig
 from olmo_eval.evals.tasks.common.registry import register, register_variant
+from olmo_eval.evals.tasks.ruler_ablations import (
+    VT_TRACK_VARIANTS,
+    VT_VARIANTS,
+    ExampleCopyScorer,
+    VTDistractorScorer,
+    VTExactSetScorer,
+    cwe_swap_example,
+    example_answer_words,
+    fwe_ablate,
+    fwe_variants,
+    qa_drop_gold,
+    vt_prompt,
+    vt_track,
+)
 
 
 def _normalize_answer(s: str) -> str:
@@ -201,6 +204,19 @@ class RulerTask(Task):
         question = doc.get("input")
         prepend_text = ""
         has_input = isinstance(question, str) and bool(question)
+        example_answers: list[str] | None = None
+        if cwe_mode := settings.get("cwe_example"):
+            # CWE's released input already starts with its worked example (A); `copy_alt`
+            # puts example B, the same words with the answer swapped, in its place.
+            # (The loader appends a blank line to the stored example; the input has one or two.)
+            example = str(doc.get("example") or "").rstrip()
+            if cwe_mode not in ("own", "swap") or not has_input or not example or not question.startswith(example):
+                raise ValueError(f"{self.config.name}: row {doc.get('index', index)}: cannot apply cwe_example {cwe_mode!r}")
+            if cwe_mode == "swap":
+                swapped = cwe_swap_example(example, doc.get("index", index))
+                question = swapped + question[len(example) :]
+                example = swapped
+            example_answers = example_answer_words(example, "cwe")
         example_mode = self.example_mode
         if example_mode is not None and not has_input:
             # The template path would fill its {example} with the stored example as is.
@@ -229,15 +245,19 @@ class RulerTask(Task):
                     "to prepend"
                 )
             # `:v3_fixed` keeps the data's one example as it is, for an ablation.
-            if example_mode == "random":
+            if example_mode in ("random", "random_alt"):
                 answers = [str(a) for a in (doc.get("outputs") or doc.get("answer") or [])]
+                # `random_alt` (example B of `:v3_copy_alt`) draws the same instance's example
+                # from another seed, so A and B share nothing but the chain's shape.
+                seed = doc.get("index", index)
                 example = randomize_vt_example(
                     example,
-                    seed=doc.get("index", index),
+                    seed=seed if example_mode == "random" else f"{seed}-alt",
                     avoid_names=[*answers, *re.findall(r"\bVAR ([A-Z]+)\b", question)],
                     avoid_value=str(doc.get("query", "")),
                 )
             question = example + "\n\n" + question
+            example_answers = example_answer_words(example, "vt")
 
         if (vt_variant := settings.get("vt_ablation")) and isinstance(question, str):
             seed = doc.get("index", index)
@@ -276,6 +296,8 @@ class RulerTask(Task):
         }
         if isinstance(answer, list):
             metadata["all_gold_answers"] = answer
+        if example_answers is not None:
+            metadata["example_answers"] = example_answers
         for field in ("dropped_gold_docs", "answer_in_remaining_docs", "vt_distractors", "fwe_decoys"):
             if field in doc:
                 metadata[field] = doc[field]
@@ -320,7 +342,7 @@ class RulerTask(Task):
         rather than run without the example.
         """
         mode = (self.config.task_settings or {}).get("prepend_example")
-        if mode not in (None, "random", "fixed"):
+        if mode not in (None, "random", "random_alt", "fixed"):
             raise ValueError(f"{self.config.name}: unknown prepend_example {mode!r}")
         return mode
 
@@ -593,6 +615,27 @@ for _task_name, _task_config in RULER_TASKS.items():
             task_settings={**_v2_settings, "prepend_example": "fixed"},
             **_v2_sampling,
         )
+    # Worked-example copying (ablation; see ruler_ablations.ExampleCopyScorer): each instance
+    # after example A and after example B, scored for recall and for the example's answer.
+    _copy_metrics = (RecallMetric(), RecallMetric(name="example_copy", scorer=ExampleCopyScorer))
+    if _v2_type == "vt":
+        for _variant, _mode in (("v3_copy", "random"), ("v3_copy_alt", "random_alt")):
+            register_variant(
+                f"ruler_{_task_name}",
+                _variant,
+                task_settings={**_v2_settings, "prepend_example": _mode},
+                metrics=_copy_metrics,
+                **_v2_sampling,
+            )
+    if _v2_type == "cwe":
+        for _variant, _mode in (("copy", "own"), ("copy_alt", "swap")):
+            register_variant(
+                f"ruler_{_task_name}",
+                _variant,
+                task_settings={**_v2_settings, "cwe_example": _mode},
+                metrics=_copy_metrics,
+                **_v2_sampling,
+            )
     # FWE and VT prompt ablations (scaling-ladders #106, #107), on top of `:v2`; see
     # ruler_ablations. Ablations only, not paper numbers.
     if _v2_type == "fwe":

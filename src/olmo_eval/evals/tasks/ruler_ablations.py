@@ -29,6 +29,10 @@ VT (``vt_ablation`` task setting) varies what precedes the question; see ``vt_pr
 VT (``vt_track`` task setting) adds distractor chains and/or removes the assignments'
 right-hand sides, to tell tracking from listing every variable; see ``vt_track``.
 
+VT and CWE worked-example copying (``:v3_copy``/``:v3_copy_alt``, ``:copy``/``:copy_alt``):
+each instance runs after two different worked examples, and ``example_copy`` scores how much
+of the shown example's answer the output repeats; see ``ExampleCopyScorer``.
+
 QA (``drop_gold`` task setting, ``:nogold``): the instance's gold documents are removed and
 the remaining documents renumbered 1..n; see ``qa_drop_gold``. A model that still answers
 found the answer elsewhere: in another document that happens to contain it, or in its weights.
@@ -400,6 +404,72 @@ class VTExactSetScorer(Scorer):
         names = (instance.metadata or {}).get("vt_distractors") or []
         all_gold = all(str(g).lower() in text for g in gold)
         return float(all_gold and not any(n.lower() in text for n in names))
+
+
+# Worked-example copying (VT ``:v3_copy``/``:v3_copy_alt``, CWE ``:copy``/``:copy_alt``). The
+# same instance is asked twice, after worked example A and after a different example B. A
+# model that solves the instance gives the same answer both times; one that copies the
+# example's answer changes its answer with the example. ``example_copy`` scores how much of
+# the shown example's answer the output repeats.
+
+#: A CWE numbered-list item: ``12. word`` (a word may have spaces or hyphens, never digits).
+CWE_ITEM = re.compile(r"(\d+)\. ([^\d\n]+?)(?= \d+\. |\n|$)")
+
+
+def example_answer_words(example: str, task_type: str) -> list[str]:
+    """The answer of a VT or CWE worked example: the names after ``they are:`` (VT) or the
+    numbered words after ``are:`` (CWE). Raises ``ValueError`` when there is none."""
+    head, sep, tail = example.rpartition("are:")
+    words = tail.split() if task_type == "vt" else [m.group(2).strip() for m in CWE_ITEM.finditer(tail)]
+    if not sep or not words:
+        raise ValueError(f"no answer in the {task_type} worked example: {example[-200:]!r}")
+    return words
+
+
+def cwe_swap_example(example: str, seed: Any) -> str:
+    """CWE example B: worked example A with its 10 answer words and 10 of its rare words
+    swapped, in the list and in the answer, so its words are the same real words but its
+    answer is 10 words A listed as rare. Checked: B's 10 most frequent words, strictly, are
+    its answer, and none of A's answer words."""
+    body, sep, answer = example.rpartition("\nQuestion:")
+    if not sep:
+        raise ValueError(f"not a CWE worked example: {example[:200]!r}")
+    old = example_answer_words(example, "cwe")
+    counts = Counter(m.group(2).strip() for m in CWE_ITEM.finditer(body))
+    if len(old) != 10 or {w for w, _ in counts.most_common(10)} != set(old):
+        raise ValueError(f"CWE example (seed {seed}): its answer is not its top 10")
+    rare = sorted(w for w in counts if w not in old)
+    new = random.Random(f"ruler-cwe-example-{seed}").sample(rare, len(old))
+    swap = {**dict(zip(old, new)), **dict(zip(new, old))}
+
+    def rename(text: str) -> str:
+        return CWE_ITEM.sub(lambda m: f"{m.group(1)}. {swap.get(m.group(2).strip(), m.group(2))}", text)
+
+    out = rename(body) + sep + answer.rpartition("are:")[0] + "are:" + rename(answer.rpartition("are:")[2])
+    after = Counter(m.group(2).strip() for m in CWE_ITEM.finditer(out.rpartition("\nQuestion:")[0]))
+    top = after.most_common(11)
+    if {w for w, _ in top[:10]} != set(new) or top[9][1] <= top[10][1]:
+        raise ValueError(f"CWE example (seed {seed}): the swapped answer is not the strict top 10")
+    if example_answer_words(out, "cwe") != new:
+        raise ValueError(f"CWE example (seed {seed}): the swapped answer was not rewritten")
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class ExampleCopyScorer(Scorer):
+    """Fraction of the shown worked example's answer words (those that are not also gold
+    answers) that the output names; 0 when the instance has none."""
+
+    name: str = "example_copy"
+
+    def score(self, instance: Instance, output: LMOutput) -> float:
+        gold = instance.gold_answer if isinstance(instance.gold_answer, list) else [instance.gold_answer]
+        gold_lc = {str(g).lower() for g in gold}
+        words = [w for w in (instance.metadata or {}).get("example_answers") or [] if w.lower() not in gold_lc]
+        if not words or output.text is None:
+            return 0.0
+        text = output.text.lower()
+        return sum(w.lower() in text for w in words) / len(words)
 
 
 #: Gold documents of each RULER QA instance (scripts/internal/build_ruler_qa_gold_docs.py).

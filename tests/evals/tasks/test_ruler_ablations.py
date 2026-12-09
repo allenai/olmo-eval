@@ -233,3 +233,59 @@ def test_vt_tracking_variants_build_on_v3():
         assert task.config.sampling_params == v3.config.sampling_params
     with pytest.raises(KeyError):
         get_task("ruler_niah_s_1__4096:vt_distract")
+
+
+def _cwe_example(seed: int = 0) -> tuple[str, list[str]]:
+    rng = random.Random(seed)
+    vocab = ["".join(rng.choices(string.ascii_lowercase, k=rng.randint(3, 9))) for _ in range(40)]
+    vocab = list(dict.fromkeys(vocab))[:40]
+    common, rare = vocab[:10], vocab[10:]
+    words = common * 10 + rare * 3
+    rng.shuffle(words)
+    body = "Below is a numbered list of words.\n" + " ".join(f"{i}. {w}" for i, w in enumerate(words, 1))
+    answer = " ".join(f"{i}. {w}" for i, w in enumerate(common, 1))
+    return (body + "\nQuestion: What are the 10 most common words in the above list? Answer: The top 10 "
+            "words that appear most often in the list are:" + answer), common
+
+
+def test_cwe_swap_example_swaps_answer_with_rare_words():
+    from olmo_eval.evals.tasks.ruler_ablations import (
+        CWE_ITEM,
+        cwe_swap_example,
+        example_answer_words,
+    )
+
+    example, common = _cwe_example()
+    assert example_answer_words(example, "cwe") == common
+    swapped = cwe_swap_example(example, seed=3)
+    new = example_answer_words(swapped, "cwe")
+    assert not set(new) & set(common)
+    counts = Counter(m.group(2) for m in CWE_ITEM.finditer(swapped.rpartition("\nQuestion:")[0]))
+    assert {w for w, c in counts.items() if c == 10} == set(new)
+    assert all(counts[w] == 3 for w in common)
+    assert sorted(counts.values()) == sorted(Counter(m.group(2) for m in CWE_ITEM.finditer(
+        example.rpartition("\nQuestion:")[0])).values())
+    assert cwe_swap_example(example, seed=3) == swapped
+
+
+def test_example_copy_scorer_ignores_gold_words():
+    from olmo_eval.common.types import Instance, LMOutput
+    from olmo_eval.evals.tasks.ruler_ablations import ExampleCopyScorer
+
+    inst = Instance(question="q", gold_answer=["AAA", "BBB"], metadata={"example_answers": ["AAA", "CCC", "DDD"]})
+    score = lambda text: ExampleCopyScorer().score(inst, LMOutput(text=text))
+    assert score("CCC DDD") == 1.0
+    assert score("AAA ccc") == 0.5
+    assert score("AAA BBB") == 0.0
+
+
+def test_copy_variants_pair_two_examples():
+    for typ, a, b in (("vt", "v3_copy", "v3_copy_alt"), ("cwe", "copy", "copy_alt")):
+        ta, tb = get_task(f"ruler_{typ}__4096:{a}"), get_task(f"ruler_{typ}__4096:{b}")
+        assert [m.name for m in ta.config.metrics] == ["recall", "example_copy"]
+        assert ta.config.sampling_params == tb.config.sampling_params
+    v3 = get_task("ruler_vt__4096:v3")
+    assert get_task("ruler_vt__4096:v3_copy").config.task_settings == v3.config.task_settings
+    assert get_task("ruler_vt__4096:v3_copy").config.sampling_params == v3.config.sampling_params
+    with pytest.raises(KeyError):
+        get_task("ruler_niah_s_1__4096:copy_alt")
