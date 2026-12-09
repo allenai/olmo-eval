@@ -463,11 +463,11 @@ class RunConfigBuilder:
                 raise SystemExit(1) from None
 
         else:
-            from olmo_eval.inference.metrics import MetricsConfig
+            from olmo_eval.harness.presets import get_harness_preset
 
-            # Collect inference metrics as the presets do, so per-task cost fields
-            # (attributed_inference_seconds) are filled for runs without --harness.
-            harness_config = HarnessConfig(name="default", metrics=MetricsConfig())
+            # A run without --harness runs as the default preset does, with its inference
+            # metrics (so per-task cost fields are filled) and its request limits.
+            harness_config = get_harness_preset("default")
 
         # Apply CLI overrides to harness config
         if self.cli_harness_overrides:

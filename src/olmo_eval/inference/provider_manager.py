@@ -80,8 +80,9 @@ class ProviderManager:
             List of started worker processes.
         """
         from olmo_eval.common.logging import get_worker_id
-        from olmo_eval.runners.asynq.workers import inference_worker
+        from olmo_eval.runners.asynq.workers import choose_vllm_port_base, inference_worker
 
+        choose_vllm_port_base()  # before spawning: the workers inherit the run's port block
         gpus_per_instance = len(self._gpu_ids) // self._num_inference_workers
         harness_config_dict = self._harness_config.to_dict()
 

@@ -46,6 +46,16 @@ def _flush_batch_metrics(harness: Harness, items: list[QueueItem], log: logging.
         return None
 
 
+def loglikelihood_limit(harness: Harness, item: QueueItem) -> int | None:
+    """The harness's separate in-flight limit if ``item`` is a loglikelihood request."""
+    from olmo_eval.common.types import RequestType
+
+    if item.request.request_type != RequestType.LOGLIKELIHOOD:
+        return None
+    config = getattr(harness, "config", None)
+    return getattr(config, "loglikelihood_concurrency", None)
+
+
 def attribute_batch_seconds(seconds: float, results: list[ResultItem]) -> list[float]:
     """Split a batch's share of worker time across its requests.
 
@@ -413,14 +423,17 @@ async def process_batch_per_request(
     max_concurrency: int | None = None,
     worker_logger: logging.Logger | None = None,
     clock: ShareClock | None = None,
+    flush_metrics: bool = True,
 ) -> None:
     """Process a batch as single-request provider calls, queueing each result when it ends.
 
     For providers where :meth:`BatchConfig.dispatches_per_request` is true, so each request
     reaches the server exactly as in one batched call, and the batch's requests run at once
-    up to the same limit the provider would apply, its ``max_concurrency``. A result is
-    queued as soon as its request finishes, so one slow request does not hold back the
-    others. The inference metrics are flushed once for the whole batch.
+    up to the same limit the provider would apply, its ``max_concurrency``, or the
+    harness's ``loglikelihood_concurrency`` for loglikelihood requests when that is lower.
+    A result is queued as soon as its request finishes, so one slow request does not hold
+    back the others. The inference metrics are flushed once for the whole batch, unless
+    ``flush_metrics`` is false and the caller flushes them.
 
     Each request is a unit on the worker's clock, as in the streaming strategy, so its
     worker time is an even split of the wall time it overlapped with other requests.
@@ -432,6 +445,10 @@ async def process_batch_per_request(
     if clock is None:
         clock = ShareClock()
     limit = getattr(harness.provider, "max_concurrency", None) or max_concurrency or len(items)
+    # A batch holds one request type, so its first item speaks for all of them.
+    loglikelihood = loglikelihood_limit(harness, items[0])
+    if loglikelihood is not None:
+        limit = min(limit, loglikelihood)
     semaphore = asyncio.Semaphore(limit)
 
     async def one(item: QueueItem) -> None:
@@ -444,7 +461,8 @@ async def process_batch_per_request(
     try:
         # The first error (a terminal provider error) propagates as itself.
         await asyncio.gather(*tasks)
-        _flush_batch_metrics(harness, items, worker_logger or logger)
+        if flush_metrics:
+            _flush_batch_metrics(harness, items, worker_logger or logger)
     finally:
         for task in tasks:
             task.cancel()
@@ -460,6 +478,7 @@ async def process_items(
     show_progress: bool = True,
     clock: ShareClock | None = None,
     per_request: bool = False,
+    flush_metrics: bool = True,
 ) -> None:
     """Process queue items, batching where possible.
 
@@ -480,8 +499,12 @@ async def process_items(
         per_request: Send each request of a batch to the provider on its own and
             queue its result as soon as it finishes, instead of when the whole batch
             has. See :func:`process_batch_per_request`.
+        flush_metrics: Flush the inference metrics once per batch and once for the chat
+            requests. A caller that sends items one at a time, as the streaming strategy
+            does, passes False and flushes them in groups instead.
     """
     from olmo_eval.common.types import RequestType, SamplingParams
+    from olmo_eval.runners.asynq.batching import BatchConfig
 
     log = worker_logger or logger
     if clock is None:
@@ -507,12 +530,19 @@ async def process_items(
             batches[key].append(item)
 
         for batch in batches.values():
-            if per_request:
+            # A batch the provider would send all at once goes request by request when
+            # that is the only way to keep it within the loglikelihood limit.
+            limit = loglikelihood_limit(harness, batch[0])
+            if per_request or (
+                limit is not None
+                and len(batch) > limit
+                and BatchConfig.dispatches_per_request(str(harness.config.provider.kind))
+            ):
                 await process_batch_per_request(
-                    batch, harness, result_queue, max_concurrency, log, clock
+                    batch, harness, result_queue, max_concurrency, log, clock, flush_metrics
                 )
             else:
-                await process_batch(batch, harness, result_queue, log, clock)
+                await process_batch(batch, harness, result_queue, log, clock, flush_metrics)
 
     if chat_items:
         from olmo_eval.inference.dispatch import dispatch_concurrent
@@ -546,11 +576,13 @@ async def process_items(
                 max_in_flight=max_concurrency or len(chat_items),
             )
 
-        _flush_batch_metrics(harness, chat_items, log)
+        if flush_metrics:
+            _flush_batch_metrics(harness, chat_items, log)
 
 
 __all__ = [
     "attribute_batch_seconds",
+    "loglikelihood_limit",
     "process_chat_request",
     "process_batch",
     "process_batch_per_request",

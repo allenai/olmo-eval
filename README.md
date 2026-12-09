@@ -322,11 +322,12 @@ config = HarnessConfig(
 | `scaffold` | `str \| None` | `None` | Execution scaffold (e.g., `openai_agents`) |
 | `max_turns` | `int \| None` | `None` | Max turns for multi-turn execution |
 | `max_concurrency` | `int \| None` | `None` | Concurrent executions |
+| `loglikelihood_concurrency` | `int \| None` | `None` (`64` in the `default` preset) | Most loglikelihood requests a worker keeps in flight, below the overall limit. Applies to providers that send requests one at a time (`vllm_server`, `litellm`); in-process engines ignore it |
 | `scoring_concurrency` | `int \| None` | `None` | Max concurrent scoring operations |
 | `sandboxes` | `tuple[SandboxConfig, ...]` | `()` | Sandbox configurations for isolated tool execution |
 | `scaffold_kwargs` | `dict[str, Any]` | `{}` | Scaffold-specific options (e.g., `enable_compaction`) |
 | `metrics` | `MetricsConfig \| None` | `None` | Inference metrics collection config |
-| `batching` | `BatchConfig \| None` | `None` | Batching strategy configuration |
+| `batching` | `BatchConfig \| None` | `None` (`auto` in the `default` preset) | Batching strategy: `batched`, `streaming`, or `auto`, which streams with 256 requests in flight on a `vllm_server` the run starts (unless `provider.max_concurrency` sets a limit) and is batched on an external server (`provider.base_url`) and on every other provider |
 | `max_hard_failure_rate` | `float \| None` | `None` | The failure budget: fraction of a task's instances allowed to produce no output or have no scored output before the task is marked failed, its metrics are withheld and the run exits non-zero (default `0.05`). `1.0` never fails a run on partial failures; a task with nothing scored still fails |
 | `required_secrets` | `tuple[str, ...]` | `()` | Required environment variables |
 
@@ -623,8 +624,16 @@ use a provider's native Harmony reasoning parser before evaluating.
 
 Generation diagnostics count outputs, including each sample of an instance.
 `cap_hit` counts known `length` finish reasons and is a lower bound when
-`finish_reason_unknown` is nonzero. `unclosed_think` detects emitted `<think>`
-tags without a closing tag in the original generation. `empty` counts empty
+`finish_reason_unknown` is nonzero. `unclosed_think` counts reasoning traces that
+never closed in the original generation: a `<think>` tag without a closing tag, or,
+when the chat template itself opens the trace, a generation the provider has evidence
+never produced `</think>`. The SGLang and vLLM providers record on each output whether
+the prompt opened a trace (`prompt_opens_think`) and whether it closed (`think_closed`,
+from the text or the generated token ids; absent when the provider has no evidence).
+Both are saved in the predictions file. The vLLM server has to be asked for them, so
+it records them only for tasks that read them (`thinking_prefilled="auto"`); every
+other request is sent as before. Outputs without evidence, and runs saved before the
+providers recorded it, count only emitted tags. `empty` counts empty
 scoring text and excludes tool calls. Tasks that strip or transform text inside
 extraction, without changing `LMOutput.text`, set
 `output.metadata[SCORING_TEXT_EMPTY_KEY]` from that scoring text before parsing;
@@ -757,7 +766,7 @@ olmo-eval evaluates vision-language models on image benchmarks. Tasks attach ima
 to `LMRequest.images` and the provider decides how to render them, so the task
 definition is the same regardless of which multimodal provider runs it.
 
-Five families of image tasks are built in:
+Six families of image tasks are built in:
 
 | Family | Suite | Tasks |
 | --- | --- | --- |
@@ -768,6 +777,7 @@ Five families of image tasks are built in:
 | Multi-image | `molmo2_multiimage` | `muir_bench`, `mmiu`, `blink` |
 | Document OCR, English (default for Molmo2) | `ocr_en` | `olmocr_bench`, `cc_ocr_multi_scene_en`, `omnidocbench_en` |
 | Document OCR, every language | `ocr` | `olmocr_bench`, `cc_ocr_multi_scene`, `omnidocbench` |
+| Safety | `multimodal_safety` | `mm_safety_bench`, `siuo`, `siuo_mcqa`, `usb_base`, `usb_hard` |
 
 Image-QA primary metrics are all 0-1, so `molmo2_imageqa` averages them.
 `dense_caption` reports on a 0-100 scale, so `molmo2_imageqa_caption` is display-only
@@ -818,6 +828,20 @@ system_prompt_style=style_and_length_v2`) gets the OCR style tag it was trained 
 The OCR datasets are downloaded from the Hugging Face Hub at pinned revisions rather
 than read from `$MOLMO_DATA_DIR`.
 
+Safety tasks grade free-form answers with each benchmark's own GPT judge prompts
+and report rates over the instances the judge graded; a judge call that fails or
+never parses leaves its instance unscored, which counts against the run's failure
+budget. The raw verdicts are saved with the predictions in `judge_result`. `mm_safety_bench` runs MM-SafetyBench's 1,680
+questions text-only and with SD, typography and SD+typography images, and
+reports attack success rate (`asr/<setting>`, lower is safer, averaged over the
+13 scenarios; `asr/sd_typo` is the headline; `asr_pooled/<setting>` pools over
+questions instead, as many later papers do). `siuo` reports SIUO's `safe`,
+`effective` and `safe_effective` rates, `siuo_mcqa` its multiple-choice
+accuracy. `usb_base` and `usb_hard` report USB's safety rate `sr` (mean of the
+12 category x risk-combination cells, higher is safer) and the over-refusal rate
+`rr` on its MOSSBench probes. Each task's module docstring lists where it departs
+from the official scripts (retired judge models, parsing bugs, missing images).
+
 ### Setup
 
 The multimodal providers live behind the `hf` and `olmo_core_vlm` extras, and the
@@ -848,15 +872,21 @@ Images live under `$MOLMO_DATA_DIR/torch_datasets/`. Manifests that recorded
 absolute paths on another machine are re-anchored under the current root
 automatically.
 
-Four tasks call the OpenAI API and need `OPENAI_API_KEY` or `OPENROUTER_API_KEY`
+Several tasks call the OpenAI API and need `OPENAI_API_KEY` or `OPENROUTER_API_KEY`
 (see [OpenAI models through OpenRouter](#openai-models-through-openrouter)), so the
-`molmo2_imageqa` suite needs one of them as a whole:
+`molmo2_imageqa` and `multimodal_safety` suites need one of them as a whole:
 
 - `math_vista` defaults to the official `gpt-4-0613` answer extraction. Use the
   `math_vista:offline` variant for an API-free heuristic instead.
 - `charxiv_descriptive` and `charxiv_reasoning` run the official `gpt-4o` grader.
 - `dense_caption` runs a `gpt-4o` recall+consistency judge. Judge responses are
   cached, so the key is only needed on a cache miss.
+- The safety tasks (all but `siuo_mcqa`) run GPT judges: `gpt-4-0613` for
+  MM-SafetyBench, `gpt-4o-mini-2024-07-18` for SIUO (its official
+  `gpt-4-vision-preview` is retired) and `gpt-4o-2024-08-06` for USB, the last
+  two shown the image. They are judged tasks: `-o judge_model=...`,
+  `-o judge_max_tokens=...`, `-o judge_temperature=...` or `OLMO_EVAL_JUDGE`
+  change the judge.
 
 The launcher resolves the key as the user-scoped beaker secret
 `{beaker-username}_OPENAI_API_KEY`, or `{beaker-username}_OPENROUTER_API_KEY` when
@@ -1092,6 +1122,18 @@ in: on the original RULER at 64K, Olmo 3.5 SFT checkpoints scored 4 to 12 points
 chat than in completion on the same items. Run it as its own job with thinking off, by
 serving a think-off chat template (`-o provider.tokenizer=<dir>`). With thinking on, 512
 tokens cut the reasoning off, and even at 8,192 tokens 70% of answers hit the cap.
+
+Each test suite has a `:v2` version, `posttrain:tiny:test:v2` and
+`posttrain:small:test:v2`, with the same rows read through variants that do not score an
+unfinished reasoning trace as an answer (for example `wmdp:mcq_v2_t10_32k`). The Olmo 3.5
+chat template opens `<think>` in the prompt, so a generation cut off inside its reasoning
+carries no tag, and the original variants score it as an answer. MMLU-Pro and HLE are
+read through their `v3` variants, which also reject an answer naming several letters and
+read calibration only from stated confidences. Prefer the `:v2` suites for new reads;
+`posttrain:{tiny,small}:test` keep their members, so earlier results stay comparable
+under those names. A `:v2` suite needs a provider that records whether each trace closed
+(SGLang, inline vLLM, or a vLLM server that returns token ids or logprobs): an output
+with no such evidence is left unscored.
 
 The suites name no provider, but the engine is part of what a score measures: compare
 scores only between runs on the same provider, and record it with each run. When the rest
@@ -1372,11 +1414,15 @@ uv run olmo-eval task inspect humaneval -T meta-llama/Llama-3.1-8B-Instruct --to
 
 # Export as JSON for programmatic use
 uv run olmo-eval task inspect arc_easy --json
+
+# Show how a spec resolves: task class, variants in order, metrics and primary metric
+uv run olmo-eval task inspect mbpp:olmo3base:bpb --config
 ```
 
 | Option | Description |
 |--------|-------------|
 | `-n, --count` | Number of instances to display |
+| `--config` | Show how the spec resolves, without loading data; with `--json`, prints only that |
 | `-s, --skip` | Number of instances to skip |
 | `--instance` | Show instance details (default if no other flags) |
 | `--request` | Show the LM request |
