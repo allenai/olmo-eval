@@ -12,6 +12,7 @@ from unittest import mock
 
 from parameterized import parameterized
 
+from olmo_eval.common.types.trajectory import AgentTrajectory
 from olmo_eval.evals.external.benchmarks.swe_bench import eval as swe_eval
 from olmo_eval.evals.external.benchmarks.swe_bench import grader as swe_grader
 from olmo_eval.evals.external.benchmarks.swe_bench.loader import select_instances
@@ -644,9 +645,11 @@ class TestExecuteOracle(unittest.TestCase):
 
 
 class TestRunInstanceAgent(unittest.TestCase):
-    def _run(self, agent_error: Any) -> swe_eval.InstanceResult:
+    def _run(
+        self, agent_error: Any, start_error: Exception | None = None
+    ) -> swe_eval.InstanceResult:
         manager = mock.MagicMock()
-        manager.start = mock.AsyncMock()
+        manager.start = mock.AsyncMock(side_effect=start_error)
         manager.stop = mock.AsyncMock()
         grade = swe_grader.GradeResult(resolved=False, patch_applied=True)
         with (
@@ -707,6 +710,36 @@ class TestRunInstanceAgent(unittest.TestCase):
         self.assertTrue(meta["partial"])
         self.assertFalse(meta["in_flight_request"])
         self.assertEqual(meta["steps"], 2)
+
+    def test_an_agent_cut_off_on_its_first_request_still_logs_it(self) -> None:
+        async def stuck(*_: Any, progress: Any) -> None:
+            progress.in_flight = True
+            raise TimeoutError
+
+        result = self._run(stuck)
+        self.assertEqual(result.completion_reason, "agent_timeout")
+        meta = result.trajectory.metadata
+        self.assertTrue(meta["partial"])
+        self.assertTrue(meta["in_flight_request"])
+        self.assertEqual(meta["steps"], 0)
+
+    def test_an_agent_that_fails_on_its_first_request_still_logs_it(self) -> None:
+        async def failing(*_: Any, progress: Any) -> None:
+            progress.in_flight = True
+            raise RuntimeError("server gone")
+
+        result = self._run(failing)
+        self.assertEqual(result.error, "agent_error: server gone")
+        meta = result.trajectory.metadata
+        self.assertTrue(meta["partial"])
+        self.assertTrue(meta["in_flight_request"])
+
+    def test_a_sandbox_that_fails_to_start_logs_no_partial_trajectory(self) -> None:
+        run_agent = mock.AsyncMock()
+        result = self._run(run_agent, start_error=RuntimeError("no container"))
+        run_agent.assert_not_awaited()
+        self.assertEqual(result.error, "sandbox_error: no container")
+        self.assertEqual(result.trajectory, AgentTrajectory(turns=()))
 
     def test_context_overflow_still_grades_partial_patch(self) -> None:
         result = self._run(RuntimeError("maximum context length is 40960 tokens"))
@@ -890,9 +923,8 @@ class TestImageTimeout(unittest.TestCase):
         self.assertFalse(result.resolved)
         run_agent.assert_not_awaited()
         self.assertEqual(get_image.call_args.kwargs["timeout"], 900.0)
-        # The agent never started: the log says so, with no replies.
-        self.assertEqual(result.trajectory.metadata["steps"], 0)
-        self.assertTrue(result.trajectory.metadata["partial"])
+        # The agent never started, so the instance logs no partial trajectory.
+        self.assertEqual(result.trajectory, AgentTrajectory(turns=()))
         remove.assert_called_once()
 
 

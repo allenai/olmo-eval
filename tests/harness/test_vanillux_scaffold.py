@@ -433,6 +433,23 @@ async def test_a_finished_run_leaves_its_own_trajectory_in_progress() -> None:
     assert progress.final == result.metadata
     assert progress.trajectory() == result.trajectory
     assert "partial" not in progress.trajectory().metadata
+    assert progress.started
+
+
+def test_a_run_that_never_asked_the_model_has_not_started() -> None:
+    assert not RunProgress().started
+
+
+@pytest.mark.anyio
+async def test_a_run_cut_off_on_its_first_request_has_started() -> None:
+    progress = RunProgress()
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(run(StallingProvider([]), progress=progress), timeout=0.2)
+
+    assert progress.started
+    assert progress.steps == 0
+    assert progress.trajectory().metadata["in_flight_request"] is True
 
 
 @pytest.mark.anyio

@@ -220,6 +220,15 @@ class RunProgress:
     #: The run's own metadata, set once it returns.
     final: dict[str, Any] | None = None
 
+    @property
+    def started(self) -> bool:
+        """Whether the agent ran: it sent the model a request, or it returned.
+
+        A run that fails before then (image, sandbox) is a harness failure with
+        no replies, so callers attach no partial trajectory to it.
+        """
+        return self.final is not None or self.steps > 0 or self.in_flight
+
     def trajectory(self) -> AgentTrajectory:
         """The trajectory as returned, or, for a run that never returned, what it did.
 

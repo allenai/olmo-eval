@@ -592,8 +592,9 @@ class TestTaskImage:
         assert result.completion_reason == "error"
         assert result.attempt == 1
         manager.assert_not_called()
-        assert result.trajectory.metadata["partial"] is True
-        assert result.trajectory.metadata["steps"] == 0
+        # The agent never started, so the trial logs no partial trajectory.
+        assert result.trajectory == AgentTrajectory(turns=())
+        assert result.agent_steps == 0
 
 
 class TestDatasets:
@@ -738,6 +739,8 @@ class TestExecuteTask:
         assert result.reward == 1.0
         assert result.error is None
         assert FakeSandboxManager.instances[0].stopped
+        # It sent no model request, so there is no partial trajectory to log.
+        assert result.trajectory == AgentTrajectory(turns=())
 
     def test_a_cut_off_agent_still_logs_the_replies_it_got(self) -> None:
         eval_obj = tb_eval.TerminalBenchExternalEval()
@@ -758,11 +761,31 @@ class TestExecuteTask:
 
         assert result.completion_reason == "timeout"
         assert result.reward == 1.0
-        assert result.agent_steps == 0
         meta = result.trajectory.metadata
         assert meta["partial"] is True
         assert meta["in_flight_request"] is True
         assert meta["timing"] == [{"step": 1, "completion_tokens": 9, "finish_reason": "length"}]
+        assert result.agent_steps == meta["steps"] == 1
+
+    def test_an_agent_cut_off_on_its_first_request_still_logs_it(self) -> None:
+        eval_obj = tb_eval.TerminalBenchExternalEval()
+        args = tb_eval.TerminalBenchArgs.from_dict({})
+        task = make_task(agent_timeout=0.01)
+
+        async def stuck_agent(manager, task, provider, tb_args, progress=None):
+            progress.in_flight = True
+            await asyncio.sleep(5)
+
+        with (
+            mock.patch.object(eval_obj, "_run_agent", side_effect=stuck_agent),
+            mock.patch.object(tb_eval, "AGENT_TIMEOUT_GRACE", 0.0),
+        ):
+            result = self._run(eval_obj, task, args)
+
+        meta = result.trajectory.metadata
+        assert meta["partial"] is True
+        assert meta["in_flight_request"] is True
+        assert result.agent_steps == meta["steps"] == 0
 
     def test_a_failed_agent_run_still_logs_the_replies_it_got(self) -> None:
         eval_obj = tb_eval.TerminalBenchExternalEval()
@@ -782,7 +805,55 @@ class TestExecuteTask:
         meta = result.trajectory.metadata
         assert meta["partial"] is True
         assert meta["in_flight_request"] is False
-        assert meta["steps"] == 2
+        assert result.agent_steps == meta["steps"] == 2
+
+    def test_an_agent_that_fails_on_its_first_request_still_logs_it(self) -> None:
+        eval_obj = tb_eval.TerminalBenchExternalEval()
+        args = tb_eval.TerminalBenchArgs.from_dict({})
+
+        async def failing_agent(manager, task, provider, tb_args, progress=None):
+            progress.in_flight = True
+            raise RuntimeError("server gone")
+
+        with mock.patch.object(eval_obj, "_run_agent", side_effect=failing_agent):
+            result = self._run(eval_obj, make_task(), args)
+
+        assert result.error == "server gone"
+        meta = result.trajectory.metadata
+        assert meta["partial"] is True
+        assert meta["in_flight_request"] is True
+        assert result.agent_steps == meta["steps"] == 0
+
+    def test_a_sandbox_that_fails_to_start_logs_no_partial_trajectory(self) -> None:
+        eval_obj = tb_eval.TerminalBenchExternalEval()
+        args = tb_eval.TerminalBenchArgs.from_dict({})
+
+        class BrokenSandboxManager(FakeSandboxManager):
+            async def start(self) -> None:
+                raise RuntimeError("no container")
+
+        run_agent = mock.AsyncMock()
+        with (
+            mock.patch("olmo_eval.harness.sandbox.SandboxManager", BrokenSandboxManager),
+            mock.patch.object(tb_eval, "get_swerex_image", return_value="img"),
+            mock.patch.object(tb_eval, "get_docker_network_args", return_value=()),
+            mock.patch.object(eval_obj, "_run_agent", run_agent),
+        ):
+            result = asyncio.run(
+                eval_obj._execute_task(
+                    task=make_task(),
+                    attempt=0,
+                    provider=FakeProvider(),
+                    container_runtime="docker",
+                    tb_args=args,
+                )
+            )
+
+        run_agent.assert_not_awaited()
+        assert result.error == "no container"
+        assert result.completion_reason == "error"
+        assert result.trajectory == AgentTrajectory(turns=())
+        assert result.agent_steps == 0
 
     def test_a_model_serving_failure_is_an_error(self) -> None:
         eval_obj = tb_eval.TerminalBenchExternalEval()

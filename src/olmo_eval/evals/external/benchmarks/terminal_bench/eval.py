@@ -446,11 +446,13 @@ class TerminalBenchExternalEval(ExternalEval):
         agent_duration: float,
         progress: RunProgress | None = None,
     ) -> TaskResult:
+        # What the agent did before the trial failed, where the scaffold kept it.
+        # A trial that failed before the agent started logs no partial trajectory.
+        ran = progress if progress is not None and progress.started else None
         return TaskResult(
             task_id=task.task_id,
             reward=0.0,
-            # What the agent did before the trial failed, where the scaffold kept it.
-            trajectory=progress.trajectory() if progress is not None else AgentTrajectory(turns=()),
+            trajectory=ran.trajectory() if ran is not None else AgentTrajectory(turns=()),
             completion_reason="error",
             agent_duration=agent_duration,
             verification_output="",
@@ -459,6 +461,7 @@ class TerminalBenchExternalEval(ExternalEval):
             difficulty=task.difficulty,
             category=task.category,
             attempt=attempt,
+            agent_steps=ran.steps if ran is not None else 0,
         )
 
     async def _task_image(
@@ -549,7 +552,7 @@ class TerminalBenchExternalEval(ExternalEval):
             image = await self._task_image(task, container_runtime, image_lock)
         except Exception as e:
             logger.exception(f"Task {task.task_id} attempt {attempt} image failed")
-            return self._failed_result(task, attempt, str(e), time.time() - task_start, progress)
+            return self._failed_result(task, attempt, str(e), time.time() - task_start)
 
         sandbox_config = self._sandbox_config(task, container_runtime, tb_args, image)
         sandbox_manager = SandboxManager([sandbox_config], owner=f"tb-{task.task_id}-{attempt}")
@@ -583,8 +586,9 @@ class TerminalBenchExternalEval(ExternalEval):
                         f"Task {task.task_id} agent cut off after "
                         f"{task.agent_timeout + AGENT_TIMEOUT_GRACE:.0f}s"
                     )
-                    if progress is not None:
+                    if progress is not None and progress.started:
                         trajectory = progress.trajectory()
+                        agent_steps = progress.steps
 
             agent_duration = time.time() - task_start
 

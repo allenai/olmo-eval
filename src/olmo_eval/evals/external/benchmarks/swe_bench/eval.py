@@ -627,7 +627,9 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
                 instance, base_image, provider, swe_args, mode, runtime, result, progress=progress
             )
         finally:
-            if progress is not None and progress.final is None:
+            # A finished run already set its trajectory; one that failed before the
+            # agent started (image, sandbox) has no replies to log.
+            if progress is not None and progress.final is None and progress.started:
                 result.trajectory = progress.trajectory()
             if swe_args.cleanup_images and mode == SandboxMode.DOCKER:
                 await asyncio.to_thread(remove_swerex_image, base_image, runtime)
