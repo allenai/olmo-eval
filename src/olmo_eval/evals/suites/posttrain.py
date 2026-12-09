@@ -91,9 +91,10 @@ against 0.4-1.7% and 6.4% at 65,536. Every sampled row runs at 65,536 output tok
 (``:..._t10_64k``), and HMMT and LiveCodeBench lite are read through their ``v2`` variants,
 which do not score an unfinished trace. Chat RULER+ gets 1,024 tokens, against 512, at which
 31.9% of that checkpoint's answers hit the cap with thinking off. RULER+ in completion mode
-and BFCL keep their settings. The agentic jobs beside it serve a 131,072-token window
-(``-K max_model_len=131072``), with ``max_tokens`` 16,384 and 64 turns as before. The v1
-suites keep their members.
+and BFCL keep their settings. Serve each v2 suite with a context of at least its longest
+prompt plus 65,536 tokens; a multi-turn prompt includes the earlier turns and their replies.
+The agentic jobs beside it serve a 131,072-token window (``-K max_model_len=131072``), with
+``max_tokens`` 16,384 and 64 turns as before. The v1 suites keep their members.
 
 Tiny dev needs no API key. Every other suite needs ``OPENAI_API_KEY`` for its API-judged
 tasks (MultiChallenge in Small dev, MT-Bench in its multi-turn suite).

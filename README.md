@@ -1140,7 +1140,10 @@ and `posttrain:small:dev:chat_ruler:v2`. Its rows are the same as v1's. The budg
 because v1's reads were cut short at 32,768 tokens. Every sampled row runs at 65,536 tokens
 (`:..._t10_64k`), and chat RULER+ at 1,024. HMMT and LiveCodeBench lite are read through their
 `v2` variants, which do not score an unfinished trace, so they need the same provider evidence
-as the `:v2` test suites. The agentic jobs beside it serve `-K max_model_len=131072`.
+as the `:v2` test suites. Serve each v2 suite with a context of at least its longest prompt
+plus 65,536 tokens (`-o provider.max_model_len=N`). In the multi-turn suite a turn's prompt
+includes the earlier turns and their replies. RULER+ at 256K already needs 262,272, which covers
+the rest of `posttrain:small:dev:v2`. The agentic jobs beside it serve `-K max_model_len=131072`.
 
 The suites name no provider, but the engine is part of what a score measures: compare
 scores only between runs on the same provider, and record it with each run. When the rest
