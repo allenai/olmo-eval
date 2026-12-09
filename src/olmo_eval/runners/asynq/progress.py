@@ -178,6 +178,7 @@ _OPERATIONAL_HARNESS_KEYS = frozenset(
         "provider",
         "metrics",
         "max_concurrency",
+        "loglikelihood_concurrency",
         "scoring_concurrency",
         "scoring_process_pools",
         "sandbox_pool_instances",
@@ -1082,6 +1083,9 @@ def request_hash(item: QueueItem) -> str:
         instance.expected_final_state,
         {k: v for k, v in instance.metadata.items() if not callable(v)},
     ]
+    # Appended only when set, so the hashes of existing non-rolling requests stay put.
+    if request.rolling:
+        content.append({"rolling": True})
     blob = json.dumps(_canonical(content), sort_keys=True)
     return hashlib.sha256(blob.encode()).hexdigest()[:12]
 

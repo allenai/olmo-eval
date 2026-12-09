@@ -11,7 +11,9 @@ from olmo_eval.common.metrics.predictions import augment_prediction_instance_met
 from olmo_eval.common.scorers.base import SCORER_RESULTS_KEY
 from olmo_eval.common.types import (
     CONTEXT_CUT_TOKENS_KEY,
+    PROMPT_OPENS_THINK_KEY,
     SCORING_TEXT_EMPTY_KEY,
+    THINK_CLOSED_KEY,
     TURNS_KEY,
     Response,
     SamplingParams,
@@ -83,6 +85,10 @@ def build_predictions(scored: Sequence[Any], metrics: Sequence[Metric] = ()) -> 
                 "completion_tokens",
                 "prompt_tokens",
                 SCORING_TEXT_EMPTY_KEY,
+                # How the provider saw the reasoning trace, so a rescore tells an
+                # unfinished trace from an answer the same way.
+                PROMPT_OPENS_THINK_KEY,
+                THINK_CLOSED_KEY,
             ):
                 if key in meta:
                     out_data[key] = meta[key]
@@ -359,6 +365,8 @@ def build_requests_from_responses(
             request_dict["system_prompt"] = request.system_prompt
         if request.max_length is not None:
             request_dict["max_length"] = request.max_length
+        if request.rolling:
+            request_dict["rolling"] = True
         if request.tools:
             request_dict["tools"] = [tool.to_openai() for tool in request.tools]
 
