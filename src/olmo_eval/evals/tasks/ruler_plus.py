@@ -99,7 +99,7 @@ _RULER_PLUS_LIMIT = 512
 _RULER_PLUS_HILLCLIMB_LIMIT = 128
 # The chat variant's generation budget. Upstream's direct-answer budgets (30 to 128 tokens)
 # cut off chat answers, which often restate the question first.
-_RULER_PLUS_CHAT_BUDGETS = (512, 1024)
+_RULER_PLUS_CHAT_BUDGETS = (512, 1024, 2048, 4096)
 
 # Dynamically register all ruler-plus tasks
 for _task_name, _task_config in RULER_PLUS_TASKS.items():
@@ -117,7 +117,7 @@ for _task_name, _task_config in RULER_PLUS_TASKS.items():
     # `:chat_mt512` serves the same input as one user turn through the model's chat template, as
     # ruler.py's `:chat` does, with a 512-token budget. Items, greedy decoding, stops and
     # scoring are unchanged, so it pairs item-for-item with the completion cell.
-    # `:chat_mt1024` is the same at 1,024 tokens.
+    # `:chat_mt1024`, `:chat_mt2048` and `:chat_mt4096` are the same at larger budgets.
     for _budget in _RULER_PLUS_CHAT_BUDGETS:
         register_variant(
             f"ruler_plus_{_task_name}",

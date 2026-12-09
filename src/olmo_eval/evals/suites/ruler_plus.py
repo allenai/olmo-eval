@@ -60,7 +60,7 @@ for size in RULER_PLUS_CONTEXT_SIZES:
                 ),
             )
         )
-        for budget in (512, 1024):
+        for budget in (512, 1024, 2048, 4096):
             register(
                 Suite(
                     name=f"ruler_plus_all__{size}:hillclimb:chat_mt{budget}",

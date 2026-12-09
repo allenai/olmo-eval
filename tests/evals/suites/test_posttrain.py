@@ -9,6 +9,7 @@ from olmo_eval.common.formatters import ChatFormatter
 from olmo_eval.evals.suites import AggregationStrategy, Suite, get_suite
 from olmo_eval.evals.suites.posttrain import (
     BFCL_MULTI_TURN_SAMPLING,
+    DEV_V2_LONG_SAMPLING,
     DEV_V2_SAMPLING,
     MODEL_SAMPLING,
     OWN_SAMPLING,
@@ -66,14 +67,14 @@ CHAT_RULER = ("ruler_plus_all__65536:hillclimb:chat_mt512",)
 DEV_SHARED_V2 = (
     "mmlu:cot:hillclimb:t10_64k",
     "popqa:chat_hillclimb_t10_64k",
-    "omega:dev:t10_64k",
-    "hmmt_feb_2025:pass_at_8_v2_t10_64k",
-    "hmmt_nov_2025:pass_at_8_v2_t10_64k",
-    "hmmt_feb_2026:pass_at_8_v2_t10_64k",
+    "omega:dev:t10_128k",
+    "hmmt_feb_2025:pass_at_8_v2_t10_128k",
+    "hmmt_nov_2025:pass_at_8_v2_t10_128k",
+    "hmmt_feb_2026:pass_at_8_v2_t10_128k",
     "livecodebench:lite_v2_t10_64k",
     "bfcl",
     "ifeval:t10_64k",
-    "ifeval_ood:t10_64k",
+    "ifeval_ood:t10_128k",
     "ruler_plus_all__65536",
     "ruler_plus_all__131072:hillclimb",
     "ruler_plus_all__262144:hillclimb",
@@ -103,7 +104,7 @@ MEMBERS = {
         "frontierscience:v2:t10_32k",
     ),
     "posttrain:small:dev:v2": (*DEV_SHARED_V2, "multichallenge:t10_64k"),
-    "posttrain:small:dev:multi_turn:v2": ("mt_bench:t10_64k", "multi_if:t10_64k"),
+    "posttrain:small:dev:multi_turn:v2": ("mt_bench:t10_64k", "multi_if:t10_128k"),
     "posttrain:small:dev:chat_ruler:v2": ("ruler_plus_all__65536:hillclimb:chat_mt1024",),
 }
 # Small dev v2's suites, which sample at DEV_V2_SAMPLING.
@@ -207,7 +208,9 @@ def test_sampled_tasks_run_at_the_models_suggested_sampling(name):
             continue
         config = get_task(task).config
         source = get_task(SAMPLED_FROM[task]).config
-        sampling = DEV_V2_SAMPLING if name in DEV_V2 else MODEL_SAMPLING
+        sampling = MODEL_SAMPLING
+        if name in DEV_V2:
+            sampling = DEV_V2_LONG_SAMPLING if task.endswith("t10_128k") else DEV_V2_SAMPLING
         assert config.sampling_params == replace(source.sampling_params, **sampling), task
         assert replace(config, sampling_params=source.sampling_params) == source, task
 
@@ -282,7 +285,7 @@ def test_dev_hmmt_draws_8_samples_with_the_pass_at_32_setup(task):
     assert dev.primary_metric == full.primary_metric
 
 
-@pytest.mark.parametrize("budget", [512, 1024])
+@pytest.mark.parametrize("budget", [512, 1024, 2048, 4096])
 def test_chat_ruler_pairs_with_the_completion_cell(budget):
     # Only the format and the budget change, so a chat cell pairs item-for-item with the
     # completion cell on the same checkpoint.

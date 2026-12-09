@@ -87,12 +87,17 @@ Small dev has a ``:v2`` version too, ``posttrain:small:dev:v2`` with its sibling
 ``posttrain:small:dev:multi_turn:v2`` and ``posttrain:small:dev:chat_ruler:v2``. It holds the
 same rows at longer budgets, because at 32,768 tokens the dev reads were cut short: on one
 Small SFT checkpoint 12-19% of HMMT samples and 25.6% of OMEGA hillclimb samples hit the cap,
-against 0.4-1.7% and 6.4% at 65,536. Every sampled row runs at 65,536 output tokens
-(``:..._t10_64k``), and HMMT and LiveCodeBench lite are read through their ``v2`` variants,
+against 0.4-1.7% and 6.4% at 65,536. Sampled rows run at 65,536 output tokens
+(``:..._t10_64k``), so that no Small checkpoint or size peer we have read hits the cap on
+more than 2% of samples. HMMT, OMEGA, IFEval OOD and Multi-IF still did at 65,536 (or had
+no read there) and run at 131,072 (``:..._t10_128k``); OMEGA and Multi-IF stay above 2%
+for some models even there, where generations that never end, not the budget, cut them
+off. HMMT and LiveCodeBench lite are read through their ``v2`` variants,
 which do not score an unfinished trace. Chat RULER+ gets 1,024 tokens, against 512, at which
 31.9% of that checkpoint's answers hit the cap with thinking off. RULER+ in completion mode
 and BFCL keep their settings. Serve each v2 suite with a context of at least its longest
-prompt plus 65,536 tokens; a multi-turn prompt includes the earlier turns and their replies.
+prompt plus its largest budget (262,272 covers both suites; a multi-turn prompt includes
+the earlier turns and their replies).
 The agentic jobs beside it serve a 131,072-token window (``-K max_model_len=131072``), with
 ``max_tokens`` 16,384 and 64 turns as before. The v1 suites keep their members.
 
@@ -123,9 +128,12 @@ from olmo_eval.evals.tasks.common import register_sampling_variant
 # and a fixed budget, so scores do not depend on the served context length.
 MODEL_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "max_tokens": 32768}
 SAMPLED_VARIANT = "t10_32k"
-# Small dev v2's budget: twice v1's, where the dev reads stopped hitting the cap.
+# Small dev v2's budgets: 65,536 tokens, and 131,072 for the rows that still hit 65,536 on
+# over 2% of samples for an Olmo 3.5 Small checkpoint or a size peer.
 DEV_V2_SAMPLING = {**MODEL_SAMPLING, "max_tokens": 65536}
 DEV_V2_VARIANT = "t10_64k"
+DEV_V2_LONG_SAMPLING = {**MODEL_SAMPLING, "max_tokens": 131072}
+DEV_V2_LONG_VARIANT = "t10_128k"
 # Entries that keep their own sampling: greedy direct-answer RULER+, and BFCL.
 OWN_SAMPLING = frozenset(
     {
@@ -176,8 +184,14 @@ def _sampled(
     return tuple(_at_sampling(entry, sampling, variant) for entry in entries)
 
 
-def _sampled_v2(entries: tuple) -> tuple:
-    return _sampled(entries, DEV_V2_SAMPLING, DEV_V2_VARIANT)
+def _sampled_v2(entries: tuple, long: frozenset[str]) -> tuple:
+    """Small dev v2's entries: those named in ``long`` at 131,072 tokens, the rest at 65,536."""
+    return tuple(
+        _at_sampling(entry, DEV_V2_LONG_SAMPLING, DEV_V2_LONG_VARIANT)
+        if (entry.name if isinstance(entry, Suite) else entry) in long
+        else _at_sampling(entry, DEV_V2_SAMPLING, DEV_V2_VARIANT)
+        for entry in entries
+    )
 
 
 _HMMT = ("hmmt_feb_2025:pass_at_8", "hmmt_nov_2025:pass_at_8", "hmmt_feb_2026:pass_at_8")
@@ -205,6 +219,12 @@ _DEV_SHARED = (
 # Small dev v2: the same rows, HMMT and LiveCodeBench lite through their ``v2`` variants.
 _DEV_SHARED_V2 = tuple(
     f"{entry}:v2" if entry in (*_HMMT, "livecodebench:lite") else entry for entry in _DEV_SHARED
+)
+# The rows read at 131,072 tokens. At 65,536, HMMT hit the cap on up to 17.5% of samples
+# (Qwen3.6-35B-A3B 14.6%), OMEGA on up to 38% (Qwen3.6 21%) and Multi-IF on 6.1% (Qwen3.6
+# 8.5%); IFEval OOD hit 32,768 on up to 18.7% (Qwen3.5-4B 25%).
+_DEV_V2_LONG = frozenset(
+    {*(f"{spec}:v2" for spec in _HMMT), OMEGA_DEV.name, "ifeval_ood", "multi_if"}
 )
 
 
@@ -315,21 +335,22 @@ for _size in ("tiny", "small"):
 # Small dev v2 and its siblings (see the module docstring). Frozen: change a v3, not these.
 make_suite(
     "posttrain:small:dev:v2",
-    _sampled_v2((*_DEV_SHARED_V2, "multichallenge")),
+    _sampled_v2((*_DEV_SHARED_V2, "multichallenge"), _DEV_V2_LONG),
     aggregation=AggregationStrategy.NONE,
     description=(
         "Olmo 3.5 Small post-training dev set (the tracker's Track column), v2: sampled rows "
-        "at 65,536 tokens; HMMT and LiveCodeBench lite score unfinished traces as unanswered."
+        "at 65,536 tokens (HMMT, OMEGA and IFEval OOD at 131,072); HMMT and LiveCodeBench "
+        "lite score unfinished traces as unanswered."
     ),
 )
 
 make_suite(
     "posttrain:small:dev:multi_turn:v2",
-    _sampled_v2(("mt_bench", "multi_if")),
+    _sampled_v2(("mt_bench", "multi_if"), _DEV_V2_LONG),
     aggregation=AggregationStrategy.NONE,
     description=(
         "Olmo 3.5 Small post-training dev set, v2, the tasks that run under "
-        "--harness multi_turn_chat; 65,536 tokens per turn."
+        "--harness multi_turn_chat; 65,536 tokens per turn (Multi-IF 131,072)."
     ),
 )
 
