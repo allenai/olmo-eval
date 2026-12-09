@@ -1135,6 +1135,13 @@ under those names. A `:v2` suite needs a provider that records whether each trac
 (SGLang, inline vLLM, or a vLLM server that returns token ids or logprobs): an output
 with no such evidence is left unscored.
 
+Small dev has a `:v2` version too: `posttrain:small:dev:v2`, `posttrain:small:dev:multi_turn:v2`
+and `posttrain:small:dev:chat_ruler:v2`. Its rows are the same as v1's. The budgets are longer
+because v1's reads were cut short at 32,768 tokens. Every sampled row runs at 65,536 tokens
+(`:..._t10_64k`), and chat RULER+ at 1,024. HMMT and LiveCodeBench lite are read through their
+`v2` variants, which do not score an unfinished trace, so they need the same provider evidence
+as the `:v2` test suites. The agentic jobs beside it serve `-K max_model_len=131072`.
+
 The suites name no provider, but the engine is part of what a score measures: compare
 scores only between runs on the same provider, and record it with each run. When the rest
 of a suite runs on SGLang, BFCL needs its own job with `provider.kind=vllm_server`, the
