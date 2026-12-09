@@ -289,3 +289,38 @@ def test_copy_variants_pair_two_examples():
     assert get_task("ruler_vt__4096:v3_copy").config.sampling_params == v3.config.sampling_params
     with pytest.raises(KeyError):
         get_task("ruler_niah_s_1__4096:copy_alt")
+
+
+def _vt_doc() -> dict:
+    names = ["AAAAA", "BBBBB", "CCCCC", "DDDDD", "EEEEE"]
+    noise = " The grass is green. The sky is blue."
+    lines = [noise] * 3
+    for k, n in enumerate(names):
+        rhs = "12345 " if k == 0 else f"VAR {names[k - 1]}  "
+        lines.append(f" VAR {n} = {rhs}" + noise.lstrip())
+        lines.append(noise)
+    context = "\n".join(lines)
+    tail = ("\n\nQuestion: Find all variables that are assigned the value 12345 in the text above. "
+            "Answer: According to the chain(s) of variable assignment in the text above, 5 variables "
+            "are assgined the value 12345, they are: ")
+    return {"input": "Memorize.\n\n" + context + tail, "context": context, "outputs": names,
+            "query": "12345", "index": 7}
+
+
+@pytest.mark.parametrize("variant,gold,decoys", [
+    ("vt_split135", ["AAAAA", "CCCCC", "EEEEE"], ["BBBBB", "DDDDD"]),
+    ("vt_split123", ["AAAAA", "BBBBB", "CCCCC"], ["DDDDD", "EEEEE"]),
+])
+def test_vt_split_rewires_two_chains(variant, gold, decoys):
+    import re
+
+    from olmo_eval.evals.tasks.ruler_ablations import vt_track
+
+    out = vt_track(_vt_doc(), variant, 7)
+    assert out["outputs"] == gold and out["vt_distractors"] == decoys
+    stm = dict(re.findall(r"VAR ([A-Z]+) = (VAR [A-Z]+|\d+)", out["context"]))
+    assert stm[gold[0]] == "12345" and stm[decoys[0]].isdigit() and stm[decoys[0]] != "12345"
+    assert [stm[n] for n in gold[1:]] == [f"VAR {n}" for n in gold[:-1]]
+    assert [stm[n] for n in decoys[1:]] == [f"VAR {n}" for n in decoys[:-1]]
+    assert "3 variables are assgined the value 12345" in out["input"]
+    assert out["input"].count(out["context"]) == 1

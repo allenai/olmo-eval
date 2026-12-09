@@ -301,7 +301,14 @@ def vt_prompt(question: str, example: str, variant: str, redraw) -> str:
 #: - ``vt_norhs``: every assignment loses its right-hand side (``VAR X = 12345`` becomes
 #:   ``VAR X``), so the query value appears nowhere and the task cannot be solved.
 #: - ``vt_distract_norhs``: both.
-VT_TRACK_VARIANTS = ("vt_distract", "vt_norhs", "vt_distract_norhs")
+#: - ``vt_split135``: the instance's own 5 variables rewired into two chains, interleaved in
+#:   the text: statements 1, 3, 5 (in order of appearance) form the queried chain from the
+#:   query value, and 2, 4 a second chain from a new value. The gold is the 3 names of the
+#:   first, the second's 2 are the ``vt_distractors``, and the answer prefix says 3 variables.
+#:   Naming every variable, or the 5 statements after the value, no longer gets the exact set.
+#: - ``vt_split123``: the same with the queried chain at statements 1, 2, 3 and the other at
+#:   4, 5, a contrast where reading the first statements after the value is right.
+VT_TRACK_VARIANTS = ("vt_distract", "vt_norhs", "vt_distract_norhs", "vt_split135", "vt_split123")
 VT_DISTRACTOR_CHAINS = 4
 VT_STATEMENT = re.compile(r"VAR ([A-Z]+) = (VAR [A-Z]+|\d+)")
 
@@ -325,6 +332,8 @@ def vt_track(doc: dict[str, Any], variant: str, index: int) -> dict[str, Any]:
         raise ValueError(f"VT row {seed}: not one chain of distinct variables")
     hops = len(gold_lines)
     distractors: list[str] = []
+    if variant in ("vt_split135", "vt_split123"):
+        return _vt_split(doc, variant, seed, lines, gold_lines, statements)
     if variant in ("vt_distract", "vt_distract_norhs"):
         rng = random.Random(f"ruler-vt-track-{seed}")
         taken = {m.group(1) for m in statements} | {"VAR"}
@@ -372,6 +381,53 @@ def vt_track(doc: dict[str, Any], variant: str, index: int) -> dict[str, Any]:
         "input": doc["input"].replace(ctx, new_ctx, 1),
         "context": new_ctx,
         "vt_distractors": distractors,
+    }
+
+
+def _vt_split(doc, variant, seed, lines, gold_lines, statements) -> dict[str, Any]:
+    """``vt_split135`` / ``vt_split123``: the 5 chain statements rewired into two chains, see
+    VT_TRACK_VARIANTS. Only right-hand sides and the answer prefix's count change."""
+    ctx = doc["context"]
+    names = [m.group(1) for m in statements]  # in order of appearance = chain order
+    if [m.group(2) for m in statements[1:]] != [f"VAR {n}" for n in names[:-1]]:
+        raise ValueError(f"VT row {seed}: the chain is not in order down the text")
+    if len(names) != 5:
+        raise ValueError(f"VT row {seed}: {len(names)} chain statements, not 5")
+    pos_a = [0, 2, 4] if variant == "vt_split135" else [0, 1, 2]
+    pos_b = [k for k in range(len(names)) if k not in pos_a]
+    query = str(doc.get("query", ""))
+    if statements[0].group(2) != query:
+        raise ValueError(f"VT row {seed}: the chain does not start at the query value")
+    rng = random.Random(f"ruler-vt-split-{seed}")
+    while (value := str(rng.randint(10000, 99999))) == query or value in ctx:
+        pass
+    for chain, root in ((pos_a, query), (pos_b, value)):
+        for j, k in enumerate(chain):
+            rhs = root if j == 0 else f"VAR {names[chain[j - 1]]}"
+            m = statements[k]
+            line = lines[gold_lines[k]]
+            # The data writes "VAR X = 12345 " and "VAR Y = VAR X  " before the noise.
+            rest = line[m.end() :].lstrip(" ")
+            stmt = f"VAR {names[k]} = {rhs} " + ("" if rhs.isdigit() else " ")
+            lines[gold_lines[k]] = line[: m.start()] + stmt + rest
+    new_ctx = "\n".join(lines)
+    gold = [names[k] for k in pos_a]
+    if doc["input"].count(ctx) != 1:
+        raise ValueError(f"VT row {seed}: the context is not in the input exactly once")
+    new_input = doc["input"].replace(ctx, new_ctx, 1)
+    head, tail = new_input[: len(new_input) - 400], new_input[len(new_input) - 400 :]
+    count = re.compile(rf"\b{len(names)} variables are ass(?:gi|ig)ned the value {re.escape(query)}\b")
+    if len(count.findall(tail)) != 1:
+        raise ValueError(f"VT row {seed}: no single answer prefix with the variable count")
+    tail = count.sub(lambda m: m.group(0).replace(f"{len(names)} variables", f"{len(gold)} variables", 1), tail)
+    return {
+        **doc,
+        "input": head + tail,
+        "context": new_ctx,
+        "outputs": gold,
+        "answer": gold,
+        "num_v": len(gold),
+        "vt_distractors": [names[k] for k in pos_b],
     }
 
 
