@@ -38,6 +38,13 @@ class TestDockerfile:
         assert "RUN echo extra" in dockerfile
         assert dockerfile.count("USER ") == 1
 
+    @pytest.mark.parametrize("pristine", [False, True])
+    def test_both_builds_install_the_pinned_server_packages(self, pristine) -> None:
+        dockerfile = image_mod.build_swerex_dockerfile("base:1", pristine=pristine)
+
+        assert "opentelemetry-api==1.45.2" in image_mod.SWEREX_REQUIREMENTS
+        assert f"--no-cache-dir {' '.join(image_mod.SWEREX_REQUIREMENTS)}" in dockerfile
+
     @pytest.mark.parametrize("user", [None, "root", "0"])
     def test_pristine_build_stays_root_for_root_images(self, user) -> None:
         dockerfile = image_mod.build_swerex_dockerfile("base:1", pristine=True, user=user)
