@@ -160,6 +160,7 @@ def test_bootstrap_installs_with_module_when_pipx_is_not_on_path(tmp_path):
         "-m pip install pipx",
         "-m pipx ensurepath",
         "-m pipx install swe-rex",
+        "-m pipx inject swe-rex opentelemetry-api<1.46",
         "-m pipx environment --value PIPX_BIN_DIR",
     ]
 

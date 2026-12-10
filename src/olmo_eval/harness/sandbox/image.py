@@ -24,7 +24,14 @@ _resolved_images: dict[str, str] = {}
 UV_IMAGE = "ghcr.io/astral-sh/uv:0.11.7"
 
 # Version bump this when changing the Dockerfile to invalidate cached images
-SWEREX_IMAGE_VERSION = "20261008.1"
+SWEREX_IMAGE_VERSION = "20261204.1"
+
+# What the derived images install for the swe-rex server. swe-rex 1.4.0 leaves
+# its dependencies unpinned. fastapi 0.165 calls opentelemetry-api's get_logger
+# with arguments that opentelemetry-api 1.46.0 (2026-12-04) no longer accepts,
+# so every request, /is_alive included, returns 500 and no sandbox starts.
+SWEREX_DEPENDENCY_PINS = ("opentelemetry-api<1.46",)
+SWEREX_REQUIREMENTS = ("swe-rex", *SWEREX_DEPENDENCY_PINS)
 
 
 class _Deadline:
@@ -324,6 +331,7 @@ def build_swerex_dockerfile(
         The Dockerfile contents.
     """
     extra_lines = "\n".join(dockerfile_extra) if dockerfile_extra else ""
+    requirements = shlex.join(SWEREX_REQUIREMENTS)
 
     if pristine:
         # swe-rex starts its server as ``swerex-remote`` found on PATH. A symlink in
@@ -337,7 +345,7 @@ FROM {base_image}
 USER root
 COPY --from={UV_IMAGE} /uv /usr/local/bin/swerex-uv
 RUN swerex-uv venv {PRISTINE_VENV} --python 3.12 --seed && \\
-    swerex-uv pip install --python {PRISTINE_VENV}/bin/python --no-cache-dir swe-rex && \\
+    swerex-uv pip install --python {PRISTINE_VENV}/bin/python --no-cache-dir {requirements} && \\
     chmod -R a+rX /opt/swerex && \\
     ln -sf {PRISTINE_VENV}/bin/swerex-remote /usr/local/bin/swerex-remote && \\
     ln -sf {PRISTINE_VENV}/bin/swerex-remote /usr/bin/swerex-remote && \\
@@ -357,7 +365,7 @@ RUN apt-get update && \\
     rm -rf /var/lib/apt/lists/*
 COPY --from={UV_IMAGE} /uv /uvx /usr/local/bin/
 RUN uv venv /root/venv --python 3.12 --seed && \\
-    uv pip install --python /root/venv/bin/python --no-cache-dir swe-rex
+    uv pip install --python /root/venv/bin/python --no-cache-dir {requirements}
 {extra_lines}
 ENV VIRTUAL_ENV="/root/venv"
 ENV PATH="/root/venv/bin:$PATH"
