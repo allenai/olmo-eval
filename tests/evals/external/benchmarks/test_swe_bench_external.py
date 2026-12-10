@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -1033,6 +1036,74 @@ class TestVanilluxAgent(unittest.TestCase):
                 )
             )
         self.assertEqual(result.completion_reason, expected)
+
+
+_NEVER_READY_RUNTIME = """#!/bin/sh
+# A container runtime whose containers never answer: "run" keeps the attached
+# stdout open without serving anything, like a container whose server is up but
+# unreachable. Every other subcommand succeeds.
+if [ "$1" = run ]; then
+    echo $$ > "$(dirname "$0")/run.pid"
+    exec sleep 300
+fi
+exit 0
+"""
+
+
+@unittest.skipIf(os.name != "posix", "needs a POSIX shell for the fake runtime")
+class TestRuntimeNeverReady(unittest.TestCase):
+    """A sandbox that never becomes ready fails its instance instead of hanging the run.
+
+    On 2026-12-04 SWE-bench and TB Lite jobs on one node stopped for five hours
+    once max_concurrency runtime starts had timed out. SWE-ReX logged the
+    container's output with a blocking read of the still-attached pipe, so each
+    timed-out start held its concurrency slot forever (fixed by
+    OwnedDockerDeployment, which drains the pipe).
+    """
+
+    def test_instance_fails_with_sandbox_error_and_the_container_is_stopped(self) -> None:
+        try:
+            import swerex  # noqa: F401
+        except ImportError:
+            self.skipTest("swe-rex is not installed")
+
+        real_config = swe_eval.SWEBenchVerifiedExternalEval._sandbox_config
+
+        def quick_start_config(self: Any, *args: Any) -> Any:
+            return dataclasses.replace(real_config(self, *args), startup_timeout=1.0)
+
+        with tempfile.TemporaryDirectory() as bin_dir:
+            runtime = Path(bin_dir) / "podman"
+            runtime.write_text(_NEVER_READY_RUNTIME)
+            runtime.chmod(0o755)
+            with (
+                mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}),
+                mock.patch(
+                    "olmo_eval.harness.sandbox.image.get_swerex_image", return_value="never-ready"
+                ),
+                mock.patch("olmo_eval.harness.sandbox.image.remove_swerex_image"),
+                mock.patch.object(
+                    swe_eval.SWEBenchVerifiedExternalEval, "_sandbox_config", quick_start_config
+                ),
+            ):
+                start = time.monotonic()
+                result = asyncio.run(
+                    asyncio.wait_for(
+                        swe_eval.SWEBenchVerifiedExternalEval()._run_instance(
+                            _instance(), mock.MagicMock(), swe_eval.SWEBenchArgs(), "podman"
+                        ),
+                        timeout=60,
+                    )
+                )
+                elapsed = time.monotonic() - start
+            pid = int((Path(bin_dir) / "run.pid").read_text())
+
+        self.assertLess(elapsed, 30)
+        self.assertTrue((result.error or "").startswith("sandbox_error"), result.error)
+        self.assertTrue(result.harness_failed)
+        self.assertFalse(result.resolved)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
 
 
 class TestRegistration(unittest.TestCase):
