@@ -1044,6 +1044,58 @@ class TestRegistration(unittest.TestCase):
         self.assertEqual(ev.scaffold, "vanillux")
         self.assertIn("instance_ids", ev.arguments)
 
+    def test_log_read_failure_counts_as_grading_error_and_hits_budget(self) -> None:
+        from olmo_eval.evals.external.benchmarks.swe_bench import grader
+
+        def make_manager(log_result: Any) -> mock.MagicMock:
+            executor = FakeExecutor(
+                [
+                    (f"cat {grader.EVAL_EXIT_PATH}", _ok("0\n")),
+                    (f"cat {grader.EVAL_LOG_PATH}", log_result),
+                ]
+            )
+            return mock.MagicMock(
+                start=mock.AsyncMock(),
+                stop=mock.AsyncMock(),
+                get_executor=mock.MagicMock(return_value=executor),
+            )
+
+        with (
+            mock.patch.object(
+                swe_eval,
+                "load_instances",
+                return_value=[
+                    _instance(instance_id="owner__repo-1"),
+                    _instance(instance_id="owner__repo-2"),
+                ],
+            ),
+            mock.patch(
+                "olmo_eval.harness.sandbox.SandboxManager",
+                side_effect=[
+                    make_manager(_ok(_log("PASSED"))),
+                    make_manager(_fail("cat: input/output error")),
+                ],
+            ),
+            mock.patch(
+                "olmo_eval.harness.sandbox.image.get_swerex_image", return_value="fake:latest"
+            ),
+            mock.patch.object(grader, "EVAL_POLL_INTERVAL", 0),
+        ):
+            result = asyncio.run(
+                swe_eval.SWEBenchVerifiedExternalEval().execute(
+                    mock.MagicMock(model_name="mock"),
+                    {"oracle": True, "cleanup_images": False, "max_concurrency": 1},
+                )
+            )
+
+        self.assertFalse(result.success)
+        self.assertIsNotNone(result.error)
+        self.assertEqual(result.metrics["num_measured"], 1)
+        self.assertEqual(result.metrics["num_errors"], 1)
+        self.assertEqual(result.metrics["resolve_rate"], 1.0)
+        self.assertIsNone(result.predictions[1]["instance_metrics"]["resolved"]["external"])
+        self.assertIn("Failed to read eval log", result.predictions[1]["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
