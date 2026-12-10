@@ -1135,6 +1135,18 @@ under those names. A `:v2` suite needs a provider that records whether each trac
 (SGLang, inline vLLM, or a vLLM server that returns token ids or logprobs): an output
 with no such evidence is left unscored.
 
+Small dev has a `:v2` version too: `posttrain:small:dev:v2`, `posttrain:small:dev:multi_turn:v2`
+and `posttrain:small:dev:chat_ruler:v2`. Its rows are the same as v1's. The budgets are longer
+because v1's reads were cut short at 32,768 tokens. Sampled rows run at 65,536 tokens
+(`:..._t10_64k`), and HMMT, OMEGA, IFEval OOD and Multi-IF at 131,072 (`:..._t10_128k`),
+which keeps every Small checkpoint and size peer read so far within 2% cap-hit where a
+budget can. Chat RULER+ runs at 1,024. HMMT and LiveCodeBench lite are read through their
+`v2` variants, which do not score an unfinished trace, so they need the same provider evidence
+as the `:v2` test suites. Serve each v2 suite with a context of at least its longest prompt
+plus its largest budget (`-o provider.max_model_len=N`); 262,272, which RULER+ at 256K
+already needs, covers both. In the multi-turn suite a turn's prompt includes the earlier
+turns and their replies. The agentic jobs beside it serve `-K max_model_len=131072`.
+
 The suites name no provider, but the engine is part of what a score measures: compare
 scores only between runs on the same provider, and record it with each run. When the rest
 of a suite runs on SGLang, BFCL needs its own job with `provider.kind=vllm_server`, the

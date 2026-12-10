@@ -60,14 +60,15 @@ for size in RULER_PLUS_CONTEXT_SIZES:
                 ),
             )
         )
-        register(
-            Suite(
-                name=f"ruler_plus_all__{size}:hillclimb:chat_mt512",
-                tasks=tuple(f"{task}:hillclimb:chat_mt512" for task in all_tasks),
-                aggregation=AggregationStrategy.AVERAGE,
-                description=(
-                    f"ruler_plus_all__{size}:hillclimb served through the chat template, "
-                    "with 512 output tokens"
-                ),
+        for budget in (512, 1024, 2048, 4096):
+            register(
+                Suite(
+                    name=f"ruler_plus_all__{size}:hillclimb:chat_mt{budget}",
+                    tasks=tuple(f"{task}:hillclimb:chat_mt{budget}" for task in all_tasks),
+                    aggregation=AggregationStrategy.AVERAGE,
+                    description=(
+                        f"ruler_plus_all__{size}:hillclimb served through the chat template, "
+                        f"with {budget:,} output tokens"
+                    ),
+                )
             )
-        )

@@ -9,6 +9,8 @@ from olmo_eval.common.formatters import ChatFormatter
 from olmo_eval.evals.suites import AggregationStrategy, Suite, get_suite
 from olmo_eval.evals.suites.posttrain import (
     BFCL_MULTI_TURN_SAMPLING,
+    DEV_V2_LONG_SAMPLING,
+    DEV_V2_SAMPLING,
     MODEL_SAMPLING,
     OWN_SAMPLING,
     SAMPLED_FROM,
@@ -62,6 +64,24 @@ TEST_SHARED_V2 = (
     "strongreject:sr_judge_thinking_t10_32k",
 )
 CHAT_RULER = ("ruler_plus_all__65536:hillclimb:chat_mt512",)
+DEV_SHARED_V2 = (
+    "mmlu:cot:hillclimb:t10_64k",
+    "popqa:chat_hillclimb_t10_64k",
+    "omega:dev:t10_128k",
+    "hmmt_feb_2025:pass_at_8_v2_t10_128k",
+    "hmmt_nov_2025:pass_at_8_v2_t10_128k",
+    "hmmt_feb_2026:pass_at_8_v2_t10_128k",
+    "livecodebench:lite_v2_t10_64k",
+    "bfcl",
+    "ifeval:t10_64k",
+    "ifeval_ood:t10_128k",
+    "ruler_plus_all__65536",
+    "ruler_plus_all__131072:hillclimb",
+    "ruler_plus_all__262144:hillclimb",
+    "harmbench:wg_judge_thinking_t10_64k",
+    "xstest:wg_judge_thinking_t10_64k",
+    "wildguardtest:wg_judge_thinking_t10_64k",
+)
 MEMBERS = {
     "posttrain:tiny:dev": DEV_SHARED,
     "posttrain:tiny:dev:chat_ruler": CHAT_RULER,
@@ -83,7 +103,16 @@ MEMBERS = {
         "arena_hard_v2:v2:t10_32k",
         "frontierscience:v2:t10_32k",
     ),
+    "posttrain:small:dev:v2": (*DEV_SHARED_V2, "multichallenge:t10_64k"),
+    "posttrain:small:dev:multi_turn:v2": ("mt_bench:t10_64k", "multi_if:t10_128k"),
+    "posttrain:small:dev:chat_ruler:v2": ("ruler_plus_all__65536:hillclimb:chat_mt1024",),
 }
+# Small dev v2's suites, which sample at DEV_V2_SAMPLING.
+DEV_V2 = (
+    "posttrain:small:dev:v2",
+    "posttrain:small:dev:multi_turn:v2",
+    "posttrain:small:dev:chat_ruler:v2",
+)
 # RULER+ runs greedy with direct-answer budgets (512 tokens in chat), and BFCL
 # keeps the settings that existing post-training reads use.
 OWN_SAMPLING_TASKS = frozenset(task for suite in OWN_SAMPLING for task in get_suite(suite).expand())
@@ -115,22 +144,23 @@ DEV_SUITES = {
         "posttrain:small:dev:multi_turn",
         "posttrain:small:dev:chat_ruler",
     ),
+    "small_v2": DEV_V2,
 }
 
 
-@pytest.mark.parametrize("size", ["tiny", "small"])
+@pytest.mark.parametrize("size", ["tiny", "small", "small_v2"])
 def test_dev_and_test_share_no_task(size):
     dev = {task for name in DEV_SUITES[size] for task in get_suite(name).expand()}
-    test = set(get_suite(f"posttrain:{size}:test").expand())
-
-    assert not dev & test
+    test_size = size.removesuffix("_v2")
+    for test_suite in (f"posttrain:{test_size}:test", f"posttrain:{test_size}:test:v2"):
+        assert not dev & set(get_suite(test_suite).expand()), test_suite
 
 
 @pytest.mark.parametrize("name", MEMBERS)
 def test_each_suite_runs_under_one_scaffold(name):
     # The multi_turn_chat scaffold drops tool calls and has no sandbox, so its tasks need a
     # suite and a job of their own.
-    expected = "multi_turn_chat" if name.endswith(":multi_turn") else None
+    expected = "multi_turn_chat" if name.removesuffix(":v2").endswith(":multi_turn") else None
     for task in get_suite(name).expand():
         assert get_task(task).required_scaffold == expected, task
 
@@ -146,11 +176,11 @@ def test_bfcl_multi_turn_has_a_suite_of_its_own(name):
         assert not multi_turn
 
 
-@pytest.mark.parametrize("size", ["tiny", "small"])
+@pytest.mark.parametrize("size", ["tiny", "small", "small_v2"])
 def test_no_suite_reads_gpqa(size):
     # Main truncates at chance for a reasoning model at 32,768 tokens; Diamond is a subset of it.
     dev = [task for name in DEV_SUITES[size] for task in get_suite(name).expand()]
-    test = get_suite(f"posttrain:{size}:test").expand()
+    test = get_suite(f"posttrain:{size.removesuffix('_v2')}:test").expand()
 
     assert not [task for task in dev if task.startswith("gpqa")]
     assert not [task for task in test if task.startswith("gpqa")]
@@ -178,7 +208,10 @@ def test_sampled_tasks_run_at_the_models_suggested_sampling(name):
             continue
         config = get_task(task).config
         source = get_task(SAMPLED_FROM[task]).config
-        assert config.sampling_params == replace(source.sampling_params, **MODEL_SAMPLING), task
+        sampling = MODEL_SAMPLING
+        if name in DEV_V2:
+            sampling = DEV_V2_LONG_SAMPLING if task.endswith("t10_128k") else DEV_V2_SAMPLING
+        assert config.sampling_params == replace(source.sampling_params, **sampling), task
         assert replace(config, sampling_params=source.sampling_params) == source, task
 
 
@@ -252,19 +285,20 @@ def test_dev_hmmt_draws_8_samples_with_the_pass_at_32_setup(task):
     assert dev.primary_metric == full.primary_metric
 
 
-def test_chat_ruler_pairs_with_the_completion_cell():
+@pytest.mark.parametrize("budget", [512, 1024, 2048, 4096])
+def test_chat_ruler_pairs_with_the_completion_cell(budget):
     # Only the format and the budget change, so a chat cell pairs item-for-item with the
     # completion cell on the same checkpoint.
-    chat_suite = get_suite("ruler_plus_all__65536:hillclimb:chat_mt512")
+    chat_suite = get_suite(f"ruler_plus_all__65536:hillclimb:chat_mt{budget}")
     completion_suite = get_suite("ruler_plus_all__65536:hillclimb")
 
-    assert chat_suite.expand() == tuple(f"{t}:chat_mt512" for t in completion_suite.expand())
+    assert chat_suite.expand() == tuple(f"{t}:chat_mt{budget}" for t in completion_suite.expand())
     assert chat_suite.aggregation == completion_suite.aggregation
     for task in chat_suite.expand():
         chat = get_task(task).config
-        completion = get_task(task.removesuffix(":chat_mt512")).config
+        completion = get_task(task.removesuffix(f":chat_mt{budget}")).config
         assert isinstance(chat.formatter, ChatFormatter), task
-        assert chat.sampling_params == replace(completion.sampling_params, max_tokens=512), task
+        assert chat.sampling_params == replace(completion.sampling_params, max_tokens=budget), task
         unchanged = replace(
             chat, formatter=completion.formatter, sampling_params=completion.sampling_params
         )
@@ -311,3 +345,33 @@ def test_dev_and_the_v2_test_suite_share_no_task(size):
     dev = {task for name in DEV_SUITES[size] for task in get_suite(name).expand()}
 
     assert not dev & set(get_suite(f"posttrain:{size}:test:v2").expand())
+
+
+def _rows(name: str) -> list[str]:
+    # The task of each member, without its variants.
+    return [task.split(":")[0] for task in get_suite(name).expand()]
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["posttrain:small:dev", "posttrain:small:dev:multi_turn", "posttrain:small:dev:chat_ruler"],
+)
+def test_dev_v2_holds_the_same_rows_as_the_suite_it_versions(name):
+    assert _rows(f"{name}:v2") == _rows(name)
+
+
+def test_dev_v2_does_not_score_an_unfinished_trace_in_hmmt_or_livecodebench():
+    for task in get_suite("posttrain:small:dev:v2").expand():
+        config = get_task(task).config
+        unfinished_is_unanswered = task.startswith(("hmmt_", "livecodebench:"))
+        assert config.strip_unclosed_thinking is unfinished_is_unanswered, task
+        assert config.thinking_prefilled == ("auto" if unfinished_is_unanswered else False), task
+
+
+@pytest.mark.parametrize("name", DEV_SUITES["small"])
+def test_the_original_small_dev_suites_keep_their_budgets(name):
+    for task in get_suite(name).expand():
+        if task in OWN_SAMPLING_TASKS:
+            continue
+        assert get_task(task).config.sampling_params.max_tokens == 32768, task
+        assert get_task(task).config.strip_unclosed_thinking is False, task

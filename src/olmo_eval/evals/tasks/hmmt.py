@@ -264,6 +264,15 @@ for _task_name in ("hmmt_feb_2025", "hmmt_nov_2025", "hmmt_feb_2026"):
     )
 
     register_variant(_task_name, "final_answer", **FINAL_ANSWER_OVERRIDES)
+    # Stack on a sampling variant (``hmmt_feb_2025:pass_at_8:v2``), as AIME's ``v2``: a
+    # reasoning trace that never closed is no answer, including a trace the chat template
+    # opened. A finished response is extracted from as before.
+    register_variant(
+        _task_name,
+        "v2",
+        strip_unclosed_thinking=True,
+        thinking_prefilled="auto",
+    )
 
 for _task_name in ("hmmt_nov_2025", "hmmt_feb_2026"):
     register_variant(
