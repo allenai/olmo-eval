@@ -34,10 +34,20 @@ logger = logging.getLogger(__name__)
 
 
 def _create_off_loop(config: ProviderConfig) -> Any:
-    """Create a provider in a worker thread with its own (not running) event loop."""
+    """Create a provider in a worker thread with its own (not running) event loop.
+
+    SGLang's engine also installs uvloop's event loop policy, process-wide. The runner's
+    stdlib loop asks the current policy for a child watcher to spawn subprocesses (the
+    sandbox's podman calls), which uvloop's policy does not implement, so the caller's
+    policy is put back once the provider exists.
+    """
+    policy = asyncio.get_event_loop_policy()  # ty: ignore[deprecated]
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    return config.create_provider()
+    try:
+        return config.create_provider()
+    finally:
+        asyncio.set_event_loop_policy(policy)  # ty: ignore[deprecated]
 
 
 @dataclass

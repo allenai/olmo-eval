@@ -11,6 +11,17 @@ from olmo_eval.inference.providers.config import ProviderConfig
 from olmo_eval.runners.external.runner import ExternalEvalRunner
 
 
+class _NoChildWatcherPolicy(asyncio.AbstractEventLoopPolicy):
+    def get_event_loop(self) -> Any:
+        raise NotImplementedError
+
+    def set_event_loop(self, loop: Any) -> None:
+        raise NotImplementedError
+
+    def new_event_loop(self) -> Any:
+        raise NotImplementedError
+
+
 def test_in_process_provider_is_created_off_the_running_loop(tmp_path: Any) -> None:
     seen: dict[str, Any] = {}
 
@@ -20,6 +31,8 @@ def test_in_process_provider_is_created_off_the_running_loop(tmp_path: Any) -> N
         loop = asyncio.get_event_loop()
         seen["running"] = loop.is_running()
         seen["thread"] = threading.current_thread()
+        # As SGLang's engine does: a process-wide policy without a child watcher.
+        asyncio.set_event_loop_policy(_NoChildWatcherPolicy())
         return mock.MagicMock()
 
     eval_instance = mock.MagicMock()
@@ -41,4 +54,5 @@ def test_in_process_provider_is_created_off_the_running_loop(tmp_path: Any) -> N
         runner.run()
 
     assert seen["running"] is False
+    assert isinstance(asyncio.get_event_loop_policy(), asyncio.DefaultEventLoopPolicy)
     assert seen["thread"] is not threading.main_thread()
