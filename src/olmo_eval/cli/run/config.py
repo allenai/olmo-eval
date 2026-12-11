@@ -192,6 +192,16 @@ def provider_kind_override(overrides: list[str]) -> str | None:
     return str(kind) if kind else None
 
 
+def apply_provider_overrides(
+    provider_config: ProviderConfig, overrides: list[str]
+) -> ProviderConfig:
+    """Apply ``provider.*`` dotlist overrides, as ``-o`` takes them, to a ProviderConfig."""
+    if not overrides:
+        return provider_config
+    merged = _apply_dotlist_overrides({"provider": provider_config.to_dict()}, overrides)
+    return ProviderConfig.from_dict(merged["provider"])
+
+
 def merge_model_provider(
     harness_config: HarnessConfig,
     provider_config: ProviderConfig,

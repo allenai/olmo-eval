@@ -513,6 +513,47 @@ class TestPreemptionForwarding:
         assert "swebench" in job_config.extras
         assert "sandbox" in job_config.extras
 
+    def test_external_eval_job_runs_sglang_in_process(self):
+        from olmo_eval.cli.beaker.job_assembler import assemble_external_eval_job
+
+        overrides = ["provider.kind=sglang", "provider.kwargs.mem_fraction_static=0.8"]
+        job_config = assemble_external_eval_job(
+            name="test",
+            model="test-model",
+            external_evals=["scicode"],
+            cluster="h100",
+            num_gpus=1,
+            workspace="ai2/test",
+            beaker_image="test-image",
+            provider_kind="sglang",
+            provider_overrides=overrides,
+        )
+
+        assert "sglang" in job_config.extras
+        assert job_config.vllm_isolated_venv is False
+        assert job_config.command[1].endswith("cuda13_driver")
+        command = job_config.command
+        assert command[command.index("--provider") + 1] == "sglang"
+        forwarded = [command[i + 1] for i, arg in enumerate(command) if arg == "-o"]
+        assert forwarded == overrides
+
+    def test_external_eval_job_defaults_to_a_vllm_server(self):
+        from olmo_eval.cli.beaker.job_assembler import assemble_external_eval_job
+
+        job_config = assemble_external_eval_job(
+            name="test",
+            model="test-model",
+            external_evals=["scicode"],
+            cluster="h100",
+            num_gpus=1,
+            workspace="ai2/test",
+            beaker_image="test-image",
+        )
+
+        assert job_config.vllm_isolated_venv is True
+        assert job_config.command[0] == "olmo-eval"
+        assert "-o" not in job_config.command
+
     def test_resolve_preemption(self):
         from olmo_eval.cli.beaker.config_loader import resolve_preemption
 
@@ -860,6 +901,57 @@ class TestWekaBucketForwarding:
 
         assert result.exit_code == 0, result.output
         assert captured["weka_buckets"] == ["a", "b"]
+
+    def test_cli_provider_overrides_reach_external_evals(self):
+        from unittest.mock import patch
+
+        from click.testing import CliRunner
+
+        from olmo_eval.cli.beaker.launch import launch
+
+        args = [
+            "-m", "test-model", "-E", "scicode", "-c", "h100", "--no-upload",
+            "-o", "provider.kind=sglang", "-o", "provider.kwargs.profile=generic",
+        ]  # fmt: skip
+        captured = {}
+        # The launcher reads -o order from sys.argv.
+        with (
+            patch("sys.argv", ["olmo-eval", *args]),
+            patch(
+                "olmo_eval.cli.beaker.launch._launch_external_evals",
+                side_effect=lambda **kwargs: captured.update(kwargs),
+            ),
+        ):
+            result = CliRunner().invoke(launch, args)
+
+        assert result.exit_code == 0, result.output
+        assert captured["provider_overrides"] == [
+            "provider.kind=sglang",
+            "provider.kwargs.profile=generic",
+        ]
+
+    def test_cli_rejects_non_provider_overrides_for_external_evals(self):
+        from unittest.mock import patch
+
+        from click.testing import CliRunner
+
+        from olmo_eval.cli.beaker.launch import launch
+
+        args = [
+            "-m",
+            "test-model",
+            "-E",
+            "scicode",
+            "-c",
+            "h100",
+            "-o",
+            "batching.strategy=batched",
+        ]
+        with patch("sys.argv", ["olmo-eval", *args]):
+            result = CliRunner().invoke(launch, args)
+
+        assert result.exit_code == 2
+        assert "provider overrides only" in result.output
 
     @pytest.mark.parametrize(
         "bucket", ["", "/weka/olmo-3p5-post-checkpoints", "olmo-3p5-post-checkpoints:/mnt"]

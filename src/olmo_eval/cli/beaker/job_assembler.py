@@ -297,6 +297,7 @@ def assemble_external_eval_job(
     min_runtime: str | None = None,
     retries: int | None = None,
     provider_kind: str | None = None,
+    provider_overrides: list[str] | None = None,
     base_url: str | None = None,
     user_env_vars: dict[str, str] | None = None,
     force_download_model: bool = False,
@@ -325,6 +326,8 @@ def assemble_external_eval_job(
         inject_aws_credentials: Whether to inject AWS credentials.
         inject_gcs_credentials: Whether to inject GCS credentials.
         eval_args: Arguments to pass to external evaluations.
+        provider_kind: Provider the job runs the model with (vllm_server by default).
+        provider_overrides: ``provider.*`` dotlist overrides forwarded to run-external.
         weka_buckets: Weka buckets to mount in addition to the defaults.
 
     Returns:
@@ -372,6 +375,8 @@ def assemble_external_eval_job(
     if provider_kwargs:
         for key, value in provider_kwargs.items():
             command.extend(["-K", f"{key}={json.dumps(value)}"])
+    for override in provider_overrides or []:
+        command.extend(["-o", override])
 
     command.extend(upload_args)
 
@@ -443,14 +448,15 @@ def assemble_external_eval_job(
             if eval_instance.scaffold and eval_instance.scaffold not in scaffold_names:
                 scaffold_names.append(eval_instance.scaffold)
 
-    # External evals always run vLLM as a server subprocess, so use isolated venv
-    # to avoid dependency conflicts with other packages (e.g., openhands)
-    vllm_isolated_venv = True
+    # A vLLM server runs from an isolated venv, to avoid dependency conflicts with other
+    # packages (e.g., openhands). Other providers (in-process SGLang) install their extra.
+    effective_kind = provider_kind or "vllm_server"
+    vllm_isolated_venv = effective_kind == "vllm_server"
 
     # Collect extras from all scaffolds
     extras: list[str] = collect_install_extras(
         sandbox=True,
-        provider_extras=get_provider_extras(model, default_kind="vllm_server"),
+        provider_extras=get_provider_extras(model, default_kind=effective_kind),
     )
     for scaffold_name in scaffold_names:
         for extra in collect_install_extras(scaffold_name=scaffold_name):
@@ -462,6 +468,19 @@ def assemble_external_eval_job(
                 extras.append(extra)
 
     provider_packages = get_provider_dependencies(model) or None
+
+    if (
+        effective_kind == "sglang"
+        and "LD_LIBRARY_PATH" not in (user_env_vars or {})
+        and not any(env_var == "LD_LIBRARY_PATH" for env_var, _ in env_secrets or [])
+    ):
+        # As for task jobs: pick CUDA 13 compatibility libraries on the actual host
+        # before Python imports CUDA.
+        command = [
+            "bash",
+            "/gantry-runtime/src/olmo_eval/launch/beaker/scripts/cuda13_driver",
+            *command,
+        ]
 
     return BeakerJobConfig(
         name=name,

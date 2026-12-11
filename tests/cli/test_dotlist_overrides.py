@@ -290,3 +290,29 @@ class TestDotlistMutationBehavior:
         assert sb["instances"] == 8
         # Preset fields survive the merge
         assert sb["image"] == "volcengine/sandbox-fusion:base-20250609"
+
+
+def test_apply_provider_overrides_sets_fields_and_nested_kwargs():
+    from olmo_eval.cli.run.config import apply_provider_overrides
+    from olmo_eval.inference.providers.config import ProviderConfig
+
+    config = ProviderConfig(kind="vllm_server", model="m", kwargs={"keep": 1})
+    out = apply_provider_overrides(
+        config,
+        [
+            "provider.kind=sglang",
+            "provider.max_model_len=262144",
+            "provider.kwargs.chat_template_kwargs.enable_thinking=true",
+            "provider.kwargs.limit_mm_per_prompt.image=0",
+        ],
+    )
+
+    assert out.kind == "sglang"
+    assert out.model == "m"
+    assert out.max_model_len == 262144
+    assert out.kwargs == {
+        "keep": 1,
+        "chat_template_kwargs": {"enable_thinking": True},
+        "limit_mm_per_prompt": {"image": 0},
+    }
+    assert apply_provider_overrides(config, []) is config

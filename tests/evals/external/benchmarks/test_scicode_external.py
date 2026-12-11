@@ -303,6 +303,158 @@ class TestVerificationPrefix(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["total"], 2)
 
 
+class TestExecute(unittest.IsolatedAsyncioTestCase):
+    """execute(): draws, cap-hit recording, sampling and the thinking switch."""
+
+    async def run_execute(
+        self,
+        provider: Any,
+        outputs: list[LMOutput] | None = None,
+        verify: list[bool] | None = None,
+        **args: Any,
+    ) -> Any:
+        problems = [_make_problem(problem_id="98", num_steps=2), _make_problem(problem_id="99")]
+
+        async def fake_verify(**kwargs: Any) -> list[bool]:
+            return list(verify or [True] * len(kwargs["scorable_indices"]))
+
+        evaluator = scicode_eval.SciCodeExternalEval()
+        with (
+            mock.patch.object(scicode_loader, "load_problems", return_value=problems),
+            mock.patch.object(evaluator, "_verify", side_effect=fake_verify),
+        ):
+            return await evaluator.execute(
+                provider, {"h5py_host_path": "/tmp/test.h5", **args}, output_dir=None
+            )
+
+    async def test_draws_are_independent_passes_with_per_draw_metrics(self) -> None:
+        # Draw 0 passes every sub-step; draw 1 fails the first sub-step of each problem.
+        calls = 0
+
+        async def fake_verify(**kwargs: Any) -> list[bool]:
+            nonlocal calls
+            calls += 1
+            n = len(kwargs["scorable_indices"])
+            return [True] * n if calls <= 2 else [False] + [True] * (n - 1)
+
+        problems = [_make_problem(problem_id="98", num_steps=2), _make_problem(problem_id="99")]
+        provider = FakeProvider(["```python\ndef f():\n    return 1\n```"] * 8)
+        evaluator = scicode_eval.SciCodeExternalEval()
+        with (
+            mock.patch.object(scicode_loader, "load_problems", return_value=problems),
+            mock.patch.object(evaluator, "_verify", side_effect=fake_verify),
+        ):
+            result = await evaluator.execute(
+                provider,
+                {"h5py_host_path": "/tmp/test.h5", "num_draws": 2, "max_concurrency": 1},
+            )
+
+        self.assertEqual(len(provider.calls), 8)
+        self.assertEqual(sorted(r["draw"] for r in result.predictions), [0, 0, 1, 1])
+        self.assertEqual(result.metrics["sub_step_accuracy_draw0"], 1.0)
+        self.assertEqual(result.metrics["sub_step_accuracy_draw1"], 0.5)
+        self.assertEqual(result.metrics["main_problem_accuracy_draw1"], 0.0)
+        self.assertEqual(result.metrics["sub_step_accuracy"], 0.75)
+        self.assertEqual(result.metrics["main_problem_accuracy"], 0.5)
+        self.assertEqual(result.metrics["num_problems"], 2.0)
+        self.assertEqual(result.metrics["num_sub_steps"], 4.0)
+        self.assertEqual(result.metrics["num_draws"], 2.0)
+
+    async def test_one_draw_reports_no_per_draw_metrics(self) -> None:
+        provider = FakeProvider(["```python\ndef f():\n    return 1\n```"] * 4)
+        result = await self.run_execute(provider)
+        self.assertEqual(result.metrics["sub_step_accuracy"], 1.0)
+        self.assertNotIn("num_draws", result.metrics)
+        self.assertFalse(any("_draw" in k for k in result.metrics))
+
+    async def test_records_finish_reason_and_tokens_and_cap_hit(self) -> None:
+        class MetadataProvider(FakeProvider):
+            async def agenerate(
+                self, requests: Any, sampling_params: SamplingParams | None = None
+            ) -> list[list[LMOutput]]:
+                self.calls.append((requests[0].messages[0]["content"], sampling_params))
+                reason = "length" if len(self.calls) == 1 else "stop"
+                metadata = {"finish_reason": reason, "completion_tokens": 7, "prompt_tokens": 3}
+                return [[LMOutput(text="```python\nx = 1\n```", metadata=metadata)]]
+
+        provider = MetadataProvider([])
+        result = await self.run_execute(provider, max_concurrency=1)
+
+        generations = [g for r in result.predictions for g in r["step_generations"].values()]
+        self.assertEqual(len(generations), 4)
+        self.assertEqual(
+            generations[0], {"finish_reason": "length", "completion_tokens": 7, "prompt_tokens": 3}
+        )
+        self.assertEqual(result.metrics["num_generations"], 4.0)
+        self.assertEqual(result.metrics["cap_hit_generations"], 1.0)
+        self.assertEqual(result.metrics["cap_hit_rate"], 0.25)
+        self.assertIn("generation_seconds", result.predictions[0])
+
+    async def test_failed_chain_counts_and_scores_zero(self) -> None:
+        class FailingProvider(FakeProvider):
+            async def agenerate(self, requests: Any, sampling_params: Any = None) -> Any:
+                raise RuntimeError("boom")
+
+        result = await self.run_execute(FailingProvider([]))
+        self.assertEqual(result.metrics["failed_chains"], 2.0)
+        self.assertEqual(result.metrics["sub_step_accuracy"], 0.0)
+        self.assertTrue(all(r["error"] == "boom" for r in result.predictions))
+
+    async def test_sampling_params_carry_top_p(self) -> None:
+        provider = FakeProvider([])
+        await self.run_execute(provider, temperature=1.0, top_p=0.95, max_tokens=32768)
+        params = provider.calls[0][1]
+        assert params is not None
+        self.assertEqual((params.temperature, params.top_p, params.max_tokens), (1.0, 0.95, 32768))
+
+    async def test_thinking_unset_works_without_chat_template_kwargs(self) -> None:
+        # An in-process provider such as SGLang has no chat_template_kwargs.
+        provider = FakeProvider([])
+        result = await self.run_execute(provider)
+        self.assertTrue(result.success)
+        self.assertFalse(hasattr(provider, "chat_template_kwargs"))
+
+    async def test_thinking_set_is_passed_to_the_template(self) -> None:
+        provider = FakeProvider([])
+        provider.chat_template_kwargs = {"other": 1}  # ty: ignore[unresolved-attribute]
+        await self.run_execute(provider, enable_thinking=True)
+        self.assertEqual(
+            provider.chat_template_kwargs,  # ty: ignore[unresolved-attribute]
+            {"other": 1, "enable_thinking": True},
+        )
+
+    async def test_thinking_set_without_chat_template_kwargs_raises(self) -> None:
+        with self.assertRaisesRegex(TypeError, "chat_template_kwargs"):
+            await self.run_execute(FakeProvider([]), enable_thinking=False)
+
+    async def test_chain_log_has_one_line_per_chain(self) -> None:
+        import json
+        import tempfile
+
+        provider = FakeProvider([])
+        problems = [_make_problem(problem_id="98", num_steps=2), _make_problem(problem_id="99")]
+        evaluator = scicode_eval.SciCodeExternalEval()
+
+        async def fake_verify(**kwargs: Any) -> list[bool]:
+            return [True] * len(kwargs["scorable_indices"])
+
+        with (
+            tempfile.TemporaryDirectory() as out,
+            mock.patch.object(scicode_loader, "load_problems", return_value=problems),
+            mock.patch.object(evaluator, "_verify", side_effect=fake_verify),
+        ):
+            await evaluator.execute(
+                provider, {"h5py_host_path": "/tmp/test.h5", "num_draws": 2}, output_dir=out
+            )
+            with open(f"{out}/scicode_chains.jsonl") as f:
+                lines = [json.loads(line) for line in f]
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(
+            {(r["draw"], r["problem_id"]) for r in lines},
+            {(0, "98"), (0, "99"), (1, "98"), (1, "99")},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 

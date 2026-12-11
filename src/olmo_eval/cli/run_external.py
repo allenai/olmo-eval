@@ -47,7 +47,7 @@ class ExternalRunConfig:
     "--provider",
     "-p",
     default="vllm_server",
-    type=click.Choice(["vllm", "vllm_server", "litellm"]),
+    type=click.Choice(["vllm", "vllm_server", "litellm", "sglang"]),
     help="Inference provider to use",
 )
 @click.option(
@@ -96,6 +96,13 @@ class ExternalRunConfig:
     "provider_kwargs",
     multiple=True,
     help="Provider kwargs (key=value, e.g., -K enable_chunked_prefill=true)",
+)
+@click.option(
+    "--override",
+    "-o",
+    "overrides",
+    multiple=True,
+    help="Provider override, applied last (e.g., -o provider.kwargs.mem_fraction_static=0.8)",
 )
 # Dashboard upload options
 @click.option(
@@ -146,6 +153,7 @@ def run_external(
     force_download_model: bool,
     eval_args: tuple[str, ...],
     provider_kwargs: tuple[str, ...],
+    overrides: tuple[str, ...],
     upload: bool | None,
     api_url: str | None,
     tags: tuple[str, ...],
@@ -215,6 +223,16 @@ def run_external(
     if force_download_model or force_download_override:
         provider_overrides["force_download"] = True
     provider_config = provider_config.with_overrides(**provider_overrides)
+
+    not_provider = [o for o in overrides if not o.split("=", 1)[0].strip().startswith("provider")]
+    if not_provider:
+        raise click.BadParameter(
+            f"takes provider overrides only, got {', '.join(not_provider)}",
+            param_hint="-o/--override",
+        )
+    from olmo_eval.cli.run.config import apply_provider_overrides
+
+    provider_config = apply_provider_overrides(provider_config, list(overrides))
 
     # Parse eval_args (supports both key=value and JSON dict format)
     try:

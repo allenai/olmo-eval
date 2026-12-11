@@ -331,7 +331,8 @@ class VLLMServerProvider(InferenceProvider):
     """
 
     supports_tools = True
-    #: Extra top-level chat request fields; a class default so instances built without __init__ work.
+    #: Extra top-level chat request fields; a class default so instances built without
+    #: __init__ work.
     _request_extra_body: dict[str, Any] | None = None
 
     def __init__(

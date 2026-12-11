@@ -192,9 +192,9 @@ class SGLangProvider(InferenceProvider):
         }
         logger.info("SGLang profile: %s", self.profile_report)
         self._add_bos_token = add_bos_token
-        # None keeps SGLang's default (special tokens dropped from the text). False keeps them, for a model whose
-        # reasoning tags are special tokens (Qwen4's <think> and </think>): without them the scorers cannot tell a
-        # trace from its answer.
+        # None keeps SGLang's default (special tokens dropped from the text). False keeps
+        # them, for a model whose reasoning tags are special tokens (Qwen4's <think> and
+        # </think>): without them the scorers cannot tell a trace from its answer.
         self._skip_special_tokens = skip_special_tokens
         self.prompt_format = prompt_format
         self.supports_images = enable_multimodal

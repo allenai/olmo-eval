@@ -382,7 +382,12 @@ def launch(
     from olmo_eval.cli.beaker.task_validator import TaskValidator
 
     ordered_args = reconstruct_ordered_args(sys.argv[1:])
-    raw_task_overrides, harness_overrides = process_ordered_args(ordered_args)
+    if external_evals and not task:
+        # External evals have no tasks or harness: every -o is a provider override.
+        raw_task_overrides: dict[str, list[str]] = {}
+        harness_overrides = [arg.value for arg in ordered_args if arg.flag == "o"]
+    else:
+        raw_task_overrides, harness_overrides = process_ordered_args(ordered_args)
 
     # Extract priority from task overrides (e.g., -o priority=urgent after -t)
     # This is done once here and the filtered overrides are used everywhere
@@ -493,6 +498,15 @@ def launch(
                 "For now, use separate commands for external evals and tasks."
             )
             raise SystemExit(1)
+        # External evals have no harness; only the model's provider takes overrides.
+        not_provider = [
+            o for o in harness_overrides if not o.split("=", 1)[0].strip().startswith("provider")
+        ]
+        if not_provider:
+            raise click.UsageError(
+                "With --external-eval, -o takes provider overrides only (provider.kind=..., "
+                f"provider.kwargs.x=...); got {', '.join(not_provider)}"
+            )
 
         # Parse eval_args and provider_kwargs with type coercion
         try:
@@ -531,6 +545,7 @@ def launch(
             user_env_vars=parsed_env_vars,
             eval_args=parsed_eval_args if parsed_eval_args else None,
             provider_kwargs=parsed_provider_kwargs if parsed_provider_kwargs else None,
+            provider_overrides=list(harness_overrides),
             uv_cache_dir=uv_cache_dir,
             weka_buckets=list(weka_buckets),
             preemptible=preemptible,
@@ -1131,6 +1146,7 @@ def _launch_external_evals(
     user_env_vars: dict[str, str] | None = None,
     eval_args: dict[str, str] | None = None,
     provider_kwargs: dict[str, str] | None = None,
+    provider_overrides: list[str] | None = None,
     uv_cache_dir: str | None = None,
     weka_buckets: list[str] | None = None,
     preemptible: bool | None = None,
@@ -1142,16 +1158,18 @@ def _launch_external_evals(
     """Launch external evaluation jobs on Beaker.
 
     This path mirrors the task-based launch flow but for external evaluations
-    that run in sandbox containers with subcontainer support.
+    that run in sandbox containers with subcontainer support. ``provider_overrides``
+    are ``provider.*`` dotlist overrides, applied to the model's provider in the job.
     """
     from olmo_eval.cli.beaker.config_loader import resolve_preemption
     from olmo_eval.cli.beaker.credentials import CredentialManager
-    from olmo_eval.cli.beaker.job_assembler import assemble_external_eval_job
-    from olmo_eval.common.configs import get_provider_config
-    from olmo_eval.common.constants.infrastructure import (
-        BEAKER_DEFAULT_WORKSPACE,
-        BEAKER_SANDBOX_IMAGE,
+    from olmo_eval.cli.beaker.job_assembler import (
+        assemble_external_eval_job,
+        default_beaker_image,
     )
+    from olmo_eval.cli.run.config import apply_provider_overrides
+    from olmo_eval.common.configs import get_provider_config
+    from olmo_eval.common.constants.infrastructure import BEAKER_DEFAULT_WORKSPACE
     from olmo_eval.evals.external import get_external_eval, is_external_eval_registered
     from olmo_eval.launch import BeakerLauncher, get_model_short_name, sanitize_beaker_name
 
@@ -1186,7 +1204,7 @@ def _launch_external_evals(
     effective_workspace = workspace or BEAKER_DEFAULT_WORKSPACE
     effective_priority = priority or "normal"
     effective_timeout = timeout or "24h"
-    effective_image = image or BEAKER_SANDBOX_IMAGE
+    provider_overrides = provider_overrides or []
     try:
         effective_preemptible, effective_min_runtime = resolve_preemption(preemptible, min_runtime)
     except ValueError as e:
@@ -1265,6 +1283,9 @@ def _launch_external_evals(
 
             provider_config = ProviderConfig(kind="vllm_server", model=model_spec)
             model_alias = None
+        provider_config = apply_provider_overrides(provider_config, provider_overrides)
+        provider_kind = str(provider_config.kind)
+        effective_image = image or default_beaker_image(provider_kind, sandbox=True)
 
         # Determine num_gpus: CLI --gpus takes precedence, then default to 1
         num_gpus = gpus if gpus is not None else 1
@@ -1320,7 +1341,8 @@ def _launch_external_evals(
             preemptible=effective_preemptible,
             min_runtime=effective_min_runtime,
             retries=retries,
-            provider_kind=str(provider_config.kind),
+            provider_kind=provider_kind,
+            provider_overrides=provider_overrides,
             base_url=provider_config.base_url,
             user_env_vars=user_env_vars,
             force_download_model=force_download_model,
