@@ -400,6 +400,32 @@ class TestExecute(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.metrics["sub_step_accuracy"], 0.0)
         self.assertTrue(all(r["error"] == "boom" for r in result.predictions))
 
+    async def test_verifier_failure_keeps_generations(self) -> None:
+        problems = [_make_problem(problem_id="99")]
+        evaluator = scicode_eval.SciCodeExternalEval()
+
+        async def broken_verify(**_kwargs: Any) -> list[bool]:
+            raise RuntimeError("sandbox did not start")
+
+        class MetadataProvider(FakeProvider):
+            async def agenerate(self, requests: Any, sampling_params: Any = None) -> Any:
+                return [[LMOutput(text="x", metadata={"finish_reason": "length"})]]
+
+        with (
+            mock.patch.object(scicode_loader, "load_problems", return_value=problems),
+            mock.patch.object(evaluator, "_verify", side_effect=broken_verify),
+        ):
+            result = await evaluator.execute(
+                MetadataProvider([]), {"h5py_host_path": "/tmp/test.h5"}
+            )
+
+        (chain,) = result.predictions
+        self.assertIn("sandbox did not start", chain["error"])
+        self.assertEqual(chain["passed"], 0)
+        self.assertEqual(len(chain["step_generations"]), 2)
+        self.assertEqual(result.metrics["cap_hit_rate"], 1.0)
+        self.assertEqual(result.metrics["failed_chains"], 1.0)
+
     async def test_sampling_params_carry_top_p(self) -> None:
         provider = FakeProvider([])
         await self.run_execute(provider, temperature=1.0, top_p=0.95, max_tokens=32768)

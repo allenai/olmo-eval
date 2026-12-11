@@ -43,7 +43,10 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_H5PY_HOST_PATH = ""
 DEFAULT_H5PY_CONTAINER_PATH = "/workspace/scicode_test_data.h5"
-AI2_H5PY_HOST_PATH = "/weka/oe-adapt-default/finbarrt/scicode/test_data.h5"
+AI2_H5PY_HOST_PATH = (
+    "/weka/oe-training-default/robertb/open-instruct/data/rl-dataset-qualification/"
+    "eval-assets/scicode-48b0272a88b1/test_data.h5"
+)
 
 _SANDBOX_LOCK_DIR = Path(__file__).parent / "sandbox"
 _SANDBOX_DEPS_CONTAINER_DIR = "/opt/scicode-deps"
@@ -279,17 +282,24 @@ class SciCodeExternalEval(ExternalEval):
         scorable_indices = [i for i in range(len(sub_steps)) if i not in hardcoded]
         total_scorable = len(scorable_indices)
         generation_seconds = time.time() - start
-        async with verify_semaphore or contextlib.nullcontext():
-            step_results = await self._verify(
-                problem=problem,
-                scorable_indices=scorable_indices,
-                code_by_step=step_codes | hardcoded,
-                sc_args=sc_args,
-                container_runtime=container_runtime,
-            )
+        # A verifier failure (the sandbox did not start) scores the chain zero but keeps
+        # its generations, so their finish reasons still count toward cap-hit.
+        error: str | None = None
+        try:
+            async with verify_semaphore or contextlib.nullcontext():
+                step_results = await self._verify(
+                    problem=problem,
+                    scorable_indices=scorable_indices,
+                    code_by_step=step_codes | hardcoded,
+                    sc_args=sc_args,
+                    container_runtime=container_runtime,
+                )
+        except Exception as e:
+            logger.error("SciCode problem %s: verification failed: %s", problem.problem_id, e)
+            step_results, error = [], f"verification failed: {e}"
 
         passed = sum(1 for r in step_results if r)
-        return {
+        result = {
             "problem_id": problem.problem_id,
             "problem_name": problem.problem_name,
             "step_results": step_results,
@@ -302,6 +312,9 @@ class SciCodeExternalEval(ExternalEval):
             "total": total_scorable,
             "all_passed": total_scorable > 0 and passed == total_scorable,
         }
+        if error is not None:
+            result["error"] = error
+        return result
 
     async def _verify(
         self,

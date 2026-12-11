@@ -33,6 +33,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _create_off_loop(config: ProviderConfig) -> Any:
+    """Create a provider in a worker thread with its own (not running) event loop."""
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    return config.create_provider()
+
+
 @dataclass
 class ExternalEvalRunner:
     """Runner for executing external black-box evaluations.
@@ -122,8 +129,12 @@ class ExternalEvalRunner:
             # Use the provider we already started
             provider = server_process
         else:
-            # Create provider from config with the base_url
-            provider = self.provider_config.with_overrides(base_url=base_url).create_provider()
+            # Create provider from config with the base_url, off this event loop: an
+            # in-process engine (SGLang) binds the loop current at creation and runs it on
+            # its own thread, which fails if that loop is this one, already running.
+            provider = await asyncio.to_thread(
+                _create_off_loop, self.provider_config.with_overrides(base_url=base_url)
+            )
 
         # Wrap with instrumentation if metrics enabled
         if self.metrics is not None and self.metrics.enabled:
