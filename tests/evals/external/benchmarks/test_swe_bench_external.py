@@ -851,9 +851,53 @@ class TestProgressAndResume(unittest.TestCase):
             ["owner__repo-0", "owner__repo-1", "owner__repo-2"],
         )
 
+    def test_resume_rejects_incompatible_runs_before_overwriting_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self._execute({}, tmp, [])
+            path = Path(tmp) / "swe_bench_verified_progress.jsonl"
+            original = path.read_bytes()
+            for model, overrides in [
+                ("other-model", {"oracle": False}),
+                ("other-model", {}),
+                ("test-model", {"oracle": False}),
+                ("test-model", {"revision": "other"}),
+                ("test-model", {"max_turns": 3}),
+                ("test-model", {"temperature": 0.0}),
+                ("test-model", {"eval_timeout": 30}),
+                ("test-model", {"image_source": "dataset"}),
+            ]:
+                with self.subTest(model=model, overrides=overrides):
+                    self.provider.model_name = model
+                    with (
+                        mock.patch.object(
+                            swe_eval.SWEBenchVerifiedExternalEval, "_run_instance"
+                        ) as run,
+                        self.assertRaisesRegex(ValueError, "Incompatible.*progress"),
+                    ):
+                        self._execute({"resume_from": str(path), **overrides}, tmp, [])
+                    run.assert_not_awaited()
+                    self.assertEqual(path.read_bytes(), original)
+
+    def test_resume_rejects_changed_instance_with_same_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self._execute({"dataset": "custom"}, tmp, [])
+            path = Path(tmp) / "swe_bench_verified_progress.jsonl"
+            self.instances[1] = dataclasses.replace(self.instances[1], base_commit="new")
+            with self.assertRaisesRegex(ValueError, "owner__repo-1"):
+                self._execute({"dataset": "custom", "resume_from": str(path)}, tmp, [])
+
+    def test_resume_rejects_legacy_record_even_after_compatible_records(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self._execute({}, tmp, [])
+            path = Path(tmp) / "swe_bench_verified_progress.jsonl"
+            legacy = swe_eval.InstanceResult("owner__repo-1", "owner/repo", "<15 min fix")
+            with path.open("a") as f:
+                f.write(json.dumps(legacy.to_record()) + "\n")
+            with self.assertRaisesRegex(ValueError, "Incompatible.*progress"):
+                self._execute({"resume_from": str(path)}, tmp, [])
+
     def test_resume_skips_finished_instances_and_keeps_their_results(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            earlier = Path(tmp) / "earlier.jsonl"
             done = swe_eval.InstanceResult(
                 instance_id="owner__repo-1",
                 repo="owner/repo",
@@ -862,12 +906,23 @@ class TestProgressAndResume(unittest.TestCase):
                 grade=swe_grader.GradeResult(resolved=False, patch_applied=True, tests_ran=True),
                 completion_reason="submitted",
             )
+            with mock.patch.object(
+                swe_eval.SWEBenchVerifiedExternalEval, "_run_instance", return_value=done
+            ):
+                self._execute({"instance_ids": [done.instance_id], "max_turns": "64"}, tmp, [])
+            earlier = Path(tmp) / "swe_bench_verified_progress.jsonl"
             # The truncated second line mimics a job killed mid-write.
-            earlier.write_text(json.dumps(done.to_record()) + '\n{"instance_id": "owner__re')
+            with earlier.open("a") as f:
+                f.write('{"instance_id": "owner__re')
             graded: list[str] = []
             out = Path(tmp) / "out"
-            result = self._execute({"resume_from": str(earlier)}, str(out), graded)
+            result = self._execute(
+                {"resume_from": str(earlier), "max_concurrency": 1}, str(out), graded
+            )
             progress = (out / "swe_bench_verified_progress.jsonl").read_text().splitlines()
+            # Carried-over records must remain resumable too.
+            again = self._execute({"resume_from": str(out / earlier.name)}, str(out), graded)
+            self.assertEqual(again.metrics, result.metrics)
 
         self.assertEqual(sorted(graded), ["owner__repo-0", "owner__repo-2"])
         self.assertEqual(result.metrics["num_instances"], 3.0)
@@ -875,8 +930,8 @@ class TestProgressAndResume(unittest.TestCase):
         self.assertEqual(len(progress), 3)
 
     def test_resume_reruns_instances_the_harness_failed(self) -> None:
-        def record(instance_id: str, error: str | None) -> str:
-            result = swe_eval.InstanceResult(
+        def record(instance_id: str, error: str) -> swe_eval.InstanceResult:
+            return swe_eval.InstanceResult(
                 instance_id=instance_id,
                 repo="owner/repo",
                 difficulty="<15 min fix",
@@ -884,16 +939,17 @@ class TestProgressAndResume(unittest.TestCase):
                 completion_reason="complete",
                 error=error,
             )
-            return json.dumps(result.to_record())
 
         with tempfile.TemporaryDirectory() as tmp:
-            earlier = Path(tmp) / "earlier.jsonl"
-            earlier.write_text(
-                record("owner__repo-0", "image_timeout: pull stalled")
-                + "\n"
-                + record("owner__repo-1", "model_error: invalid tool arguments")
-                + "\n"
-            )
+            earlier = Path(tmp) / "swe_bench_verified_progress.jsonl"
+            results = [
+                record("owner__repo-0", "image_timeout: pull stalled"),
+                record("owner__repo-1", "model_error: invalid tool arguments"),
+            ]
+            with mock.patch.object(
+                swe_eval.SWEBenchVerifiedExternalEval, "_run_instance", side_effect=results
+            ):
+                self._execute({"limit": 2, "image_timeout": 5}, tmp, [])
             graded: list[str] = []
             result = self._execute({"resume_from": str(earlier)}, str(Path(tmp) / "out"), graded)
 

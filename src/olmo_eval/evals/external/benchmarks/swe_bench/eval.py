@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from olmo_eval.common.types import LMRequest, RequestType, SamplingParams
+from olmo_eval.common.types import LMRequest, RequestType, SamplingParams, compute_task_hash
 from olmo_eval.common.types.trajectory import AgentTrajectory
 from olmo_eval.evals.external.args import as_bool, as_list, as_optional_int
 from olmo_eval.evals.external.base import ExternalEval
@@ -29,6 +29,7 @@ from olmo_eval.harness.sandbox.config import (
     SandboxConfig,
     SandboxMode,
 )
+from olmo_eval.inference.metrics import InstrumentedProvider
 
 from .grader import (
     TESTBED_DIR,
@@ -238,6 +239,32 @@ class SWEBenchArgs:
             temperature=self.temperature, top_p=self.top_p, max_tokens=self.max_tokens
         )
 
+    def progress_config(
+        self, provider: InferenceProvider, container_runtime: str, swebench_version: str | None
+    ) -> dict[str, Any]:
+        """Identify a single attempt independently of selection, scheduling and error policy."""
+        config = asdict(self)
+        for key in (
+            "instance_ids",
+            "repos",
+            "difficulties",
+            "limit",
+            "resume_from",
+            "max_concurrency",
+            "cleanup_images",
+            "image_timeout",
+            "max_error_rate",
+        ):
+            del config[key]
+        base = provider.base_provider if isinstance(provider, InstrumentedProvider) else provider
+        return {
+            "model_name": base.model_name,
+            "provider": type(base).__name__,
+            "swebench_version": swebench_version,
+            "container_runtime": container_runtime if self.sandbox_mode == "docker" else None,
+            **config,
+        }
+
 
 @dataclass
 class InstanceResult:
@@ -295,20 +322,42 @@ class InstanceResult:
         )
 
 
-def load_progress(path: str | Path) -> dict[str, InstanceResult]:
-    """Read finished instances from a progress file, keyed by instance ID.
+def load_progress(
+    path: str | Path, config: dict[str, Any], instances: list[SWEBenchInstance]
+) -> dict[str, InstanceResult]:
+    """Read compatible results for the selected instances before opening any output.
 
     A truncated last line, as left by a job that was killed mid-write, is skipped.
     """
+    selected = {inst.instance_id: inst for inst in instances}
     finished: dict[str, InstanceResult] = {}
     for line in Path(path).read_text().splitlines():
         if not line.strip():
             continue
         try:
-            result = InstanceResult.from_record(json.loads(line))
+            record = json.loads(line)
+            result = InstanceResult.from_record(record)
         except (json.JSONDecodeError, KeyError, TypeError):
             logger.warning(f"Skipping unreadable progress record in {path}")
             continue
+        saved = record.get("run_config")
+        if not isinstance(saved, dict):
+            raise ValueError(
+                f"Incompatible progress in {path}: missing run configuration. Start a new run."
+            )
+        if saved != config:
+            changed = saved.keys() ^ config.keys()
+            changed.update(k for k in saved.keys() & config.keys() if saved[k] != config[k])
+            raise ValueError(
+                f"Incompatible progress in {path}: different {', '.join(sorted(changed))}"
+            )
+        instance = selected.get(result.instance_id)
+        if instance is None:
+            continue
+        if record.get("instance_hash") != compute_task_hash(asdict(instance)):
+            raise ValueError(
+                f"Incompatible progress in {path}: changed instance {result.instance_id}"
+            )
         finished[result.instance_id] = result
     return finished
 
@@ -522,15 +571,25 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
                 start_time,
             )
 
+        swebench_version = _swebench_version()
+        config = swe_args.progress_config(provider, container_runtime, swebench_version)
         previous: dict[str, InstanceResult] = {}
         if swe_args.resume_from:
             # Instances the harness failed measured nothing, so they run again.
             previous = {
                 instance_id: result
-                for instance_id, result in load_progress(swe_args.resume_from).items()
+                for instance_id, result in load_progress(
+                    swe_args.resume_from, config, instances
+                ).items()
                 if not result.harness_failed
             }
             logger.info(f"Resuming: {len(previous)} instances already finished")
+
+        def progress_line(instance: SWEBenchInstance, result: InstanceResult) -> str:
+            record = result.to_record()
+            record["run_config"] = config
+            record["instance_hash"] = compute_task_hash(asdict(instance))
+            return json.dumps(record) + "\n"
 
         progress_path = Path(output_dir) / f"{self.name}_progress.jsonl" if output_dir else None
         if progress_path is not None:
@@ -539,7 +598,7 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
             with open(progress_path, "w") as f:
                 for inst in instances:
                     if inst.instance_id in previous:
-                        f.write(json.dumps(previous[inst.instance_id].to_record()) + "\n")
+                        f.write(progress_line(inst, previous[inst.instance_id]))
 
         semaphore = asyncio.Semaphore(swe_args.max_concurrency)
 
@@ -551,7 +610,7 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
             # Recorded as each instance finishes, so a killed job keeps its finished work.
             if progress_path is not None:
                 with open(progress_path, "a") as f:
-                    f.write(json.dumps(result.to_record()) + "\n")
+                    f.write(progress_line(instance, result))
             return result
 
         results = await asyncio.gather(*[run(inst) for inst in instances])
@@ -565,7 +624,7 @@ class SWEBenchVerifiedExternalEval(ExternalEval):
             metrics=metrics,
             metadata={
                 "model_name": provider.model_name,
-                "swebench_version": _swebench_version(),
+                "swebench_version": swebench_version,
                 "num_tasks": len(results),
                 **asdict(swe_args),
             },
