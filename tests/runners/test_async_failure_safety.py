@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import queue
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -14,7 +15,7 @@ from olmo_eval.common.types import Instance, LMOutput, LMRequest, RequestType
 from olmo_eval.inference.errors import REQUEST_ERROR_KEY, TerminalProviderError
 from olmo_eval.runners.asynq.batching import BatchConfig, StreamingStrategy
 from olmo_eval.runners.asynq.monitoring import check_workers_alive
-from olmo_eval.runners.asynq.processing import process_batch, process_chat_request
+from olmo_eval.runners.asynq.processing import process_batch, process_chat_request, process_items
 from olmo_eval.runners.asynq.results import (
     _build_pending_instance_keys,
     _consume_pending_instance,
@@ -130,11 +131,81 @@ def test_request_trace_failure_does_not_kill_other_requests():
     assert len(harness.provider.agenerate.call_args.args[0]) == 1
 
 
-def test_terminal_request_trace_failure_still_propagates():
+def _chat_item(idx: int) -> QueueItem:
+    item = _queue_item(idx)
+    item.request = LMRequest(
+        request_type=RequestType.CHAT,
+        messages=({"role": "user", "content": item.instance.question},),
+    )
+    return item
+
+
+@pytest.mark.parametrize("stage", ["config", "trace"])
+def test_chat_preparation_failure_still_returns_one_result_per_item(stage: str) -> None:
+    bad, good = _chat_item(0), _chat_item(1)
+    bad.attempt = 2
+    prepared = replace(bad.request, system_prompt="configured")
+
+    def configure(request: LMRequest) -> LMRequest:
+        if request is not bad.request:
+            return request
+        if stage == "config":
+            raise ValueError("bad config")
+        return prepared
+
+    def describe(request, sampling_params):
+        if request is prepared:
+            raise ValueError("bad trace")
+        return {"provider": "mock"}
+
+    harness = SimpleNamespace(
+        config=SimpleNamespace(scaffold="agent"),
+        provider=SimpleNamespace(describe_request=describe),
+        _apply_config=configure,
+        run=AsyncMock(
+            return_value=SimpleNamespace(
+                final_output=LMOutput(text="ok"), trajectory=None, error=None
+            )
+        ),
+        flush_metrics=Mock(),
+    )
+    result_queue = queue.Queue()
+    asyncio.run(process_items([bad, good], harness, result_queue, show_progress=False))
+
+    assert result_queue.qsize() == 2
+    results = {r.instance_idx: r for r in (result_queue.get_nowait() for _ in range(2))}
+    failed = results[bad.instance_idx]
+    assert f"bad {stage}" in failed.error
+    assert failed.request == (bad.request if stage == "config" else prepared)
+    assert failed.attempt == 2 and failed.request_caused
+    assert failed.outputs == [] and failed.request_trace is None
+    assert failed.sent_at is None and failed.attributed_seconds == 0.0
+    assert results[good.instance_idx].outputs[0].text == "ok"
+    assert results[good.instance_idx].request_trace == {"provider": "mock"}
+    harness.run.assert_awaited_once()
+    assert harness.run.await_args.args[0] == good.request
+
+
+def test_chat_runtime_failure_is_still_retryable() -> None:
+    harness = _harness(RuntimeError("connection lost"))
+    result_queue = queue.Queue()
+    asyncio.run(process_chat_request(_chat_item(0), harness, result_queue))
+
+    failed = result_queue.get_nowait()
+    assert "connection lost" in failed.error
+    assert failed.sent_at is not None and not failed.request_caused
+
+
+@pytest.mark.parametrize("chat", [False, True])
+def test_terminal_request_trace_failure_still_propagates(chat: bool) -> None:
     harness = _harness(ValueError("unused"))
+    harness.config = SimpleNamespace(scaffold="agent")
     harness.provider.describe_request.side_effect = _engine_dead_error()
-    with pytest.raises(TerminalProviderError):
-        asyncio.run(process_batch([_queue_item(0)], harness, queue.Queue()))
+    item = _chat_item(0) if chat else _queue_item(0)
+    result_queue = queue.Queue()
+    with pytest.raises(TerminalProviderError, match="EngineDeadError"):
+        asyncio.run(process_items([item], harness, result_queue, show_progress=False))
+    assert result_queue.empty()
 
 
 def test_streaming_strategy_propagates_fast_failure(
