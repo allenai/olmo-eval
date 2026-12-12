@@ -381,3 +381,93 @@ async def test_a_call_with_malformed_arguments_is_recorded_as_text_and_the_rollo
     assistant = [m for m in history if m["role"] == "assistant"]
     assert assistant and "tool_calls" not in assistant[0]
     assert "mkdir({dir_name: temp" in assistant[0]["content"]
+
+
+@pytest.mark.anyio
+async def test_usage_and_cap_hit_are_aggregated_across_all_calls() -> None:
+    from olmo_eval.common.types import Instance, Response
+    from olmo_eval.runners.common.usage import request_token_usage
+    from olmo_eval.runners.processing.generation_counts import count_generations
+
+    provider = ScriptedProvider(
+        [
+            LMOutput(
+                "",
+                tool_calls=[ToolCall.create("call_1", "ls", {})],
+                metadata={
+                    "finish_reason": "length",
+                    "prompt_tokens": 100,
+                    "completion_tokens": 16384,
+                },
+            ),
+            LMOutput(
+                "Done.",
+                metadata={
+                    "finish_reason": "stop",
+                    "prompt_tokens": 16500,
+                    "completion_tokens": 10,
+                },
+            ),
+        ]
+    )
+
+    request = request_for([[{"role": "user", "content": "List."}]], call_source="tool_calls")
+    result = await run(provider, request)
+    output = result.final_output
+
+    assert request_token_usage([output.metadata], loglikelihood=False) == (16600, 16394)
+    response = Response(Instance(question="List."), request, [output])
+    assert count_generations([response])["cap_hit"] == 1
+
+
+@pytest.mark.anyio
+async def test_missing_usage_on_an_earlier_call_keeps_totals_unknown() -> None:
+    from olmo_eval.runners.common.usage import request_token_usage
+
+    provider = ScriptedProvider(
+        [
+            LMOutput(text="[ls()]", metadata={"finish_reason": "stop"}),
+            LMOutput(
+                text="Done.",
+                metadata={
+                    "finish_reason": "stop",
+                    "prompt_tokens": 250,
+                    "completion_tokens": 12,
+                },
+            ),
+        ]
+    )
+
+    result = await run(provider, request_for([[{"role": "user", "content": "List."}]]))
+
+    assert request_token_usage([result.final_output.metadata], loglikelihood=False) == (None, None)
+
+
+@pytest.mark.anyio
+async def test_context_overflow_marks_finish_reason_length() -> None:
+    from olmo_eval.common.types import Instance, Response
+    from olmo_eval.runners.common.usage import request_token_usage
+    from olmo_eval.runners.processing.generation_counts import count_generations
+
+    provider = ScriptedProvider(
+        [
+            LMOutput(
+                text="[mkdir(dir_name='temp')]",
+                metadata={"finish_reason": "stop", "prompt_tokens": 80, "completion_tokens": 15},
+            ),
+            OVERFLOW,
+        ]
+    )
+    request = request_for(
+        [
+            [{"role": "user", "content": "Make temp."}],
+            [{"role": "user", "content": "Now list it."}],
+        ]
+    )
+
+    result = await run(provider, request)
+    output = result.final_output
+
+    assert request_token_usage([output.metadata], loglikelihood=False) == (80, 15)
+    response = Response(Instance(question="Make temp."), request, [output])
+    assert count_generations([response])["cap_hit"] == 1
