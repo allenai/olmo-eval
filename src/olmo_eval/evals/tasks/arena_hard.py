@@ -70,6 +70,11 @@ Metrics:
 - ``win_rate_<subcategory>``: the plain win rate on the coding and math prompts.
 - ``truncation_rate``: share of prompts whose response hit the generation token
   limit; lower is better. The judge still sees whatever visible text they contain.
+- ``emoji_incidence`` (opt-in variant): share of nonempty, non-truncated final
+  answers containing at least one fully or minimally qualified Unicode emoji.
+  Each completed sample is counted once. This describes emoji use without judging
+  whether it suits the prompt.
+  Run ``arena_hard_v2:v2:emoji_incidence`` to report it for both categories.
 
 Each output's verdicts, battle outcomes, and style features are kept in its
 ``judge_result``, so the metrics can be recomputed from saved predictions.
@@ -88,8 +93,10 @@ from dataclasses import asdict, dataclass, replace
 from functools import cache, cached_property
 from typing import Any, ClassVar
 
+import emoji
 import tiktoken
 
+from olmo_eval.common.metrics import Metric
 from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.scorers.llm_judge import Judge
 from olmo_eval.common.types import (
@@ -108,6 +115,7 @@ from olmo_eval.evals.tasks.common.judge import (
     JudgedTask,
     JudgeScorer,
     TruncationRateMetric,
+    is_truncated,
 )
 
 ARENA_HARD_REPO = "lmarena-ai/arena-hard-auto"
@@ -349,6 +357,48 @@ class ArenaHardScorer(JudgeScorer):
     """Serves the win rate the Arena-Hard judge stored for each output."""
 
     name: str = ARENA_HARD_SCORER_NAME
+
+
+_QUALIFIED_EMOJI_STATUSES = {emoji.STATUS["fully_qualified"], emoji.STATUS["minimally_qualified"]}
+
+
+@dataclass(frozen=True)
+class ArenaHardEmojiIncidenceMetric(Metric):
+    """Measure Unicode emoji presence in completed, extracted answers."""
+
+    name: str = "emoji_incidence"
+    scorer: type[Scorer] | Scorer = ArenaHardScorer
+    omit_when_undefined: ClassVar[bool] = True
+
+    def _sample_flags(self, response: Response) -> Iterator[bool]:
+        for output in response.outputs:
+            answer = output.extracted_answer
+            if not isinstance(answer, str) or not answer.strip() or is_truncated(output):
+                continue
+            yield any(
+                isinstance(match, emoji.EmojiMatch)
+                and match.data is not None
+                and match.data["status"] in _QUALIFIED_EMOJI_STATUSES
+                and not answer.startswith("\ufe0e", match.end)
+                for _, match in emoji.analyze(answer, join_emoji=False)
+            )
+
+    def compute_instance(self, response: Response) -> float | None:
+        flags = list(self._sample_flags(response))
+        return sum(flags) / len(flags) if flags else None
+
+    def compute(self, responses: Sequence[Response]) -> float:
+        flags = [flag for response in responses for flag in self._sample_flags(response)]
+        return sum(flags) / len(flags) if flags else math.nan
+
+    def supports_scorer_fallback(self) -> bool:
+        return False
+
+    def higher_is_better(self) -> bool:
+        return False
+
+    def display_format(self) -> str:
+        return "percentage"
 
 
 #: Battles of a prompt the model gave no output for: decisive losses in both games.
@@ -612,10 +662,18 @@ class ArenaHardV2CreativeWriting(_ArenaHardV2):
     primary_metric = CREATIVE_WRITING_WIN_RATE
 
 
-for _arena_task in ("arena_hard_v2:hard_prompt", "arena_hard_v2:creative_writing"):
+for _arena_task, _task_type in (
+    ("arena_hard_v2:hard_prompt", ArenaHardV2HardPrompt),
+    ("arena_hard_v2:creative_writing", ArenaHardV2CreativeWriting),
+):
     register_variant(
         _arena_task,
         "v2",
         strip_unclosed_thinking=True,
         thinking_prefilled="auto",
+    )
+    register_variant(
+        _arena_task,
+        "emoji_incidence",
+        metrics=(*_task_type.metrics, ArenaHardEmojiIncidenceMetric()),
     )
