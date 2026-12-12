@@ -229,6 +229,62 @@ class TestVLLMServerProviderLogprobs:
         return resp
 
     @pytest.mark.anyio
+    async def test_mixed_completion_fails_before_counting_or_generation(self):
+        from olmo_eval.common.types import ContextFit
+        from olmo_eval.harness.config import HarnessConfig
+        from olmo_eval.harness.harness import Harness, apply_harness_config
+        from olmo_eval.inference.errors import request_error
+        from olmo_eval.inference.metrics import InstrumentedProvider
+
+        provider = self._make_provider(max_retries=0)
+        harness = Harness(HarnessConfig(name="fixture", system_prompt="Answer with the key only."))
+        instrumented = InstrumentedProvider(provider)
+        harness._provider = instrumented
+        request = LMRequest(
+            RequestType.COMPLETION,
+            prompt="Haystack. What is the key?",
+            context_fit=ContextFit(text="Haystack.", max_prompt_tokens=100),
+        )
+        client = MagicMock()
+        client.chat.completions.create = AsyncMock(return_value=self._make_chat_response())
+        client.completions.create = AsyncMock(return_value=self._make_completion_response())
+        with (
+            patch.object(provider, "_get_or_create_client", return_value=client),
+            patch.object(provider, "_count_tokens", AsyncMock(return_value=10)) as count,
+            patch.object(provider, "get_tokenizer") as tokenizer,
+        ):
+            (outputs,) = await harness.agenerate([request])
+            assert "COMPLETION" in (request_error(outputs) or "")
+            count.assert_not_awaited()
+            tokenizer.return_value.encode.assert_not_called()
+            assert instrumented.get_metrics()[0].prompt_tokens == 0
+            client.chat.completions.create.assert_not_awaited()
+            client.completions.create.assert_not_awaited()
+            with pytest.raises(ValueError, match="COMPLETION"):
+                provider.describe_request(apply_harness_config(harness.config, request))
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("instruction", [None, "explicit", "different default"])
+    async def test_messages_only_completion_preserves_system_precedence(self, instruction):
+        from olmo_eval.harness.config import HarnessConfig
+        from olmo_eval.harness.harness import Harness
+
+        messages = ({"role": "system", "content": "explicit"},)
+        request = LMRequest(RequestType.COMPLETION, messages=messages)
+        harness = Harness(HarnessConfig(name="fixture", system_prompt=instruction))
+        provider = self._make_provider()
+        harness._provider = provider
+        client = MagicMock()
+        client.chat.completions.create = AsyncMock(return_value=self._make_chat_response())
+        client.completions.create = AsyncMock()
+        with patch.object(provider, "_get_or_create_client", return_value=client):
+            (outputs,) = await harness.agenerate([request])
+        assert outputs[0].text == "test reply"
+        assert client.chat.completions.create.await_count == 1
+        assert client.chat.completions.create.await_args.kwargs["messages"] == list(messages)
+        client.completions.create.assert_not_awaited()
+
+    @pytest.mark.anyio
     async def test_generate_completion_sets_add_special_tokens_false(self, provider):
         """Completion payloads should disable server-side special token insertion."""
         client = MagicMock()

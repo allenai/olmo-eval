@@ -6,6 +6,9 @@ import logging
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
+from olmo_eval.common.types import RequestType
+from olmo_eval.inference.errors import RequestNotSentError
+
 if TYPE_CHECKING:
     from olmo_eval.common.types import LMRequest
 
@@ -64,6 +67,26 @@ def think_closed(
     if token_ids is None:
         return None
     return close_token_id in token_ids
+
+
+def check_raw_completion_system_prompt(request: LMRequest) -> None:
+    """Reject a raw prompt and system instruction on a route that cannot send both."""
+    if (
+        request.request_type != RequestType.COMPLETION
+        or not request.prompt
+        or not request.system_prompt
+    ):
+        return
+    # apply_harness_config prepends this single turn to a raw task's empty history.
+    # An existing conversation has its own established rendering and precedence.
+    messages = request.messages
+    if not messages or (
+        len(messages) == 1 and messages[0] == {"role": "system", "content": request.system_prompt}
+    ):
+        raise RequestNotSentError(
+            "Raw COMPLETION cannot send both the prompt and the system instruction on this route. "
+            "Remove the system prompt or select a chat-formatted task."
+        )
 
 
 def chat_messages_for_request(request: LMRequest) -> tuple[dict, ...]:

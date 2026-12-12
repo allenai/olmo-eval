@@ -47,6 +47,21 @@ def classify_terminal_provider_error(exc: BaseException) -> TerminalProviderErro
 REQUEST_ERROR_KEY = "request_error"
 
 
+#: A provider rejected the input before inference or tokenization.
+REQUEST_NOT_SENT_KEY = "request_not_sent"
+
+
+class RequestNotSentError(ValueError):
+    """An input error known to have consumed no model tokens."""
+
+    def as_output(self) -> LMOutput:
+        from olmo_eval.common.types import LMOutput
+
+        return LMOutput(
+            text="", metadata={REQUEST_ERROR_KEY: str(self), REQUEST_NOT_SENT_KEY: True}
+        )
+
+
 def request_error(outputs: Sequence[LMOutput]) -> str | None:
     """The failure a provider recorded for a request it could not serve, if any."""
     if outputs and all(REQUEST_ERROR_KEY in (output.metadata or {}) for output in outputs):
@@ -102,6 +117,8 @@ def first_output(outputs: Sequence[LMOutput]) -> LMOutput:
 __all__ = [
     "CONTEXT_OVERFLOW_KEY",
     "REQUEST_ERROR_KEY",
+    "REQUEST_NOT_SENT_KEY",
+    "RequestNotSentError",
     "TerminalProviderError",
     "classify_terminal_provider_error",
     "first_output",

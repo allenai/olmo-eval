@@ -27,11 +27,12 @@ from olmo_eval.common.types import (
     SamplingParams,
 )
 from olmo_eval.inference.base import InferenceProvider
-from olmo_eval.inference.errors import CONTEXT_OVERFLOW_KEY, REQUEST_ERROR_KEY
+from olmo_eval.inference.errors import CONTEXT_OVERFLOW_KEY, REQUEST_ERROR_KEY, RequestNotSentError
 from olmo_eval.inference.hf_cache import refresh_hf_cache
 from olmo_eval.inference.providers.sglang_profiles import prepare_profile
 from olmo_eval.inference.request_utils import (
     chat_messages_for_request,
+    check_raw_completion_system_prompt,
     prompt_opens_think,
     think_close_token_id,
     think_closed,
@@ -303,6 +304,9 @@ class SGLangProvider(InferenceProvider):
             raise NotImplementedError("SGLangProvider supports text and chat generation only")
         if request.images and not self.supports_images:
             raise NotImplementedError("Image requests require enable_multimodal=True")
+        # Multimodal rendering can append the raw question to an explicit system turn.
+        if not self.supports_images or not request.messages:
+            check_raw_completion_system_prompt(request)
         if request.request_type == RequestType.CHAT and not request.messages:
             raise ValueError("CHAT requests require messages")
 
@@ -504,7 +508,9 @@ class SGLangProvider(InferenceProvider):
             except (ValueError, TypeError, OSError, TemplateError, NotImplementedError) as error:
                 first_error = first_error or error
                 grouped[index] = [
-                    LMOutput(text="", metadata={REQUEST_ERROR_KEY: str(error)})
+                    error.as_output()
+                    if isinstance(error, RequestNotSentError)
+                    else LMOutput(text="", metadata={REQUEST_ERROR_KEY: str(error)})
                     for _ in range(params.num_samples)
                 ]
             else:

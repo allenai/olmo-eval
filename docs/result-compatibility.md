@@ -16,6 +16,19 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Comparability**: which earlier results remain comparable and what replaces the old
   behavior, if anything.
 
+## 2026-12-12 — Raw completions with a harness system prompt (#613)
+
+Running a raw task such as `ruler_plus_niah_s_1__65536` with a harness system
+prompt previously sent only the system turn to vLLM server and only the raw
+question to text-only inline SGLang. Both now report a failed instance before
+inference. Earlier scores for that combination measured incomplete inputs.
+The SGLang multimodal renderers can carry the injected system turn and the
+raw prompt together. RULER+ chat variants explicitly measure chat formatting.
+
+Task hashes stay the same. Identify affected results by source revision and
+harness configuration. Use `--fresh` if either run's source revision is unknown
+and resume could reuse an affected prediction.
+
 ## 2026-12-07: vLLM server runs stream with 256 requests in flight by default (#629)
 
 - **Affected**: every task run on a `vllm_server` the run starts itself, under the
