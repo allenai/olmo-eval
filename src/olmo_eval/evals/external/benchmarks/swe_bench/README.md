@@ -43,8 +43,16 @@ of turns, time or context, and a reply that breaks the tool-call protocol
 
 Each finished instance is appended to `swe_bench_verified_progress.jsonl` in the
 output directory, so a job that is killed or preempted keeps its finished work.
-Pass that file as `resume_from` to a new run to skip the instances it already
-covers; instances the harness failed are run again.
+Pass that file as `resume_from` to skip completed instances. The harness retries
+infrastructure failures and ignores an incomplete last line. You can change the
+instance selection, concurrency, image pull timeout, image cleanup and error budget.
+
+Each record includes the provider type, model name, oracle mode, dataset and
+revision, generation and grading settings, and a hash of the dataset row.
+An incompatible record or a file from before these checks stops the run before
+it rewrites progress. Start fresh without `resume_from` in a new directory.
+Use a stable model name and image tag. The check cannot detect weights or
+images replaced in place under the same name.
 
 Other arguments include `limit`, `repos`, `max_turns`, `command_timeout`,
 `agent_timeout`, `image_timeout`, `eval_timeout`, `include_hints`, and the
