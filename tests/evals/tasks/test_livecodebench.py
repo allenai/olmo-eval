@@ -28,6 +28,7 @@ from olmo_eval.evals.tasks.livecodebench import (
     VERDICT_PREFIX,
     LiveCodeBenchScorer,
     _open_test_case_rows,
+    _stage_problem,
 )
 
 STDIN_DOC = {
@@ -681,6 +682,25 @@ def test_process_doc_accepts_uri_data_source():
     task = get_task("livecodebench", {"data_source": "hf://livecodebench/code_generation_lite"})
     instance = task.process_doc(STDIN_DOC)
     assert instance.metadata["test_revision"] == task.config.get_data_source().revision
+    assert instance.metadata["test_files"] == RELEASE_V3_FILES
+
+
+@pytest.mark.parametrize(
+    ("files", "expected"),
+    [
+        ("test3.jsonl", ("test3.jsonl",)),
+        (("test3.jsonl", "test.jsonl"), ("test3.jsonl", "test.jsonl")),
+    ],
+)
+def test_grader_preserves_configured_file_order(files, expected):
+    source = DataSource(path="hf://org/lcb-mirror", revision="rev", data_files=files, split="train")
+    instance = get_task("livecodebench", {"data_source": source}).process_doc(STDIN_DOC)
+
+    with mock.patch(
+        "olmo_eval.evals.tasks.livecodebench._test_case_rows", return_value=[STDIN_DOC]
+    ) as rows:
+        _stage_problem(instance.metadata, timeout=6)
+    rows.assert_called_once_with("org/lcb-mirror", expected, "rev")
 
 
 def test_grader_reads_tests_from_the_configured_repository():
