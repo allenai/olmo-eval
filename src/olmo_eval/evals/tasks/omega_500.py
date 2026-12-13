@@ -11,13 +11,17 @@ requested format and a flex metric that accepts them.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import cache
+from importlib import import_module
+from types import ModuleType
 from typing import Any
 
 from olmo_eval.common.formatters import ChatFormatter
 from olmo_eval.common.metrics import AccuracyMetric
-from olmo_eval.common.scorers.base import Scorer
+from olmo_eval.common.scorers.base import ProcessScorer, Scorer
 from olmo_eval.common.types import (
     Instance,
     LMOutput,
@@ -26,8 +30,13 @@ from olmo_eval.common.types import (
     Split,
 )
 from olmo_eval.data import DataSource
-from olmo_eval.evals.extract import ExtractedAnswer, extract_answer_with_format
-from olmo_eval.evals.tasks.common import Task, register
+from olmo_eval.evals.extract import (
+    ExtractedAnswer,
+    extract_answer_with_format,
+    extract_think_answer,
+    trace_state,
+)
+from olmo_eval.evals.tasks.common import Task, register, register_variant
 
 #: The AllenAI snapshot, which corrects some of the original questions and answers.
 OMEGA_500_REVISION = "113a7eb896b8c1f7d781eb5f00713972074bae42"
@@ -151,6 +160,46 @@ class OmegaRepairedExactMatchScorer(OmegaExactMatchScorer):
         return _extract_repaired(text)
 
 
+@cache
+def _load_miles_math_verifier() -> ModuleType:
+    try:
+        return import_module("open_instruct.miles.rewards.math_verifier")
+    except ImportError as exc:
+        raise RuntimeError(
+            "OMEGA's miles_math_verifier variant requires Open Instruct and its math verifier "
+            "dependencies in the scoring environment. Install the training run's Open Instruct "
+            "revision, or use the standard OMEGA task."
+        ) from exc
+
+
+@dataclass(frozen=True, slots=True)
+class OmegaMilesMathVerifierScorer(ProcessScorer):
+    """Grade completed final answers with the Open Instruct MILES verifier."""
+
+    name: str = "miles_math_verifier"
+
+    def warmup(self) -> None:
+        _load_miles_math_verifier()
+
+    def process_score(self, instance: Instance, output: LMOutput) -> float:
+        metadata = output.metadata or {}
+        if metadata.get("finish_reason") == "length" or metadata.get("unclosed_thinking"):
+            return 0.0
+        raw = metadata.get("original_text", output.text or "")
+        if trace_state(raw, metadata) != "closed":
+            return 0.0
+        final_answer = extract_think_answer(raw)
+        if not final_answer or not final_answer.strip() or instance.gold_answer is None:
+            return 0.0
+        verifier = _load_miles_math_verifier()
+        return float(verifier.score(final_answer, str(instance.gold_answer), Counter()))
+
+
+MILES_MATH_VERIFIER_METRIC = AccuracyMetric(
+    name="miles_math_verifier", scorer=OmegaMilesMathVerifierScorer()
+)
+
+
 _STRICT = OmegaExactMatchScorer()
 _FLEX = OmegaExactMatchScorer(flex=True)
 _REPAIRED_STRICT = OmegaRepairedExactMatchScorer()
@@ -227,3 +276,13 @@ class Omega500HillClimb(Omega500):
         assert instance is not None
         instance.metadata["id"] = doc["id"]
         return instance
+
+
+register_variant(
+    "omega_500", "miles_math_verifier", metrics=(*Omega500.metrics, MILES_MATH_VERIFIER_METRIC)
+)
+register_variant(
+    "omega_500:hillclimb",
+    "miles_math_verifier",
+    metrics=(*Omega500HillClimb.metrics, MILES_MATH_VERIFIER_METRIC),
+)

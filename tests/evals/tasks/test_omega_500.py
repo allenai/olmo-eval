@@ -230,3 +230,49 @@ def test_unboxed_fast_path_matches_full_cascade(monkeypatch, extract_name, answe
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("spec", ["omega_500", "omega_500:hillclimb", "omega_500_out"])
+def test_miles_math_verifier_is_opt_in(spec: str) -> None:
+    standard = get_task(spec).config
+    opted_in = get_task(f"{spec}:miles_math_verifier").config
+    assert opted_in == dataclasses.replace(
+        standard, metrics=(*standard.metrics, omega_500.MILES_MATH_VERIFIER_METRIC)
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "metadata", "answer"),
+    [
+        (
+            r"Therefore, the final answer is \boxed{\frac{1}{2}}.",
+            {},
+            r"Therefore, the final answer is \boxed{\frac{1}{2}}.",
+        ),
+        (r"Work \boxed{1}.</think>\boxed{\frac{1}{2}}", {}, r"\boxed{\frac{1}{2}}"),
+        (r"\boxed{\frac{1}{2}}", {"finish_reason": "length"}, None),
+        (r"<think>\boxed{\frac{1}{2}}", {}, None),
+        (r"\boxed{\frac{1}{2}}", {"prompt_opens_think": True, "think_closed": False}, None),
+        (r"\boxed{\frac{1}{2}}", {"prompt_opens_think": True}, None),
+        ("", {}, None),
+    ],
+)
+def test_miles_math_verifier_grades_only_completed_final_answer(text, metadata, answer) -> None:
+    scorer = omega_500.OmegaMilesMathVerifierScorer()
+    with mock.patch.object(omega_500, "_load_miles_math_verifier") as load:
+        load.return_value.score.return_value = 1.0
+        score = scorer.process_score(_make_instance("0.5"), LMOutput(text=text, metadata=metadata))
+        if answer is None:
+            assert score == 0.0
+            load.assert_not_called()
+        else:
+            assert score == 1.0
+            load.return_value.score.assert_called_once_with(answer, "0.5", {})
+
+
+def test_miles_math_verifier_missing_dependency_is_explicit() -> None:
+    with (
+        mock.patch.object(omega_500, "import_module", side_effect=ModuleNotFoundError),
+        pytest.raises(RuntimeError, match="requires Open Instruct"),
+    ):
+        omega_500.OmegaMilesMathVerifierScorer().warmup()
