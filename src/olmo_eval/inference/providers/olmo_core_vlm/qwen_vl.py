@@ -41,7 +41,6 @@ THINK_CLOSE = "</think>"
 _IGNORED_KWARGS = {
     "autocast_dtype",
     "attention_backend",
-    "batch_size",
     "bidirectional_image_attention",
     "max_crops",
     "max_multi_image_crops",
@@ -103,6 +102,9 @@ class QwenVLProvider(InferenceProvider):
     :param thinking_tokens: Tokens added to a task's ``max_tokens`` when thinking is on, so the
         reasoning does not use up the answer's budget.
     :param max_model_len: Prompt + generation limit in tokens.
+    :param batch_size: Requests decoded together. Each prompt is prefilled alone, then all of
+        them decode one token per step (``Qwen3_5VL.generate_batch``); greedy outputs match
+        one-at-a-time decoding up to floating-point differences between kernels.
     :param device: Torch device, default ``cuda``.
     """
 
@@ -116,6 +118,7 @@ class QwenVLProvider(InferenceProvider):
         thinking: bool | None = None,
         thinking_tokens: int = 8192,
         max_model_len: int | None = 32768,
+        batch_size: int = 32,
         device: str | None = None,
         revision: str | None = None,
         force_download: bool = False,
@@ -149,6 +152,9 @@ class QwenVLProvider(InferenceProvider):
         self.thinking = thinking
         self.thinking_tokens = thinking_tokens
         self.max_length = max_model_len or 32768
+        if batch_size < 1:
+            raise ValueError(f"QwenVLProvider batch_size must be >= 1, got {batch_size}")
+        self.batch_size = batch_size
         self.thinking_on = self._thinking_on()
         self.stop_token_ids = tuple(
             t
@@ -221,29 +227,7 @@ class QwenVLProvider(InferenceProvider):
         wanted = params.max_tokens + (self.thinking_tokens if self.thinking_on else 0)
         return min(wanted, room)
 
-    def _generate_one(self, request: LMRequest, params: SamplingParams) -> LMOutput:
-        import torch
-
-        inputs = self._encode(request)
-        input_ids = inputs["input_ids"]
-        prompt_len = int(input_ids.shape[1])
-        if prompt_len >= self.max_length:
-            message = (
-                f"Qwen VL prompt length ({prompt_len}) >= max_length ({self.max_length}); "
-                "raise max_model_len"
-            )
-            return LMOutput(text="", metadata={REQUEST_ERROR_KEY: message})
-        pixel_values = inputs.get("pixel_values")
-        if pixel_values is not None:
-            pixel_values = pixel_values.to(next(self.model.parameters()).dtype)
-        with self._model_lock, torch.inference_mode():
-            generated = self.model.generate(
-                input_ids,
-                pixel_values,
-                inputs.get("image_grid_thw"),
-                max_new_tokens=self._budget(params, prompt_len),
-                eos_token_ids=self.stop_token_ids,
-            )
+    def _finalize(self, generated: list[int], params: SamplingParams) -> LMOutput:
         raw = self.tokenizer.decode(generated, skip_special_tokens=True)
         text = strip_thinking(raw) if self.thinking_on else raw.strip()
         for stop in params.stop_sequences or ():
@@ -259,6 +243,40 @@ class QwenVLProvider(InferenceProvider):
             },
         )
 
+    def _generate_chunk(self, requests: list[LMRequest], params: SamplingParams) -> list[LMOutput]:
+        import torch
+
+        dtype = next(self.model.parameters()).dtype
+        outputs: list[LMOutput | None] = [None] * len(requests)
+        prompts: list[tuple[Any, Any, Any]] = []
+        budgets: list[int] = []
+        rows: list[int] = []
+        for index, request in enumerate(requests):
+            inputs = self._encode(request)
+            input_ids = inputs["input_ids"]
+            prompt_len = int(input_ids.shape[1])
+            if prompt_len >= self.max_length:
+                message = (
+                    f"Qwen VL prompt length ({prompt_len}) >= max_length ({self.max_length}); "
+                    "raise max_model_len"
+                )
+                outputs[index] = LMOutput(text="", metadata={REQUEST_ERROR_KEY: message})
+                continue
+            pixel_values = inputs.get("pixel_values")
+            if pixel_values is not None:
+                pixel_values = pixel_values.to(dtype)
+            prompts.append((input_ids, pixel_values, inputs.get("image_grid_thw")))
+            budgets.append(self._budget(params, prompt_len))
+            rows.append(index)
+        if prompts:
+            with self._model_lock, torch.inference_mode():
+                generated = self.model.generate_batch(
+                    prompts, max_new_tokens=budgets, eos_token_ids=self.stop_token_ids
+                )
+            for index, tokens in zip(rows, generated, strict=True):
+                outputs[index] = self._finalize(tokens, params)
+        return [output for output in outputs if output is not None]
+
     def generate(
         self,
         requests: list[LMRequest],
@@ -270,10 +288,13 @@ class QwenVLProvider(InferenceProvider):
         if params.max_tokens is not None and params.max_tokens <= 0:
             raise ValueError("QwenVLProvider requires sampling max_tokens > 0 when set")
         results: list[list[LMOutput]] = []
-        for request in requests:
-            output = self._generate_one(request, params)
+        for start in range(0, len(requests), self.batch_size):
+            chunk = requests[start : start + self.batch_size]
             # Greedy samples are identical; repeat rather than re-decode.
-            results.append([output] * max(params.num_samples, 1))
+            results.extend(
+                [output] * max(params.num_samples, 1)
+                for output in self._generate_chunk(chunk, params)
+            )
         return results
 
     def logprobs(

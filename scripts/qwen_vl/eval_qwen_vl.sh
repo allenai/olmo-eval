@@ -5,9 +5,11 @@
 #
 # usage: eval_qwen_vl.sh <HF model id, e.g. Qwen/Qwen3.5-9B>
 # Env: TASKS (default: the six stage-1 tasks below), LIMIT (examples per task; unset = all), GPUS
-# (default 8, one model replica per GPU), THINKING (unset = the chat template's default, on for
-# Qwen3.5; true|false to force), DTYPE (bfloat16), OLMO_CORE_SHA (default: the head of OLMo-core
-# #1007, cached Qwen VL decoding on top of #1003/#1004), WORKSPACE, CLUSTER, PRIORITY, BUDGET,
+# (default 8, one model replica per GPU), BATCH (requests decoded together per GPU, default 32),
+# THINKING (unset = the chat template's default: on for Qwen3.5 >= 9B and the 3.6/3.8 models,
+# off for the small ones; true|false to force), DTYPE (bfloat16), OLMO_CORE_SHA (default: the
+# head of OLMo-core #1007, cached and batched Qwen VL decoding on top of #1003/#1004),
+# WORKSPACE, CLUSTER, PRIORITY, BUDGET,
 # TIMEOUT, GROUP, TAG, DRY_RUN=1. This checkout must be pushed and clean: the job runs its HEAD.
 # Captions are judged afterwards with gpt-4o-2024-08-06 from the saved predictions (the stage-1
 # rejudge step); the in-job judge score is not the reported one.
@@ -29,7 +31,7 @@ for t in $TASKS; do
   TASK_ARGS+=(-t "$t" -o prompt_templates=qwen)
   [[ -n ${LIMIT:-} ]] && TASK_ARGS+=(-o "limit=$LIMIT")
 done
-PROV=(-o "provider.kwargs.dtype=${DTYPE:-bfloat16}")
+PROV=(-o "provider.kwargs.dtype=${DTYPE:-bfloat16}" -o "provider.kwargs.batch_size=${BATCH:-32}")
 [[ -n ${THINKING:-} ]] && PROV+=(-o "provider.kwargs.thinking=$THINKING")
 DRY=(--yes); [[ -n ${DRY_RUN:-} ]] && DRY=(--dry-run)
 BUD=(); [[ -n ${BUDGET:-} ]] && BUD=(-B "$BUDGET")
