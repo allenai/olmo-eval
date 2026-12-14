@@ -11,8 +11,9 @@ from olmo_eval.evals.tasks import wildbench_judge_panel
 from olmo_eval.evals.tasks.common import get_task, task_exists
 from olmo_eval.evals.tasks.wildbench import WILDBENCH_JUDGE
 from olmo_eval.evals.tasks.wildbench_judge_panel import (
-    CLAUDE_JUDGE,
     GEMINI_JUDGE,
+    QWEN_JUDGE,
+    QWEN_JUDGE_MAX_TOKENS,
     CompatJudge,
     build_compat_judge_fn,
 )
@@ -28,14 +29,17 @@ from tests.evals.tasks.test_wildbench import (
 )
 
 PANEL_SPECS = tuple(f"{spec}_judge_panel" for spec in BASE_SPECS)
-GPT = "gpt-5-mini-2025-08-07"
-GEMINI = "gemini-3.6-flash"
-CLAUDE = "claude-sonnet-5-5"
+TERRA = "gpt-6.1-terra"
+LUNA = "gpt-6-luna"
+GEMINI = "gemini-3.8-flash"
+QWEN = "Qwen/Qwen3.8-27B"
+PANEL_MODELS = {TERRA, LUNA, GEMINI, QWEN}
+QWEN_ENV = {"MODEL_GATEWAY_API_KEY": "qwen-key", "QWEN_JUDGE_BASE_URL": "http://gateway.test/v1"}
 JSON_OBJECT = {"type": "json_object"}
 
 
-def _judge_names(scorer: str) -> tuple[str, str, str]:
-    return (f"{scorer}[{GPT}]", f"{scorer}[{GEMINI}]", f"{scorer}[{CLAUDE}]")
+def _judge_names(scorer: str) -> tuple[str, str, str, str]:
+    return tuple(f"{scorer}[{model}]" for model in (TERRA, LUNA, GEMINI, QWEN))
 
 
 def _scorers(task) -> dict:
@@ -123,15 +127,16 @@ class TestRegistration:
         configs = {
             name: scorer.judge_fn.__dict__["judge_config"] for name, scorer in scorers.items()
         }
-        gpt, gemini, claude = _judge_names("wildbench_reward_judge")
+        terra, luna, gemini, qwen = _judge_names("wildbench_reward_judge")
 
-        assert configs[gpt] == {
-            "model": GPT,
-            "max_tokens": WILDBENCH_JUDGE.max_tokens,
-            "temperature": 0.0,
-            "reasoning_effort": "low",
-            "response_format": JSON_OBJECT,
-        }
+        for name, model in ((terra, TERRA), (luna, LUNA)):
+            assert configs[name] == {
+                "model": model,
+                "max_tokens": WILDBENCH_JUDGE.max_tokens,
+                "temperature": 0.0,
+                "reasoning_effort": "low",
+                "response_format": JSON_OBJECT,
+            }
         assert configs[gemini] == {
             "model": GEMINI,
             "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
@@ -139,10 +144,10 @@ class TestRegistration:
             "reasoning_effort": "low",
             "response_format": JSON_OBJECT,
         }
-        assert configs[claude] == {
-            "model": CLAUDE,
-            "base_url": "https://api.anthropic.com/v1/",
-            "max_tokens": WILDBENCH_JUDGE.max_tokens,
+        assert configs[qwen] == {
+            "model": QWEN,
+            "base_url_env": "QWEN_JUDGE_BASE_URL",
+            "max_tokens": QWEN_JUDGE_MAX_TOKENS,
             "reasoning_effort": None,
             "response_format": None,
         }
@@ -155,7 +160,8 @@ class TestRegistration:
         assert task.config.required_secrets == (
             "OPENAI_API_KEY",
             "GEMINI_API_KEY",
-            "ANTHROPIC_API_KEY",
+            "MODEL_GATEWAY_API_KEY",
+            "QWEN_JUDGE_BASE_URL",
         )
 
     def test_the_panel_has_its_own_task_hash(self):
@@ -163,7 +169,7 @@ class TestRegistration:
         task = get_task("wildbench_score").config.to_dict()
 
         assert compute_task_hash(panel) != compute_task_hash(task)
-        assert {m["scorer"]["judge_fn"]["model"] for m in panel["metrics"]} == {GPT, GEMINI, CLAUDE}
+        assert {m["scorer"]["judge_fn"]["model"] for m in panel["metrics"]} == PANEL_MODELS
 
     def test_task_hash_tracks_a_panel_judges_settings(self, monkeypatch):
         def task_hash() -> str:
@@ -171,11 +177,11 @@ class TestRegistration:
 
         default = task_hash()
         task = get_task("wildbench_score_judge_panel")
-        gemini = _scorers(task)[_judge_names("wildbench_score_judge")[1]]
+        gemini = _scorers(task)[_judge_names("wildbench_score_judge")[2]]
         without_json = CompatJudge(
             model=GEMINI,
-            base_url=GEMINI_JUDGE.base_url,
             key_env=GEMINI_JUDGE.key_env,
+            base_url=GEMINI_JUDGE.base_url,
             reasoning_effort="low",
         )
         monkeypatch.setitem(gemini.__dict__, "judge_fn", build_compat_judge_fn(without_json, "x"))
@@ -203,11 +209,18 @@ class TestRegistration:
         task = get_task("wildbench_reward_judge_panel")
 
         assert task.config.judge_model is None
-        assert {s.judge_fn.__dict__["judge_config"]["model"] for s in _scorers(task).values()} == {
-            GPT,
-            GEMINI,
-            CLAUDE,
-        }
+        models = {s.judge_fn.__dict__["judge_config"]["model"] for s in _scorers(task).values()}
+        assert models == PANEL_MODELS
+
+    def test_the_qwen_endpoint_does_not_reach_the_task_hash(self, monkeypatch):
+        def task_hash() -> str:
+            return compute_task_hash(get_task("wildbench_score_judge_panel").config.to_dict())
+
+        monkeypatch.setenv("QWEN_JUDGE_BASE_URL", "http://one.test/v1")
+        first = task_hash()
+        monkeypatch.setenv("QWEN_JUDGE_BASE_URL", "http://two.test/v1")
+
+        assert task_hash() == first
 
 
 class TestCompatJudge:
@@ -243,16 +256,42 @@ class TestCompatJudge:
         ]
 
     @pytest.mark.anyio
-    async def test_claude_gets_no_effort_temperature_or_response_format(
-        self, fake_client, monkeypatch
-    ):
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "claude-key")
+    async def test_qwen_reads_its_endpoint_from_the_environment(self, fake_client, monkeypatch):
+        for name, value in QWEN_ENV.items():
+            monkeypatch.setenv(name, value)
         client, made = fake_client('{"score": "7"}')
 
-        await build_compat_judge_fn(CLAUDE_JUDGE, "WildBenchScoreScorer")("q")
+        await build_compat_judge_fn(QWEN_JUDGE, "WildBenchScoreScorer")("q")
 
-        assert made[0].base_url == "https://api.anthropic.com/v1/"
-        assert set(client.requests[0]) == {"model", "messages", "max_tokens"}
+        assert [(c.api_key, c.base_url) for c in made] == [("qwen-key", "http://gateway.test/v1")]
+        assert client.requests == [
+            {
+                "model": QWEN,
+                "messages": [{"role": "user", "content": "q"}],
+                "max_tokens": QWEN_JUDGE_MAX_TOKENS,
+            }
+        ]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("unset", sorted(QWEN_ENV))
+    async def test_a_missing_qwen_setting_is_named(self, fake_client, monkeypatch, unset):
+        for name, value in QWEN_ENV.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.delenv(unset)
+        _, made = fake_client()
+
+        with pytest.raises(ValueError, match=f"{unset} is required for x with {QWEN}"):
+            await build_compat_judge_fn(QWEN_JUDGE, "x")("q")
+        assert made == []
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [{}, {"base_url": "http://a.test", "base_url_env": "B"}],
+        ids=["neither", "both"],
+    )
+    def test_a_judge_needs_exactly_one_endpoint(self, endpoint):
+        with pytest.raises(ValueError, match="exactly one of base_url and base_url_env"):
+            CompatJudge(model="m", key_env="K", **endpoint)
 
     @pytest.mark.anyio
     @pytest.mark.parametrize(
@@ -298,11 +337,11 @@ class TestCompatJudge:
 
     @pytest.mark.anyio
     async def test_a_missing_key_is_named(self, fake_client, monkeypatch):
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         _, made = fake_client()
 
-        with pytest.raises(ValueError, match="ANTHROPIC_API_KEY is required for x with claude"):
-            await build_compat_judge_fn(CLAUDE_JUDGE, "x")("q")
+        with pytest.raises(ValueError, match="GEMINI_API_KEY is required for x with gemini"):
+            await build_compat_judge_fn(GEMINI_JUDGE, "x")("q")
         assert made == []
 
 
@@ -311,9 +350,10 @@ class TestEndToEnd:
     @pytest.mark.anyio
     async def test_every_judge_grades_the_same_outputs(self, patch_judges):
         task = get_task("wildbench_score_judge_panel")
-        gpt, gemini, claude = _judge_names("wildbench_score_judge")
+        terra, luna, gemini, qwen = _judge_names("wildbench_score_judge")
         judges, calls = {}, {}
-        for name, first, second in ((gpt, "9", "5"), (gemini, "7", "7"), (claude, "4", "8")):
+        scores = ((terra, "9", "5"), (luna, "9", "5"), (gemini, "7", "7"), (qwen, "4", "8"))
+        for name, first, second in scores:
             judges[name], calls[name] = _judge(
                 {"Snow 0.": f'{{"score": "{first}"}}', "Snow 1.": f'{{"score": "{second}"}}'}
             )
@@ -327,33 +367,33 @@ class TestEndToEnd:
         metrics = task.compute_metrics(responses)
 
         assert {name: len(prompts) for name, prompts in calls.items()} == {
-            gpt: 2,
+            terra: 2,
+            luna: 2,
             gemini: 2,
-            claude: 2,
+            qwen: 2,
         }
-        assert metrics["any__any__wb_score"] == pytest.approx(
-            {gpt: 40.0, gemini: 40.0, claude: 20.0}
-        )
+        wb_scores = {terra: 40.0, luna: 40.0, gemini: 40.0, qwen: 20.0}
+        assert metrics["any__any__wb_score"] == pytest.approx(wb_scores)
         assert metrics["any__any__wb_score_task_macro"] == pytest.approx(
-            {judge: value * 1.75 / 4.75 for judge, value in ((gpt, 40), (gemini, 40), (claude, 20))}
+            {judge: value * 1.75 / 4.75 for judge, value in wb_scores.items()}
         )
-        assert responses[1].scores == pytest.approx({gpt: 0.5, gemini: 0.7, claude: 0.8})
-        assert _verdicts(responses[1].outputs[0], claude) == {
+        assert responses[1].scores == pytest.approx({terra: 0.5, luna: 0.5, gemini: 0.7, qwen: 0.8})
+        assert _verdicts(responses[1].outputs[0], qwen) == {
             "score": 8.0,
             "empty_response": False,
         }
         prediction = build_predictions(responses, metrics=task.config.metrics)[1]
-        assert set(prediction["model_output"][0]["scorer_results"]) == {gpt, gemini, claude}
+        assert set(prediction["model_output"][0]["scorer_results"]) == {terra, luna, gemini, qwen}
         assert prediction["instance_metrics"]["any__any__wb_score"] == pytest.approx(
-            {gpt: 0.0, gemini: 40.0, claude: 60.0}
+            {terra: 0.0, luna: 0.0, gemini: 40.0, qwen: 60.0}
         )
 
     @pytest.mark.anyio
     async def test_every_judge_compares_with_every_reference(self, patch_judges):
         task = get_task("wildbench_reward_judge_panel")
-        gpt, gemini, claude = _judge_names("wildbench_reward_judge")
+        terra, luna, gemini, qwen = _judge_names("wildbench_reward_judge")
         judges, calls = {}, {}
-        for name, choice in ((gpt, "A++"), (gemini, "A=B"), (claude, "B+")):
+        for name, choice in ((terra, "A++"), (luna, "A+"), (gemini, "A=B"), (qwen, "B+")):
             judges[name], calls[name] = _judge(f'{{"choice": "{choice}"}}')
         patch_judges(task, judges)
         instance = _with_references(task.process_doc(_doc("s0")), response_is_a=True)
@@ -363,31 +403,33 @@ class TestEndToEnd:
         metrics = task.compute_metrics(responses)
 
         assert {name: len(prompts) for name, prompts in calls.items()} == {
-            gpt: 3,
+            terra: 3,
+            luna: 3,
             gemini: 3,
-            claude: 3,
+            qwen: 3,
         }
-        assert metrics["any__any__reward_mix"] == {gpt: 100.0, gemini: 0.0, claude: -50.0}
-        assert metrics["any__any__reward_haiku_k500"] == {gpt: 100.0, gemini: 0.0, claude: -50.0}
+        rewards = {terra: 100.0, luna: 50.0, gemini: 0.0, qwen: -50.0}
+        assert metrics["any__any__reward_mix"] == rewards
+        assert metrics["any__any__reward_haiku_k500"] == rewards
 
     @pytest.mark.anyio
     async def test_one_judge_failing_leaves_the_others_scored(self, patch_judges, caplog):
         task = get_task("wildbench_score_judge_panel")
-        gpt, gemini, claude = _judge_names("wildbench_score_judge")
+        terra, luna, gemini, qwen = _judge_names("wildbench_score_judge")
         high, _ = _judge('{"score": "9"}')
         low, _ = _judge('{"score": "3"}')
         broken, _ = _judge({})
-        patch_judges(task, {gpt: high, gemini: low, claude: broken})
+        patch_judges(task, {terra: high, luna: high, gemini: low, qwen: broken})
         responses = [_response(task, task.process_doc(_doc("s0")), "Snow 0.")]
 
         with caplog.at_level(logging.WARNING):
             await task.score_responses(responses, ScoringContext())
         metrics = task.compute_metrics(responses)
 
-        assert responses[0].scores == pytest.approx({gpt: 0.9, gemini: 0.3})
+        assert responses[0].scores == pytest.approx({terra: 0.9, luna: 0.9, gemini: 0.3})
         output = responses[0].outputs[0]
-        assert set(output.metadata["scoring_errors"]) == {claude}
-        assert _verdicts(output, claude) is None
-        assert metrics["any__any__wb_score"][gpt] == pytest.approx(80.0)
+        assert set(output.metadata["scoring_errors"]) == {qwen}
+        assert _verdicts(output, qwen) is None
+        assert metrics["any__any__wb_score"][terra] == pytest.approx(80.0)
         assert metrics["any__any__wb_score"][gemini] == pytest.approx(-40.0)
-        assert metrics["any__any__wb_score"][claude] == 0.0
+        assert metrics["any__any__wb_score"][qwen] == 0.0
