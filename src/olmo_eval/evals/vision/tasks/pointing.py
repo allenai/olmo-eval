@@ -27,9 +27,12 @@ from olmo_eval.common.types import Instance, Response
 from olmo_eval.evals.tasks.common.base import TaskConfig
 from olmo_eval.evals.vision.scoring.pointing import require_scoring_dependencies
 from olmo_eval.evals.vision.scoring.prompts import (
+    ANSWER_FORMAT_KEY,
     POINTING_STYLE,
+    QWEN_PROMPT_FAMILY,
     apply_style_prefix,
     build_pointing_prompt,
+    qwen_pointing_prompt,
 )
 from olmo_eval.evals.vision.tasks.base import VisionTask
 
@@ -100,8 +103,23 @@ class ModelPromptPointingTask(PointingTask):
     default_prompt_templates = "uber_model_v2"
     default_system_prompt_style = "demo_or_style_v2"
 
+    @property
+    def instances(self) -> Iterator[Instance]:
+        # Under the Qwen family the answer is Qwen's JSON points; tell the scorer.
+        qwen = self.config.prompt_templates == QWEN_PROMPT_FAMILY
+        for instance in super().instances:
+            if qwen:
+                instance.metadata[ANSWER_FORMAT_KEY] = QWEN_PROMPT_FAMILY
+            yield instance
+
     def format_query(self, label: str, index: int) -> str:
-        """Render the prompt for ``label`` at build-order position ``index``."""
+        """Render the prompt for ``label`` at build-order position ``index``.
+
+        ``-o prompt_templates=qwen`` sends Qwen's own point-grounding prompt instead
+        (:func:`~olmo_eval.evals.vision.scoring.prompts.qwen_pointing_prompt`).
+        """
+        if self.config.prompt_templates == QWEN_PROMPT_FAMILY:
+            return qwen_pointing_prompt(label)
         return build_pointing_prompt(
             label,
             index,

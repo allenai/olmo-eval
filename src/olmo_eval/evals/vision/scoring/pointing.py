@@ -17,7 +17,11 @@ import numpy as np
 from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.types import Instance, LMOutput
 from olmo_eval.evals.vision.scoring.common import response_text
-from olmo_eval.evals.vision.scoring.count_parsing import extract_image_points
+from olmo_eval.evals.vision.scoring.count_parsing import (
+    extract_image_points,
+    extract_qwen_points,
+)
+from olmo_eval.evals.vision.scoring.prompts import ANSWER_FORMAT_KEY, QWEN_PROMPT_FAMILY
 
 logger = logging.getLogger(__name__)
 
@@ -171,9 +175,12 @@ class PointingScorer(Scorer):
             annotator_masks.append(masks)
 
         # Predicted points in image-pixel coordinates.
-        points = np.asarray(
-            extract_image_points(response_text(output).strip(), image_w, image_h), dtype=np.float64
-        ).reshape(-1, 2)
+        text = response_text(output).strip()
+        if meta.get(ANSWER_FORMAT_KEY) == QWEN_PROMPT_FAMILY:
+            raw_points = extract_qwen_points(text, image_w, image_h)
+        else:
+            raw_points = extract_image_points(text, image_w, image_h)
+        points = np.asarray(raw_points, dtype=np.float64).reshape(-1, 2)
 
         # Masks rarely live at a higher resolution than the image; rescale the predicted points
         # into mask coordinates when so (no-op when mask resolution == image resolution).

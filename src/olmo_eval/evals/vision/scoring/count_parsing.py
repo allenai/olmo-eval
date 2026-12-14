@@ -144,3 +144,54 @@ def parse_count(original_pred: str) -> int:
         pred_int = len(extract_image_points(pred, 100, 100))
 
     return pred_int
+
+
+# ---------------------------------------------------------------------------
+# Qwen answer format (``prompt_templates=qwen``)
+# ---------------------------------------------------------------------------
+
+#: One ``"point_2d": [x, y]`` entry of Qwen's JSON grounding output.
+_QWEN_POINT_REGEX = re.compile(r'"point_2d"\s*:\s*\[\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*\]')
+#: One ``"bbox_2d": [x1, y1, x2, y2]`` entry, scored by its center when no point is given.
+_QWEN_BOX_REGEX = re.compile(
+    r'"bbox_2d"\s*:\s*\[\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*\]'
+)
+#: Qwen3-VL-family grounding coordinates are relative, on a 0-1000 grid.
+QWEN_COORD_SCALE = 1000.0
+
+
+def extract_qwen_points(text: str, image_w: float, image_h: float) -> list[tuple[float, float]]:
+    """Points in image pixels from Qwen's JSON grounding output.
+
+    Reads every ``"point_2d": [x, y]`` entry (or, if there are none, every ``"bbox_2d"`` center)
+    with a regex rather than ``json.loads``, so a list cut off by the token budget still yields
+    the points before the cut. Coordinates are on Qwen's 0-1000 grid and scale as
+    ``x / 1000 * width``, as in Qwen's grounding cookbook.
+    """
+    raw = [(float(x), float(y)) for x, y in _QWEN_POINT_REGEX.findall(text)]
+    if not raw:
+        raw = [
+            ((float(x1) + float(x2)) / 2, (float(y1) + float(y2)) / 2)
+            for x1, y1, x2, y2 in _QWEN_BOX_REGEX.findall(text)
+        ]
+    return [(x / QWEN_COORD_SCALE * image_w, y / QWEN_COORD_SCALE * image_h) for x, y in raw]
+
+
+def parse_qwen_count(original_pred: str) -> int:
+    """The count in a Qwen answer to a plain "How many ...?" question.
+
+    Qwen answers in a sentence ("There are 5 cows in the image."), so the first number,
+    written in digits or as a word, is the count. An answer with no number reads as zero when it
+    says so ("no", "none", "zero"), and as its number of points when it points instead.
+    """
+    pred = original_pred.lower().replace("*", " ")
+    tokens = re.findall(r"[a-z]+|\d+", pred)
+    for token in tokens:
+        if token.isdigit():
+            return int(token)
+        if token in WORD_TO_NUM:
+            return WORD_TO_NUM[token]
+    points = extract_qwen_points(pred, 100, 100)
+    if points:
+        return len(points)
+    return 0

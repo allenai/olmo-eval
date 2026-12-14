@@ -1,0 +1,46 @@
+#!/bin/bash
+# Stage-1 evals of one HF Qwen3.5-family VL checkpoint (Qwen3.5 dense, Qwen3.5/3.6-35B-A3B,
+# Qwen3.6-27B, Qwen3.8-27B) as a baseline, run on OLMo-core's native Qwen VL model through the
+# olmo_core_vlm provider (QwenVLProvider) with Qwen's own prompts (-o prompt_templates=qwen).
+#
+# usage: eval_qwen_vl.sh <HF model id, e.g. Qwen/Qwen3.5-9B>
+# Env: TASKS (default: the six stage-1 tasks below), LIMIT (examples per task; unset = all), GPUS
+# (default 8, one model replica per GPU), THINKING (unset = the chat template's default, on for
+# Qwen3.5; true|false to force), DTYPE (bfloat16), OLMO_CORE_SHA (default: the head of OLMo-core
+# #1007, cached Qwen VL decoding on top of #1003/#1004), WORKSPACE, CLUSTER, PRIORITY, BUDGET,
+# TIMEOUT, GROUP, TAG, DRY_RUN=1. This checkout must be pushed and clean: the job runs its HEAD.
+# Captions are judged afterwards with gpt-4o-2024-08-06 from the saved predictions (the stage-1
+# rejudge step); the in-job judge score is not the reported one.
+set -euo pipefail
+[[ $# -ge 1 ]] || { sed -n 2,13p "$0"; exit 2; }
+MODEL=$1
+HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
+TASKS=${TASKS:-"dense_caption pixmo_points_eval_mp sa_co_gold_point_4k_mp pixmo_count olmocr_bench cc_ocr_multi_scene_en"}
+GPUS=${GPUS:-8}; WORKSPACE=${WORKSPACE:-ai2/oe-olmo3p5-mt}; CLUSTER=${CLUSTER:-ai2/holmes}
+PRIORITY=${PRIORITY:-urgent}; TIMEOUT=${TIMEOUT:-48h}; GROUP=${GROUP:-qwen-vl-baselines}
+OLMO_CORE_SHA=${OLMO_CORE_SHA:-ab8eb45d4}
+OLMO_EVAL_PY=${OLMO_EVAL_PY:-python}
+HF_HOME=${HF_HOME:-/weka/oe-training-default/jasonr/hf-home}
+if [[ -n $(git -C "$ROOT" status --porcelain --untracked-files=no) ]]; then
+  echo "commit and push $ROOT first (the job runs its HEAD)" >&2; exit 2
+fi
+TASK_ARGS=()
+for t in $TASKS; do
+  TASK_ARGS+=(-t "$t" -o prompt_templates=qwen)
+  [[ -n ${LIMIT:-} ]] && TASK_ARGS+=(-o "limit=$LIMIT")
+done
+PROV=(-o "provider.kwargs.dtype=${DTYPE:-bfloat16}")
+[[ -n ${THINKING:-} ]] && PROV+=(-o "provider.kwargs.thinking=$THINKING")
+DRY=(--yes); [[ -n ${DRY_RUN:-} ]] && DRY=(--dry-run)
+BUD=(); [[ -n ${BUDGET:-} ]] && BUD=(-B "$BUDGET")
+SHORT=$(basename "$MODEL" | tr '[:upper:].' '[:lower:]-')
+(cd "$ROOT" && PYTHONPATH=$ROOT/src "$OLMO_EVAL_PY" -c "from olmo_eval.cli import main; main()" \
+  beaker launch -n "qwenvl-$SHORT${THINKING:+-think$THINKING}${TAG:+-$TAG}" -m "$MODEL" "${TASK_ARGS[@]}" \
+  --harness default -o provider.kind=olmo_core_vlm -o provider.num_instances="$GPUS" "${PROV[@]}" \
+  -o "provider.package=https://github.com/allenai/OLMo-core.git@$OLMO_CORE_SHA" \
+  -o 'provider.dependencies=["flash-linear-attention==0.5.2"]' \
+  -c "$CLUSTER" --gpus "$GPUS" -p "$PRIORITY" --no-preemptible -T "$TIMEOUT" \
+  -w "$WORKSPACE" "${BUD[@]}" -g "$GROUP" \
+  --env "HF_HOME=$HF_HOME" --env OLMO_EVAL_PROVIDER_INIT_TIMEOUT=3600 --env OMP_NUM_THREADS=8 \
+  --secret-env jasonr_OPENAI_API_KEY:OPENAI_API_KEY \
+  --no-save-requests --no-follow "${DRY[@]}")

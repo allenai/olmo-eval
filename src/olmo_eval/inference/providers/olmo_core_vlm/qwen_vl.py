@@ -1,0 +1,331 @@
+"""Qwen3.5 / Qwen3.6 / Qwen3.8 vision-language checkpoints on the OLMo-core backend.
+
+A Hugging Face Qwen VL checkpoint (a hub id such as ``Qwen/Qwen3.5-9B`` or a local folder whose
+``config.json`` has ``model_type`` ``qwen3_5`` or ``qwen3_5_moe``) is converted into OLMo-core's
+native :class:`~olmo_core.nn.vision.qwen3_5_vl.Qwen3_5VL` (dense or MoE-v2 LM) and decoded there,
+so a Qwen baseline runs through the same model code path as our checkpoints rather than through
+``transformers``. Prompts use the checkpoint's own chat template and processor (Qwen's default
+image resolution), with Qwen's default thinking mode unless ``thinking`` overrides it.
+
+Greedy decoding only, one request at a time, with OLMo-core's cached decoding. Needs an OLMo-core
+with :mod:`olmo_core.nn.vision.qwen3_5_vl` MoE and cached-decoding support (OLMo-core #1003,
+#1004, #1007); pass it with ``-o provider.package=...``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import gc
+import json
+import logging
+import threading
+from pathlib import Path
+from typing import Any
+
+from olmo_eval.common.debug import is_debug_requests
+from olmo_eval.common.images import resolve_images
+from olmo_eval.common.types import LMOutput, LMRequest, RequestType, SamplingParams
+from olmo_eval.inference.base import InferenceProvider
+from olmo_eval.inference.errors import REQUEST_ERROR_KEY
+from olmo_eval.inference.request_utils import chat_messages_for_request
+
+logger = logging.getLogger(__name__)
+
+#: ``model_type`` values of the Qwen VL checkpoints this provider loads.
+QWEN_VL_MODEL_TYPES = ("qwen3_5", "qwen3_5_moe")
+
+THINK_CLOSE = "</think>"
+
+#: Generation-budget kwargs other providers take that mean nothing here.
+_IGNORED_KWARGS = {
+    "autocast_dtype",
+    "attention_backend",
+    "batch_size",
+    "bidirectional_image_attention",
+    "max_crops",
+    "max_multi_image_crops",
+    "prompt_format",
+    "tokenizer",
+    "trust_remote_code",
+    "use_cache",
+}
+
+
+def _model_type(model_name: str) -> str | None:
+    """``model_type`` from a local ``config.json``, else from the hub config (no weights)."""
+    local = Path(model_name) / "config.json"
+    if local.is_file():
+        with contextlib.suppress(Exception):
+            return json.loads(local.read_text()).get("model_type")
+        return None
+    if Path(model_name).exists() or model_name.count("/") != 1:
+        return None
+    try:
+        from transformers import AutoConfig
+
+        return AutoConfig.from_pretrained(model_name).model_type
+    except Exception:
+        return None
+
+
+def is_qwen_vl_checkpoint(model_name: str) -> bool:
+    """Whether ``model_name`` is a HF Qwen3.5-family VL checkpoint this provider loads."""
+    return _model_type(model_name) in QWEN_VL_MODEL_TYPES
+
+
+def strip_thinking(text: str) -> str:
+    """The answer after the last ``</think>``, else ``text``."""
+    if THINK_CLOSE in text:
+        text = text.rsplit(THINK_CLOSE, 1)[1]
+    return text.strip()
+
+
+def _to_rgb(image: Any) -> Any:
+    """RGB with transparency composited onto white, as the multimodal provider does."""
+    from PIL import Image
+
+    if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
+        rgba = image.convert("RGBA")
+        background = Image.new("RGB", rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.getchannel("A"))
+        return background
+    return image.convert("RGB")
+
+
+class QwenVLProvider(InferenceProvider):
+    """Provider for HF Qwen3.5-family VL checkpoints, run on OLMo-core's native model.
+
+    :param model_name: A HF hub id or local folder of a Qwen3.5 / 3.6 / 3.8 VL checkpoint.
+    :param dtype: Weight dtype, ``bfloat16`` (default) or ``float32``.
+    :param thinking: ``None`` (default) keeps the chat template's own default, which is
+        thinking on for Qwen3.5; ``True`` / ``False`` set ``enable_thinking``.
+    :param thinking_tokens: Tokens added to a task's ``max_tokens`` when thinking is on, so the
+        reasoning does not use up the answer's budget.
+    :param max_model_len: Prompt + generation limit in tokens.
+    :param device: Torch device, default ``cuda``.
+    """
+
+    supports_images = True
+
+    def __init__(
+        self,
+        model_name: str,
+        *,
+        dtype: str = "bfloat16",
+        thinking: bool | None = None,
+        thinking_tokens: int = 8192,
+        max_model_len: int | None = 32768,
+        device: str | None = None,
+        revision: str | None = None,
+        force_download: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        import torch
+        from olmo_core.nn.vision.qwen3_5_vl import load_qwen3_5_vl_from_hf
+
+        del revision, force_download
+        tensor_parallel_size = kwargs.pop("tensor_parallel_size", None)
+        if tensor_parallel_size not in (None, 1):
+            raise ValueError(
+                "QwenVLProvider runs one model per GPU; use -o provider.num_instances=N instead "
+                "of tensor_parallel_size"
+            )
+        for key in list(kwargs):
+            if key in _IGNORED_KWARGS:
+                kwargs.pop(key)
+        if kwargs:
+            raise ValueError(f"Unsupported QwenVLProvider kwargs: {', '.join(sorted(kwargs))}")
+        if dtype not in ("bfloat16", "float32", "auto"):
+            raise ValueError(f"QwenVLProvider dtype must be bfloat16 or float32, got {dtype!r}")
+
+        super().__init__(model_name)
+        torch_dtype = torch.float32 if dtype == "float32" else torch.bfloat16
+        self.device = device or "cuda"
+        self.model, self.processor = load_qwen3_5_vl_from_hf(
+            model_name, device=self.device, dtype=torch_dtype
+        )
+        self.tokenizer = self.processor.tokenizer
+        self.thinking = thinking
+        self.thinking_tokens = thinking_tokens
+        self.max_length = max_model_len or 32768
+        self.thinking_on = self._thinking_on()
+        self.stop_token_ids = tuple(
+            t
+            for t in {
+                self.tokenizer.eos_token_id,
+                self.tokenizer.convert_tokens_to_ids("<|im_end|>"),
+            }
+            if isinstance(t, int) and t >= 0
+        )
+        self._model_lock = threading.Lock()
+        logger.info(
+            "Loaded %s on OLMo-core (%s LM, thinking %s)",
+            model_name,
+            type(self.model.lm).__name__,
+            "on" if self.thinking_on else "off",
+        )
+
+    # ------------------------------------------------------------------ prompts
+
+    def _template_kwargs(self) -> dict[str, Any]:
+        return {} if self.thinking is None else {"enable_thinking": self.thinking}
+
+    def _thinking_on(self) -> bool:
+        """Whether the rendered generation prompt leaves the model to think first."""
+        text = self.processor.apply_chat_template(
+            [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+            tokenize=False,
+            add_generation_prompt=True,
+            **self._template_kwargs(),
+        )
+        tail = text.rsplit("<|im_start|>assistant", 1)[-1]
+        # Thinking off pre-fills an empty think block; thinking on opens one (or nothing).
+        return THINK_CLOSE not in tail
+
+    def _chat(self, request: LMRequest, num_images: int) -> list[dict[str, Any]]:
+        """The request's turns with its images in front of the first user turn's text."""
+        chat: list[dict[str, Any]] = []
+        attached = False
+        for msg in chat_messages_for_request(request):
+            role = msg.get("role", "user")
+            content: list[dict[str, Any]] = [{"type": "text", "text": msg.get("content") or ""}]
+            if role == "user" and not attached and num_images:
+                content = [{"type": "image"} for _ in range(num_images)] + content
+                attached = True
+            chat.append({"role": role, "content": content})
+        if not attached and num_images:
+            chat.insert(0, {"role": "user", "content": [{"type": "image"}] * num_images})
+        return chat
+
+    def _encode(self, request: LMRequest) -> Any:
+        images = [_to_rgb(image) for image in (resolve_images(request.images) or ())]
+        text = self.processor.apply_chat_template(
+            self._chat(request, len(images)),
+            tokenize=False,
+            add_generation_prompt=True,
+            **self._template_kwargs(),
+        )
+        if is_debug_requests():
+            logger.info("Prompt:\n%s", text)
+        return self.processor(text=[text], images=images or None, return_tensors="pt").to(
+            self.device
+        )
+
+    # --------------------------------------------------------------- generation
+
+    def _budget(self, params: SamplingParams, prompt_len: int) -> int:
+        room = self.max_length - prompt_len
+        if params.max_tokens is None:
+            return room
+        wanted = params.max_tokens + (self.thinking_tokens if self.thinking_on else 0)
+        return min(wanted, room)
+
+    def _generate_one(self, request: LMRequest, params: SamplingParams) -> LMOutput:
+        import torch
+
+        inputs = self._encode(request)
+        input_ids = inputs["input_ids"]
+        prompt_len = int(input_ids.shape[1])
+        if prompt_len >= self.max_length:
+            message = (
+                f"Qwen VL prompt length ({prompt_len}) >= max_length ({self.max_length}); "
+                "raise max_model_len"
+            )
+            return LMOutput(text="", metadata={REQUEST_ERROR_KEY: message})
+        pixel_values = inputs.get("pixel_values")
+        if pixel_values is not None:
+            pixel_values = pixel_values.to(next(self.model.parameters()).dtype)
+        with self._model_lock, torch.inference_mode():
+            generated = self.model.generate(
+                input_ids,
+                pixel_values,
+                inputs.get("image_grid_thw"),
+                max_new_tokens=self._budget(params, prompt_len),
+                eos_token_ids=self.stop_token_ids,
+            )
+        raw = self.tokenizer.decode(generated, skip_special_tokens=True)
+        text = strip_thinking(raw) if self.thinking_on else raw.strip()
+        for stop in params.stop_sequences or ():
+            if stop and stop in text:
+                text = text.split(stop)[0]
+        return LMOutput(
+            text=text.strip(),
+            logprobs=None,
+            metadata={
+                "num_tokens": len(generated),
+                "num_tokens_all": len(generated),
+                "finished_thinking": (not self.thinking_on) or THINK_CLOSE in raw,
+            },
+        )
+
+    def generate(
+        self,
+        requests: list[LMRequest],
+        sampling_params: SamplingParams | None = None,
+    ) -> list[list[LMOutput]]:
+        params = self._default_sampling_params(sampling_params)
+        if params.temperature not in (None, 0, 0.0):
+            raise ValueError("QwenVLProvider supports greedy decoding only (temperature 0)")
+        if params.max_tokens is not None and params.max_tokens <= 0:
+            raise ValueError("QwenVLProvider requires sampling max_tokens > 0 when set")
+        results: list[list[LMOutput]] = []
+        for request in requests:
+            output = self._generate_one(request, params)
+            # Greedy samples are identical; repeat rather than re-decode.
+            results.append([output] * max(params.num_samples, 1))
+        return results
+
+    def logprobs(
+        self,
+        requests: list[LMRequest],
+        sampling_params: SamplingParams | None = None,
+    ) -> list[list[LMOutput]]:
+        raise NotImplementedError("QwenVLProvider supports generation tasks only")
+
+    def describe_request(
+        self,
+        request: LMRequest,
+        sampling_params: SamplingParams | None = None,
+    ) -> dict[str, Any] | None:
+        trace = super().describe_request(request, sampling_params)
+        if trace is None:
+            return None
+        trace["provider"] = "QwenVLProvider"
+        if request.request_type != RequestType.LOGLIKELIHOOD:
+            trace["endpoint"] = "qwen3_5_vl.generate"
+            trace["input_mode"] = "input_ids+images"
+        return trace
+
+    async def agenerate(
+        self,
+        requests: list[LMRequest],
+        sampling_params: SamplingParams | None = None,
+    ) -> list[list[LMOutput]]:
+        return await asyncio.to_thread(self.generate, requests, sampling_params)
+
+    async def alogprobs(
+        self,
+        requests: list[LMRequest],
+        sampling_params: SamplingParams | None = None,
+    ) -> list[list[LMOutput]]:
+        return await asyncio.to_thread(self.logprobs, requests, sampling_params)
+
+    def get_tokenizer(self) -> Any:
+        return self.tokenizer
+
+    def close(self) -> None:
+        if hasattr(self, "model"):
+            del self.model
+        gc.collect()
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            logger.debug("Failed to clear CUDA cache", exc_info=True)
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
