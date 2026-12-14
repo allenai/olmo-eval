@@ -13,8 +13,9 @@ from olmo_eval.evals.tasks import lost_in_conversation_judge_panel
 from olmo_eval.evals.tasks.common import get_task, task_exists
 from olmo_eval.evals.tasks.lost_in_conversation import LIC_JUDGE, TASK_NAMES
 from olmo_eval.evals.tasks.lost_in_conversation_judge_panel import (
-    CLAUDE_JUDGE,
     GEMINI_JUDGE,
+    QWEN_JUDGE,
+    QWEN_JUDGE_MAX_TOKENS,
     CompatJudge,
     build_compat_judge_fn,
 )
@@ -30,11 +31,14 @@ from tests.evals.tasks.test_lost_in_conversation import (
 )
 
 PANEL_SPECS = tuple(f"{name}_judge_panel" for name in TASK_NAMES)
-GPT = "gpt-5-mini-2025-08-07"
-GEMINI = "gemini-3.6-flash"
-CLAUDE = "claude-sonnet-5-5"
-JUDGES = tuple(f"lic_judge[{model}]" for model in (GPT, GEMINI, CLAUDE))
+TERRA = "gpt-6.1-terra"
+LUNA = "gpt-6-luna"
+GEMINI = "gemini-3.8-flash"
+QWEN = "Qwen/Qwen3.8-27B"
+PANEL_MODELS = {TERRA, LUNA, GEMINI, QWEN}
+JUDGES = tuple(f"lic_judge[{model}]" for model in (TERRA, LUNA, GEMINI, QWEN))
 JSON_MODE = {"type": "json_object"}
+QWEN_ENV = {"MODEL_GATEWAY_API_KEY": "qwen-key", "QWEN_JUDGE_BASE_URL": "http://gateway.test/v1"}
 
 
 @pytest.fixture(autouse=True)
@@ -110,6 +114,12 @@ async def eager_judge(prompt: str, *, system_prompt: str | None = None) -> str:
     return json.dumps({"answer": "".join(ch for ch in reply if ch.isdigit())})
 
 
+async def thinking_eager_judge(prompt: str, *, system_prompt: str | None = None) -> str:
+    """``eager_judge`` after a thinking block that drafts a different verdict."""
+    draft = json.dumps({"response_type": "discussion"})
+    return f"<think>Draft: {draft}. No.</think>\n{await eager_judge(prompt)}"
+
+
 class TestRegistration:
     @pytest.mark.parametrize("spec", PANEL_SPECS)
     def test_panel_tasks_and_their_full_variants_are_registered(self, spec):
@@ -146,24 +156,27 @@ class TestRegistration:
             for name, scorer in _scorers(get_task("lost_in_conversation_math_judge_panel")).items()
         }
 
-        assert configs[JUDGES[0]] == {
-            "model": GPT,
-            "max_tokens": LIC_JUDGE.max_tokens,
-            "temperature": 0.0,
-            "reasoning_effort": "low",
-            "response_format": JSON_MODE,
-        }
-        assert configs[JUDGES[1]] == {
+        terra, luna, gemini, qwen = JUDGES
+
+        for name, model in ((terra, TERRA), (luna, LUNA)):
+            assert configs[name] == {
+                "model": model,
+                "max_tokens": LIC_JUDGE.max_tokens,
+                "temperature": 0.0,
+                "reasoning_effort": "low",
+                "response_format": JSON_MODE,
+            }
+        assert configs[gemini] == {
             "model": GEMINI,
             "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
             "max_tokens": LIC_JUDGE.max_tokens,
             "reasoning_effort": "low",
             "response_format": JSON_MODE,
         }
-        assert configs[JUDGES[2]] == {
-            "model": CLAUDE,
-            "base_url": "https://api.anthropic.com/v1/",
-            "max_tokens": LIC_JUDGE.max_tokens,
+        assert configs[qwen] == {
+            "model": QWEN,
+            "base_url_env": "QWEN_JUDGE_BASE_URL",
+            "max_tokens": QWEN_JUDGE_MAX_TOKENS,
             "reasoning_effort": None,
         }
 
@@ -175,7 +188,8 @@ class TestRegistration:
         assert task.config.required_secrets == (
             "OPENAI_API_KEY",
             "GEMINI_API_KEY",
-            "ANTHROPIC_API_KEY",
+            "MODEL_GATEWAY_API_KEY",
+            "QWEN_JUDGE_BASE_URL",
         )
 
     def test_the_panel_has_its_own_task_hash(self):
@@ -183,7 +197,7 @@ class TestRegistration:
         task = get_task("lost_in_conversation_math").config.to_dict()
 
         assert compute_task_hash(panel) != compute_task_hash(task)
-        assert {m["scorer"]["judge_fn"]["model"] for m in panel["metrics"]} == {GPT, GEMINI, CLAUDE}
+        assert {m["scorer"]["judge_fn"]["model"] for m in panel["metrics"]} == PANEL_MODELS
 
     def test_task_hash_tracks_a_panel_judges_settings(self, monkeypatch):
         def task_hash() -> str:
@@ -192,11 +206,11 @@ class TestRegistration:
             )
 
         default = task_hash()
-        gemini = _scorers(get_task("lost_in_conversation_actions_judge_panel"))[JUDGES[1]]
+        gemini = _scorers(get_task("lost_in_conversation_actions_judge_panel"))[JUDGES[2]]
         without_json = CompatJudge(
             model=GEMINI,
-            base_url=GEMINI_JUDGE.base_url,
             key_env=GEMINI_JUDGE.key_env,
+            base_url=GEMINI_JUDGE.base_url,
             reasoning_effort="low",
         )
         monkeypatch.setitem(gemini.__dict__, "judge_fn", build_compat_judge_fn(without_json, "x"))
@@ -224,7 +238,19 @@ class TestRegistration:
 
         assert task.config.judge_model is None
         models = {s.judge_fn.__dict__["judge_config"]["model"] for s in _scorers(task).values()}
-        assert models == {GPT, GEMINI, CLAUDE}
+        assert models == PANEL_MODELS
+
+    def test_the_qwen_endpoint_does_not_reach_the_task_hash(self, monkeypatch):
+        def task_hash() -> str:
+            return compute_task_hash(
+                get_task("lost_in_conversation_math_judge_panel").config.to_dict()
+            )
+
+        monkeypatch.setenv("QWEN_JUDGE_BASE_URL", "http://one.test/v1")
+        first = task_hash()
+        monkeypatch.setenv("QWEN_JUDGE_BASE_URL", "http://two.test/v1")
+
+        assert task_hash() == first
 
     def test_the_panel_tasks_are_not_in_the_suites(self):
         for suite in ("lost_in_conversation", "lost_in_conversation:full"):
@@ -266,16 +292,42 @@ class TestCompatJudge:
         ]
 
     @pytest.mark.anyio
-    async def test_claude_gets_no_effort_temperature_or_response_format(
-        self, fake_client, monkeypatch
-    ):
-        monkeypatch.setenv("ANTHROPIC_API_KEY", "claude-key")
+    async def test_qwen_reads_its_endpoint_from_the_environment(self, fake_client, monkeypatch):
+        for name, value in QWEN_ENV.items():
+            monkeypatch.setenv(name, value)
         client, made = fake_client('{"response_type": "discussion"}')
 
-        await build_compat_judge_fn(CLAUDE_JUDGE, "MathJudge")("q")
+        await build_compat_judge_fn(QWEN_JUDGE, "MathJudge")("q")
 
-        assert made[0].base_url == "https://api.anthropic.com/v1/"
-        assert set(client.requests[0]) == {"model", "messages", "max_tokens"}
+        assert [(c.api_key, c.base_url) for c in made] == [("qwen-key", "http://gateway.test/v1")]
+        assert client.requests == [
+            {
+                "model": QWEN,
+                "messages": [{"role": "user", "content": "q"}],
+                "max_tokens": QWEN_JUDGE_MAX_TOKENS,
+            }
+        ]
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("unset", sorted(QWEN_ENV))
+    async def test_a_missing_qwen_setting_is_named(self, fake_client, monkeypatch, unset):
+        for name, value in QWEN_ENV.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.delenv(unset)
+        _, made = fake_client()
+
+        with pytest.raises(ValueError, match=f"{unset} is required for x with {QWEN}"):
+            await build_compat_judge_fn(QWEN_JUDGE, "x")("q")
+        assert made == []
+
+    @pytest.mark.parametrize(
+        "endpoint",
+        [{}, {"base_url": "http://a.test", "base_url_env": "B"}],
+        ids=["neither", "both"],
+    )
+    def test_a_judge_needs_exactly_one_endpoint(self, endpoint):
+        with pytest.raises(ValueError, match="exactly one of base_url and base_url_env"):
+            CompatJudge(model="m", key_env="K", **endpoint)
 
     @pytest.mark.anyio
     @pytest.mark.parametrize(
@@ -320,11 +372,11 @@ class TestCompatJudge:
 
     @pytest.mark.anyio
     async def test_a_missing_key_is_named(self, fake_client, monkeypatch):
-        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+        monkeypatch.delenv("GEMINI_API_KEY", raising=False)
         _, made = fake_client()
 
-        with pytest.raises(ValueError, match="ANTHROPIC_API_KEY is required for x with claude"):
-            await build_compat_judge_fn(CLAUDE_JUDGE, "x")("q")
+        with pytest.raises(ValueError, match="GEMINI_API_KEY is required for x with gemini"):
+            await build_compat_judge_fn(GEMINI_JUDGE, "x")("q")
         assert made == []
 
 
@@ -333,24 +385,43 @@ class TestEndToEnd:
     @pytest.mark.anyio
     async def test_every_judge_judges_the_same_conversations(self, patch_judges):
         task = get_task("lost_in_conversation_math_judge_panel")
-        gpt, gemini, claude = JUDGES
-        patch_judges(task, {gpt: number_judge, gemini: discussion_judge, claude: eager_judge})
+        terra, luna, gemini, qwen = JUDGES
+        patch_judges(
+            task,
+            {
+                terra: number_judge,
+                luna: number_judge,
+                gemini: discussion_judge,
+                qwen: thinking_eager_judge,
+            },
+        )
         responses = [_response(task, task.process_doc(MATH, 0), ["a", "3360", "b", "c"])]
 
         await task.score_responses(responses, ScoringContext())
         metrics = task.compute_metrics(responses)
 
-        assert responses[0].scores == {gpt: 1.0, gemini: 0.0, claude: 1.0}
-        assert metrics["any__any__score"] == {gpt: 1.0, gemini: 0.0, claude: 1.0}
-        assert metrics["any__any__no_answer_rate"] == {gpt: 0.0, gemini: 1.0, claude: 0.0}
+        assert responses[0].scores == {terra: 1.0, luna: 1.0, gemini: 0.0, qwen: 1.0}
+        assert metrics["any__any__score"] == {terra: 1.0, luna: 1.0, gemini: 0.0, qwen: 1.0}
+        assert metrics["any__any__no_answer_rate"] == {
+            terra: 0.0,
+            luna: 0.0,
+            gemini: 1.0,
+            qwen: 0.0,
+        }
         output = responses[0].outputs[0]
-        assert [_verdicts(output, judge)["first_answer_turn"] for judge in JUDGES] == [1, None, 0]
-        assert _verdicts(output, claude)["turns"][0]["answer"] == ""
+        assert [_verdicts(output, judge)["first_answer_turn"] for judge in JUDGES] == [
+            1,
+            1,
+            None,
+            0,
+        ]
+        assert _verdicts(output, qwen)["turns"][0]["answer"] == ""
         prediction = build_predictions(responses, metrics=task.config.metrics)[0]
         assert set(prediction["model_output"][0]["scorer_results"]) == set(JUDGES)
         assert prediction["instance_metrics"]["any__any__premature_answer_rate"] == {
-            gpt: 1.0,
-            claude: 1.0,
+            terra: 1.0,
+            luna: 1.0,
+            qwen: 1.0,
         }
 
     @pytest.mark.anyio
@@ -359,17 +430,19 @@ class TestEndToEnd:
             raise RuntimeError("judge unavailable")
 
         task = get_task("lost_in_conversation_math_judge_panel:full")
-        gpt, gemini, claude = JUDGES
-        patch_judges(task, {gpt: number_judge, gemini: eager_judge, claude: unavailable})
+        terra, luna, gemini, qwen = JUDGES
+        patch_judges(
+            task, {terra: number_judge, luna: number_judge, gemini: eager_judge, qwen: unavailable}
+        )
         responses = [_response(task, task.process_doc(MATH, 0), ["It is 3360."])]
 
         with caplog.at_level(logging.WARNING):
             await task.score_responses(responses, ScoringContext())
         metrics = task.compute_metrics(responses)
 
-        assert responses[0].scores == {gpt: 1.0, gemini: 1.0}
+        assert responses[0].scores == {terra: 1.0, luna: 1.0, gemini: 1.0}
         output = responses[0].outputs[0]
-        assert set(output.metadata["scoring_errors"]) == {claude}
-        assert _verdicts(output, claude) is None
-        assert metrics["any__any__score"][gpt] == 1.0
-        assert metrics["any__any__score"][claude] == 0.0
+        assert set(output.metadata["scoring_errors"]) == {qwen}
+        assert _verdicts(output, qwen) is None
+        assert metrics["any__any__score"][terra] == 1.0
+        assert metrics["any__any__score"][qwen] == 0.0
