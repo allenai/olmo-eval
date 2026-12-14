@@ -20,7 +20,7 @@ HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
 TASKS=${TASKS:-"dense_caption pixmo_points_eval_mp sa_co_gold_point_4k_mp pixmo_count olmocr_bench cc_ocr_multi_scene_en"}
 GPUS=${GPUS:-8}; WORKSPACE=${WORKSPACE:-ai2/oe-olmo3p5-mt}; CLUSTER=${CLUSTER:-ai2/holmes}
 PRIORITY=${PRIORITY:-urgent}; TIMEOUT=${TIMEOUT:-48h}; GROUP=${GROUP:-qwen-vl-baselines}
-OLMO_CORE_SHA=${OLMO_CORE_SHA:-35e1e26e9f29aaeab91122c4e5e8e766649293d8}
+OLMO_CORE_SHA=${OLMO_CORE_SHA:-d925a550b3daaf1008c521e56ea6ce1f14d833ef}
 OLMO_EVAL_PY=${OLMO_EVAL_PY:-python}
 HF_HOME=${HF_HOME:-/weka/oe-training-default/jasonr/hf-home}
 if [[ -n $(git -C "$ROOT" status --porcelain --untracked-files=no) ]]; then
