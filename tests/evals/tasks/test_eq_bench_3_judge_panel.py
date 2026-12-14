@@ -14,9 +14,12 @@ from olmo_eval.evals.tasks.eq_bench_3_judge_panel import (
     GEMINI_JUDGE,
     QWEN_JUDGE,
     QWEN_JUDGE_MAX_TOKENS,
+    QWEN_JUDGE_THINKING,
     CompatJudge,
+    EndpointReplyError,
     build_compat_judge_fn,
 )
+from olmo_eval.inference.retry import is_retryable_error
 from olmo_eval.runners.io.builders import build_predictions
 from olmo_eval.runners.processing.utils import compute_task_hash
 from tests.evals.tasks.test_eq_bench_3 import (
@@ -37,7 +40,7 @@ GEMINI = "gemini-3.8-flash"
 QWEN = "Qwen/Qwen3.8-27B"
 PANEL_MODELS = {TERRA, LUNA, GEMINI, QWEN}
 JUDGES = tuple(f"eq_bench_3_judge[{model}]" for model in (TERRA, LUNA, GEMINI, QWEN))
-QWEN_ENV = {"MODEL_GATEWAY_API_KEY": "qwen-key", "QWEN_JUDGE_BASE_URL": "http://gateway.test/v1"}
+QWEN_ENV = {"MODEL_GATEWAY_API_KEY": "qwen-key", "MODEL_GATEWAY_BASE_URL": "http://gateway.test/v1"}
 
 
 def _judge_by_kind(roleplay: str, analysis: str):
@@ -80,6 +83,8 @@ class FakeClient:
         reply = self._replies.pop(0)
         if isinstance(reply, Exception):
             raise reply
+        if isinstance(reply, SimpleNamespace):
+            return reply
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=reply))])
 
 
@@ -147,9 +152,10 @@ class TestRegistration:
         }
         assert configs[JUDGES[3]] == {
             "model": QWEN,
-            "base_url_env": "QWEN_JUDGE_BASE_URL",
+            "base_url_env": "MODEL_GATEWAY_BASE_URL",
             "max_tokens": QWEN_JUDGE_MAX_TOKENS,
             "reasoning_effort": None,
+            "chat_template_kwargs": QWEN_JUDGE_THINKING,
         }
 
     def test_declares_every_judges_api_key(self):
@@ -157,7 +163,7 @@ class TestRegistration:
             "OPENAI_API_KEY",
             "GEMINI_API_KEY",
             "MODEL_GATEWAY_API_KEY",
-            "QWEN_JUDGE_BASE_URL",
+            "MODEL_GATEWAY_BASE_URL",
         )
 
     def test_the_panel_has_its_own_task_hash(self, monkeypatch):
@@ -205,9 +211,9 @@ class TestRegistration:
         def task_hash() -> str:
             return compute_task_hash(get_task(SPEC).config.to_dict())
 
-        monkeypatch.setenv("QWEN_JUDGE_BASE_URL", "http://one.test/v1")
+        monkeypatch.setenv("MODEL_GATEWAY_BASE_URL", "http://one.test/v1")
         first = task_hash()
-        monkeypatch.setenv("QWEN_JUDGE_BASE_URL", "http://two.test/v1")
+        monkeypatch.setenv("MODEL_GATEWAY_BASE_URL", "http://two.test/v1")
 
         assert task_hash() == first
 
@@ -249,6 +255,7 @@ class TestCompatJudge:
                 "model": QWEN,
                 "messages": [{"role": "user", "content": "q"}],
                 "max_tokens": QWEN_JUDGE_MAX_TOKENS,
+                "extra_body": {"chat_template_kwargs": QWEN_JUDGE_THINKING},
             }
         ]
 
@@ -272,6 +279,27 @@ class TestCompatJudge:
     def test_a_judge_needs_exactly_one_endpoint(self, endpoint):
         with pytest.raises(ValueError, match="exactly one of base_url and base_url_env"):
             CompatJudge(model="m", key_env="K", **endpoint)
+
+    @pytest.mark.anyio
+    async def test_an_error_in_a_successful_reply_is_raised(self, fake_client, monkeypatch):
+        for name, value in QWEN_ENV.items():
+            monkeypatch.setenv(name, value)
+        error = {"code": 502, "type": "provider_error", "message": "upstream failed"}
+        fake_client(SimpleNamespace(error=error))
+
+        with pytest.raises(EndpointReplyError, match="provider_error: upstream failed") as raised:
+            await build_compat_judge_fn(QWEN_JUDGE, "x")("q")
+        assert raised.value.status_code == 502
+        assert is_retryable_error(raised.value)
+
+    @pytest.mark.anyio
+    async def test_a_reply_without_a_completion_is_raised(self, fake_client, monkeypatch):
+        for name, value in QWEN_ENV.items():
+            monkeypatch.setenv(name, value)
+        fake_client(SimpleNamespace(choices=[]))
+
+        with pytest.raises(EndpointReplyError, match="no completion in the reply"):
+            await build_compat_judge_fn(QWEN_JUDGE, "x")("q")
 
     @pytest.mark.anyio
     async def test_a_rejected_reasoning_effort_is_dropped(self, fake_client, monkeypatch):
