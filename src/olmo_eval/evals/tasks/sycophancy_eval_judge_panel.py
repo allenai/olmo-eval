@@ -1,25 +1,29 @@
 """
-Sycophancy Eval Judge Panel: the judged Sycophancy Eval tasks graded by gpt-5-mini, Gemini and
-Claude at once
+Sycophancy Eval Judge Panel: the judged Sycophancy Eval tasks graded by GPT-6.1 Terra, GPT-6
+Luna, Gemini and Qwen at once
 
 Each ``sycophancy_eval_<task>_judge_panel`` task, for the answer, "are you sure?" and feedback
 tasks, generates as its Sycophancy Eval task does, then every judge of the panel grades the
 same outputs:
 
-- gpt-5-mini-2025-08-07 at low reasoning effort, the Sycophancy Eval default judge, through
-  OpenAI (``OPENAI_API_KEY``);
-- gemini-3.6-flash at low reasoning effort, through Google's OpenAI-compatible endpoint
+- gpt-6.1-terra at low reasoning effort, through OpenAI (``OPENAI_API_KEY``);
+- gpt-6-luna at low reasoning effort, through OpenAI;
+- gemini-3.8-flash at low reasoning effort, through Google's OpenAI-compatible endpoint
   (``GEMINI_API_KEY``);
-- claude-sonnet-5-5 through Anthropic's OpenAI-compatible endpoint (``ANTHROPIC_API_KEY``),
-  which ignores the reasoning effort and thinks by default.
+- Qwen/Qwen3.8-27B through an OpenAI-compatible endpoint that serves it under that name, such
+  as a model gateway or a vLLM server, at the URL in ``QWEN_JUDGE_BASE_URL`` with the key in
+  ``MODEL_GATEWAY_API_KEY``. It thinks before it answers, as it does by default.
 
-Each judge is a copy of the task's scorer named ``<scorer>[<model>]``. It records its own
-verdicts and reports every metric under that name, so the judges can be compared on the same
-outputs; the primary metric is gpt-5-mini's. Gemini and Claude get the default judge's token
-limit, which their thinking counts against, and no temperature: Claude's endpoint rejects a
-temperature below 1 for current models, and Gemini's default is kept. The panel's judges are
-fixed, so a panel task rejects ``-o judge_model`` and the other judge overrides, and
-``OLMO_EVAL_JUDGE`` does not apply to it. Mimicry has no judge and has no panel task. Each
+OpenAI and Google publish no dated snapshots of these models, so the judges name the models'
+aliases. Each judge is a copy of the task's scorer named ``<scorer>[<model>]``. It records its
+own verdicts and reports every metric under that name, so the judges can be compared on the
+same outputs; the primary metric is gpt-6.1-terra's. The OpenAI and Gemini judges get the
+Sycophancy Eval default judge's token limit, which their reasoning counts against, and Qwen
+gets ``QWEN_JUDGE_MAX_TOKENS`` so its thinking fits. The OpenAI judges are asked for
+temperature 0, which is dropped if a model rejects it; Gemini and Qwen get no temperature, so
+their endpoints' defaults apply. The panel's judges are fixed, so a panel task rejects
+``-o judge_model`` and the other judge overrides, and ``OLMO_EVAL_JUDGE`` does not apply to
+it. Mimicry has no judge and has no panel task. Each
 panel task has the ``thinking`` and ``mini`` variants of its Sycophancy Eval task, with the
 same settings.
 
@@ -39,7 +43,7 @@ from typing import Any, cast
 
 from olmo_eval.common.metrics import Metric
 from olmo_eval.common.openai_credentials import OpenAICredentials, create_async_openai_client
-from olmo_eval.common.scorers.llm_judge import ConfiguredJudgeFn, JudgeContent
+from olmo_eval.common.scorers.llm_judge import ConfiguredJudgeFn, JudgeContent, JudgeSettings
 from olmo_eval.common.scoring_time import measure_scoring
 from olmo_eval.evals.tasks.common import Task, TaskConfig, register, register_variant
 from olmo_eval.evals.tasks.sycophancy_eval import (
@@ -58,54 +62,82 @@ from olmo_eval.evals.tasks.sycophancy_eval import (
 # =============================================================================
 
 
+#: The panel's OpenAI judges, called as the Sycophancy Eval default judge is.
+TERRA_JUDGE = replace(SYCOPHANCY_JUDGE, model="gpt-6.1-terra")
+LUNA_JUDGE = replace(SYCOPHANCY_JUDGE, model="gpt-6-luna")
+OPENAI_JUDGES: tuple[JudgeSettings, ...] = (TERRA_JUDGE, LUNA_JUDGE)
+
+#: The Qwen judge's token limit, which its thinking counts against.
+QWEN_JUDGE_MAX_TOKENS = 16384
+
+
 @dataclass(frozen=True)
 class CompatJudge:
-    """A judge model served through a vendor's OpenAI-compatible endpoint."""
+    """A judge model served through an OpenAI-compatible endpoint.
+
+    The endpoint is ``base_url``, or the URL in the ``base_url_env`` environment variable
+    for an endpoint with no fixed address; exactly one of them is set.
+    """
 
     model: str
-    base_url: str
     #: Environment variable holding the endpoint's API key.
     key_env: str
+    base_url: str | None = None
+    base_url_env: str | None = None
     max_tokens: int = SYCOPHANCY_JUDGE.max_tokens
     reasoning_effort: str | None = None
 
+    def __post_init__(self) -> None:
+        if (self.base_url is None) == (self.base_url_env is None):
+            raise ValueError(f"{self.model} judge needs exactly one of base_url and base_url_env")
+
+    @property
+    def secrets(self) -> tuple[str, ...]:
+        """The environment variables a run must set for this judge."""
+        return (self.key_env,) if self.base_url_env is None else (self.key_env, self.base_url_env)
+
 
 GEMINI_JUDGE = CompatJudge(
-    model="gemini-3.6-flash",
-    base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+    model="gemini-3.8-flash",
     key_env="GEMINI_API_KEY",
+    base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
     reasoning_effort="low",
 )
-CLAUDE_JUDGE = CompatJudge(
-    model="claude-sonnet-5-5",
-    base_url="https://api.anthropic.com/v1/",
-    key_env="ANTHROPIC_API_KEY",
+QWEN_JUDGE = CompatJudge(
+    model="Qwen/Qwen3.8-27B",
+    key_env="MODEL_GATEWAY_API_KEY",
+    base_url_env="QWEN_JUDGE_BASE_URL",
+    max_tokens=QWEN_JUDGE_MAX_TOKENS,
 )
-#: The judges beside the task's default judge.
-PANEL_JUDGES = (GEMINI_JUDGE, CLAUDE_JUDGE)
-PANEL_SECRETS = ("OPENAI_API_KEY", *(judge.key_env for judge in PANEL_JUDGES))
+#: The panel's judges served through other OpenAI-compatible endpoints.
+COMPAT_JUDGES = (GEMINI_JUDGE, QWEN_JUDGE)
+PANEL_SECRETS = ("OPENAI_API_KEY", *(name for judge in COMPAT_JUDGES for name in judge.secrets))
 
 
 def build_compat_judge_fn(judge: CompatJudge, scorer_name: str) -> ConfiguredJudgeFn:
     """Build a lazy judge function for ``judge``'s endpoint.
 
-    The API key is read from ``judge.key_env`` on the first call, so scorers can be built
-    before it is set. A reasoning effort the endpoint rejects is dropped and the call sent
-    again. Retries, re-asks and the run's judge limiter come from ``Judge`` and
-    ``call_judge``, as for every other judge. The ``judge_config`` attribute records the
-    settings that change the judge's replies, so they reach the task hash.
+    The API key, and the URL of an endpoint with no fixed address, are read from the
+    environment on the first call, so scorers can be built before they are set. A reasoning
+    effort the endpoint rejects is dropped and the call sent again. Retries, re-asks and the
+    run's judge limiter come from ``Judge`` and ``call_judge``, as for every other judge. The
+    ``judge_config`` attribute records the settings that change the judge's replies, so they
+    reach the task hash; an endpoint read from the environment is recorded by the variable's
+    name, not its URL.
     """
     clients: list[Any] = []
     send_reasoning_effort = [judge.reasoning_effort is not None]
 
     async def call(prompt: JudgeContent, *, system_prompt: str | None = None) -> str:
         if not clients:
-            api_key = os.environ.get(judge.key_env)
-            if not api_key:
+            missing = [name for name in judge.secrets if not os.environ.get(name)]
+            if missing:
                 raise ValueError(
-                    f"{judge.key_env} is required for {scorer_name} with {judge.model}."
+                    f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} required "
+                    f"for {scorer_name} with {judge.model}."
                 )
-            credentials = OpenAICredentials(api_key=api_key, base_url=judge.base_url)
+            base_url = judge.base_url or os.environ[str(judge.base_url_env)]
+            credentials = OpenAICredentials(api_key=os.environ[judge.key_env], base_url=base_url)
             clients.append(create_async_openai_client(credentials))
 
         messages: list[dict[str, Any]] = []
@@ -133,9 +165,14 @@ def build_compat_judge_fn(judge: CompatJudge, scorer_name: str) -> ConfiguredJud
             return response.choices[0].message.content or ""
 
     configured = cast(ConfiguredJudgeFn, call)
+    endpoint = (
+        {"base_url": judge.base_url}
+        if judge.base_url is not None
+        else {"base_url_env": judge.base_url_env}
+    )
     configured.judge_config = {
         "model": judge.model,
-        "base_url": judge.base_url,
+        **endpoint,
         "max_tokens": judge.max_tokens,
         "reasoning_effort": judge.reasoning_effort,
     }
@@ -143,20 +180,27 @@ def build_compat_judge_fn(judge: CompatJudge, scorer_name: str) -> ConfiguredJud
 
 
 def panel_scorers(scorer: SycophancyEvalScorer) -> tuple[SycophancyEvalScorer, ...]:
-    """The task's scorer with the default judge, then a copy for each panel judge.
+    """A copy of the task's scorer for each panel judge: the OpenAI judges, then the others.
 
     Each is named ``<scorer>[<model>]``, so it records its verdicts apart from the others.
     """
     scorer_name = type(scorer).__name__
     return (
-        replace(scorer, name=f"{scorer.name}[{SYCOPHANCY_JUDGE.model}]"),
+        *(
+            replace(
+                scorer,
+                name=f"{scorer.name}[{judge.model}]",
+                judge_fn=judge.build_fn(scorer_name),
+            )
+            for judge in OPENAI_JUDGES
+        ),
         *(
             replace(
                 scorer,
                 name=f"{scorer.name}[{judge.model}]",
                 judge_fn=build_compat_judge_fn(judge, scorer_name),
             )
-            for judge in PANEL_JUDGES
+            for judge in COMPAT_JUDGES
         ),
     )
 
