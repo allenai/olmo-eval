@@ -38,7 +38,7 @@ SHORT=$(basename "$MODEL" | tr '[:upper:].' '[:lower:]-')
   beaker launch -n "qwenvl-$SHORT${THINKING:+-think$THINKING}${TAG:+-$TAG}" -m "$MODEL" "${TASK_ARGS[@]}" \
   --harness default -o provider.kind=olmo_core_vlm -o provider.num_instances="$GPUS" "${PROV[@]}" \
   -o "provider.package=https://github.com/allenai/OLMo-core.git@$OLMO_CORE_SHA" \
-  -o 'provider.dependencies=["flash-linear-attention==0.5.2"]' \
+  -o 'provider.dependencies=["flash-linear-attention==0.5.2", "torchvision==0.25.0"]' \
   -c "$CLUSTER" --gpus "$GPUS" -p "$PRIORITY" --no-preemptible -T "$TIMEOUT" \
   -w "$WORKSPACE" "${BUD[@]}" -g "$GROUP" \
   --env "HF_HOME=$HF_HOME" --env OLMO_EVAL_PROVIDER_INIT_TIMEOUT=3600 --env OMP_NUM_THREADS=8 \
