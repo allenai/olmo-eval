@@ -357,9 +357,23 @@ class TestJudgeReplies:
 
         assert parse_rubric_scores(reply) == {"warmth": 12.0, "pragmatic_ei": 15.0, "flag": 1.0}
 
-    @pytest.mark.parametrize("reply", ["nothing", '{"chain_of_thought_reasoning": "x"}', "[1]"])
+    @pytest.mark.parametrize(
+        "reply",
+        [
+            "nothing",
+            '{"chain_of_thought_reasoning": "x"}',
+            "[1]",
+            '<think>Draft: {"warmth": 3}',
+        ],
+    )
     def test_replies_without_scores(self, reply):
         assert parse_rubric_scores(reply) is None
+
+    @pytest.mark.parametrize("opening", ["<think>", ""], ids=["tagged", "template-opened"])
+    def test_scores_are_read_after_a_judges_thinking(self, opening):
+        reply = f'{opening}Draft: {{"warmth": 3}}. Raise it.</think>\n{{"warmth": 12}}'
+
+        assert parse_rubric_scores(reply) == {"warmth": 12.0}
 
     def test_conversation_scores_count_only_the_reference_criteria(self):
         standard = {k: float(v) for k, v in STANDARD_SCORES.items()}

@@ -25,7 +25,7 @@ scored as in the reference's ``core/benchmark.py`` and ``core/conversation.py``:
 - The judge sees the conversation with role-play and drafting replies rebuilt from their
   parsed sections, analysis replies as written, and the debrief, in the rubric prompt with
   ``*`` and ``#`` removed. Its JSON reply is read with the reference's lenient parser,
-  which counts a boolean as 0 or 1.
+  which counts a boolean as 0 or 1, after any thinking block a reasoning judge wrote.
 - A role-play or drafting conversation scores the mean of the qualitative criteria the
   reference counts (demonstrated_empathy, pragmatic_ei, depth_of_insight, social_dexterity,
   emotional_reasoning, message_tailoring); an analysis scores the mean of its six criteria.
@@ -411,9 +411,11 @@ def parse_rubric_scores(reply: str) -> dict[str, float] | None:
 
     Follows the reference's ``_parse_rubric_scores``: numbers are kept, booleans as 0 or 1,
     and other values except the reasoning are searched for a number such as the 15 in "15/20".
+    A reasoning judge's thinking block is dropped first, so a draft of the scores inside it is
+    not read, and a block that never closed leaves no scores.
     """
     try:
-        parsed = robust_json_loads(reply)
+        parsed = robust_json_loads(visible_response(reply))
     except json.JSONDecodeError:
         return None
     if not isinstance(parsed, dict):
