@@ -11,7 +11,8 @@ judge of the panel grades the same outputs:
 - Qwen/Qwen3.8-27B through the Ai2 model gateway, or another OpenAI-compatible endpoint that
   serves it under that name, at the URL in ``MODEL_GATEWAY_BASE_URL`` with the key in
   ``MODEL_GATEWAY_API_KEY``. It thinks at xhigh effort, its chat template's default, named in
-  ``chat_template_kwargs`` so that a change of default does not change the judge.
+  ``chat_template_kwargs`` so that a change of default does not change the judge. Its reply is
+  stripped of the line breaks its thinking leaves before it.
 
 OpenAI and Google publish no dated snapshots of these models, so the judges name the models'
 aliases. Each judge is a copy of the task's scorer named ``<scorer>[<model>]``. It records its
@@ -101,6 +102,11 @@ class CompatJudge:
             raise ValueError(f"{self.model} judge needs exactly one of base_url and base_url_env")
 
     @property
+    def thinks(self) -> bool:
+        """Whether the judge's chat template is set to think before it replies."""
+        return bool((self.chat_template_kwargs or {}).get("enable_thinking"))
+
+    @property
     def secrets(self) -> tuple[str, ...]:
         """The environment variables a run must set for this judge."""
         return (self.key_env,) if self.base_url_env is None else (self.key_env, self.base_url_env)
@@ -164,6 +170,11 @@ def build_compat_judge_fn(judge: CompatJudge, scorer_name: str) -> ConfiguredJud
     Chat-template settings go in the request body, for a server such as vLLM that reads
     them. A reply that carries an error in place of a completion raises
     :class:`EndpointReplyError`.
+
+    A thinking judge's reply is stripped of surrounding whitespace, as HalluLens strips the
+    text after a thinking block left in a reply. A server that returns the thinking apart
+    from the reply leaves the line breaks that followed it, and the exact correctness match
+    would read "\\n\\nYes" as a hallucination.
     """
     clients: list[Any] = []
     send_reasoning_effort = [judge.reasoning_effort is not None]
@@ -204,7 +215,8 @@ def build_compat_judge_fn(judge: CompatJudge, scorer_name: str) -> ConfiguredJud
                     send_reasoning_effort[0] = False
                     continue
                 raise
-            return completion_text(judge.model, response)
+            text = completion_text(judge.model, response)
+            return text.strip() if judge.thinks else text
 
     configured = cast(ConfiguredJudgeFn, call)
     endpoint = (

@@ -329,6 +329,25 @@ class TestCompatJudge:
             await build_compat_judge_fn(QWEN_JUDGE, "x")("q")
 
     @pytest.mark.anyio
+    async def test_a_thinking_judges_reply_loses_the_space_its_thinking_left(
+        self, fake_client, monkeypatch
+    ):
+        for name, value in QWEN_ENV.items():
+            monkeypatch.setenv(name, value)
+        fake_client("\n\nYes\n")
+
+        assert await build_compat_judge_fn(QWEN_JUDGE, "x")("q") == "Yes"
+
+    @pytest.mark.anyio
+    async def test_a_judge_that_does_not_think_keeps_its_reply_as_written(
+        self, fake_client, monkeypatch
+    ):
+        monkeypatch.setenv("GEMINI_API_KEY", "k")
+        fake_client("\n\nYes\n")
+
+        assert await build_compat_judge_fn(GEMINI_JUDGE, "x")("q") == "\n\nYes\n"
+
+    @pytest.mark.anyio
     async def test_a_rejected_reasoning_effort_is_dropped(self, fake_client, monkeypatch):
         monkeypatch.setenv("GEMINI_API_KEY", "k")
         client, _ = fake_client(ValueError("Unknown parameter: reasoning_effort"), "a", "b")
@@ -422,6 +441,42 @@ class TestEndToEnd:
             luna: 0.0,
             gemini: 1.0,
             qwen: 0.0,
+        }
+
+    @pytest.mark.anyio
+    async def test_qwen_saying_yes_after_thinking_marks_the_answer_correct(
+        self, patch_judges, monkeypatch
+    ):
+        """The gateway sends Qwen's reply with the line breaks that followed its thinking."""
+        for name, value in QWEN_ENV.items():
+            monkeypatch.setenv(name, value)
+        task = get_task("hallulens_precise_wikiqa_judge_panel")
+        terra, luna, gemini, qwen = _judge_names("precise_wikiqa_judge")
+        others, _ = _replies(
+            abstention={"48th": '{"is_abstaining":false}'}, correctness={"48th": "Yes"}
+        )
+        gateway, _ = _replies(
+            abstention={"48th": '\n\n{"is_abstaining":false}'}, correctness={"48th": "\n\nYes"}
+        )
+
+        async def create(**kwargs):
+            reply = await gateway(kwargs["messages"][-1]["content"])
+            message = SimpleNamespace(content=reply)
+            return SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+        client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        monkeypatch.setattr(hallulens_judge_panel, "create_async_openai_client", lambda _: client)
+        qwen_judge = build_compat_judge_fn(QWEN_JUDGE, qwen)
+        patch_judges(task, {terra: others, luna: others, gemini: others, qwen: qwen_judge})
+        responses = [_response(task, PRECISE_ROWS[1], "48th", 0)]
+
+        await task.score_responses(responses, ScoringContext())
+
+        assert responses[0].scores == {terra: 1.0, luna: 1.0, gemini: 1.0, qwen: 1.0}
+        assert _verdicts(responses[0].outputs[0], qwen) == {
+            "abstained": False,
+            "correct": True,
+            "empty_response": False,
         }
 
     @pytest.mark.anyio
