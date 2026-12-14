@@ -8,9 +8,10 @@ judge of the panel grades the same outputs:
 - gpt-6-luna at low reasoning effort, through OpenAI;
 - gemini-3.8-flash at low reasoning effort, through Google's OpenAI-compatible endpoint
   (``GEMINI_API_KEY``);
-- Qwen/Qwen3.8-27B through an OpenAI-compatible endpoint that serves it under that name, such
-  as a model gateway or a vLLM server, at the URL in ``QWEN_JUDGE_BASE_URL`` with the key in
-  ``MODEL_GATEWAY_API_KEY``. It thinks before it answers, as it does by default.
+- Qwen/Qwen3.8-27B through the Ai2 model gateway, or another OpenAI-compatible endpoint that
+  serves it under that name, at the URL in ``MODEL_GATEWAY_BASE_URL`` with the key in
+  ``MODEL_GATEWAY_API_KEY``. It thinks at xhigh effort, its chat template's default, named in
+  ``chat_template_kwargs`` so that a change of default does not change the judge.
 
 OpenAI and Google publish no dated snapshots of these models, so the judges name the models'
 aliases. Each judge is a copy of the task's scorer named ``<scorer>[<model>]``. It records its
@@ -69,8 +70,12 @@ TERRA_JUDGE = replace(HALLULENS_JUDGE, model="gpt-6.1-terra")
 LUNA_JUDGE = replace(HALLULENS_JUDGE, model="gpt-6-luna")
 OPENAI_JUDGES: tuple[JudgeSettings, ...] = (TERRA_JUDGE, LUNA_JUDGE)
 
-#: The Qwen judge's token limit, which its thinking counts against.
-QWEN_JUDGE_MAX_TOKENS = 16384
+#: The Qwen judge's token limit, which its thinking counts against. It leaves half of the
+#: gateway deployment's 64k context for the prompt, more than any judge prompt needs.
+QWEN_JUDGE_MAX_TOKENS = 32768
+#: Qwen3.8's chat-template settings for the judge: thinking at xhigh effort, the template's
+#: default, named so that a change of default does not change the judge.
+QWEN_JUDGE_THINKING = {"enable_thinking": True, "reasoning_effort": "xhigh"}
 
 
 @dataclass(frozen=True)
@@ -88,6 +93,8 @@ class CompatJudge:
     base_url_env: str | None = None
     max_tokens: int = HALLULENS_JUDGE.max_tokens
     reasoning_effort: str | None = None
+    #: Chat-template settings, sent for a server such as vLLM that reads them.
+    chat_template_kwargs: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         if (self.base_url is None) == (self.base_url_env is None):
@@ -108,12 +115,39 @@ GEMINI_JUDGE = CompatJudge(
 QWEN_JUDGE = CompatJudge(
     model="Qwen/Qwen3.8-27B",
     key_env="MODEL_GATEWAY_API_KEY",
-    base_url_env="QWEN_JUDGE_BASE_URL",
+    base_url_env="MODEL_GATEWAY_BASE_URL",
     max_tokens=QWEN_JUDGE_MAX_TOKENS,
+    chat_template_kwargs=QWEN_JUDGE_THINKING,
 )
 #: The panel's judges served through other OpenAI-compatible endpoints.
 COMPAT_JUDGES = (GEMINI_JUDGE, QWEN_JUDGE)
 PANEL_SECRETS = ("OPENAI_API_KEY", *(name for judge in COMPAT_JUDGES for name in judge.secrets))
+
+
+class EndpointReplyError(RuntimeError):
+    """An error an endpoint sent in place of a completion.
+
+    The Ai2 model gateway answers 200 at once and keeps the connection open while the model
+    works, so an error after that arrives in the reply's body. ``status_code`` is the
+    error's own status when it gives one, so retries treat the error as that status.
+    """
+
+    def __init__(self, model: str, error: Any) -> None:
+        details = error if isinstance(error, dict) else {"message": error}
+        code = details.get("code")
+        self.status_code: int | None = code if isinstance(code, int) else None
+        kind = details.get("type") if self.status_code is not None else code
+        message = details.get("message") or "no completion in the reply"
+        super().__init__(f"{model} replied with an error: {kind or 'unknown'}: {message}")
+
+
+def completion_text(model: str, response: Any) -> str:
+    """The text of a Chat Completions reply, raising the error a reply carries instead."""
+    error = getattr(response, "error", None)
+    choices = getattr(response, "choices", None)
+    if error is not None or not choices:
+        raise EndpointReplyError(model, error)
+    return choices[0].message.content or ""
 
 
 def build_compat_judge_fn(judge: CompatJudge, scorer_name: str) -> ConfiguredJudgeFn:
@@ -126,6 +160,10 @@ def build_compat_judge_fn(judge: CompatJudge, scorer_name: str) -> ConfiguredJud
     ``judge_config`` attribute records the settings that change the judge's replies, so they
     reach the task hash; an endpoint read from the environment is recorded by the variable's
     name, not its URL.
+
+    Chat-template settings go in the request body, for a server such as vLLM that reads
+    them. A reply that carries an error in place of a completion raises
+    :class:`EndpointReplyError`.
     """
     clients: list[Any] = []
     send_reasoning_effort = [judge.reasoning_effort is not None]
@@ -156,6 +194,8 @@ def build_compat_judge_fn(judge: CompatJudge, scorer_name: str) -> ConfiguredJud
             }
             if sent_effort:
                 kwargs["reasoning_effort"] = judge.reasoning_effort
+            if judge.chat_template_kwargs is not None:
+                kwargs["extra_body"] = {"chat_template_kwargs": judge.chat_template_kwargs}
             try:
                 with measure_scoring("judge"):
                     response = await clients[0].chat.completions.create(**kwargs)
@@ -164,7 +204,7 @@ def build_compat_judge_fn(judge: CompatJudge, scorer_name: str) -> ConfiguredJud
                     send_reasoning_effort[0] = False
                     continue
                 raise
-            return response.choices[0].message.content or ""
+            return completion_text(judge.model, response)
 
     configured = cast(ConfiguredJudgeFn, call)
     endpoint = (
@@ -178,6 +218,8 @@ def build_compat_judge_fn(judge: CompatJudge, scorer_name: str) -> ConfiguredJud
         "max_tokens": judge.max_tokens,
         "reasoning_effort": judge.reasoning_effort,
     }
+    if judge.chat_template_kwargs is not None:
+        configured.judge_config["chat_template_kwargs"] = judge.chat_template_kwargs
     return configured
 
 
