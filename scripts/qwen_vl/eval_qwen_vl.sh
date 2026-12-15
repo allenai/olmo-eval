@@ -30,6 +30,10 @@ TASK_ARGS=()
 for t in $TASKS; do
   TASK_ARGS+=(-t "$t" -o prompt_templates=qwen)
   [[ -n ${LIMIT:-} ]] && TASK_ARGS+=(-o "limit=$LIMIT")
+  # Task packages install after provider packages. olmOCR-Bench's olmocr[bench] pulls
+  # cached-path, which caps huggingface-hub < 2, while Qwen4's transformers 5.27 needs >= 2.4: put
+  # hub back last (cached-path's cap is declared, not checked at import).
+  [[ $MODEL == *Qwen4* && $t == olmocr_bench ]] && TASK_ARGS+=(-o 'dependencies=["pillow", "pymupdf", "huggingface-hub", "olmocr[bench]==0.4.27", "numpy", "huggingface-hub>=2.4"]')
 done
 PROV=(-o "provider.kwargs.dtype=${DTYPE:-bfloat16}" -o "provider.kwargs.batch_size=${BATCH:-32}")
 [[ -n ${THINKING:-} ]] && PROV+=(-o "provider.kwargs.thinking=$THINKING")
