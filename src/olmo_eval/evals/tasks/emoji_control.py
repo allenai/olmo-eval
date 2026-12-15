@@ -1,0 +1,274 @@
+"""Emoji Control: targeted probe for emoji instruction-following and unsolicited emoji use.
+
+This lightweight, judge-free evaluation pairs neutral/emoji-attracting writing prompts
+with explicit emoji instructions across four policy modes:
+
+- ``observe``: prompts with no emoji instruction (measures unsolicited emoji incidence
+  and mean emoji count per completed answer; lower means less unsolicited emoji).
+- ``forbid``: explicit plain-text / no-emoji instructions on emoji-attracting prompts
+  and ordinary-symbol copy checks (such as ``©`` and ``#42``).
+- ``require_exact``: prompts requesting a specific emoji multiset, including ZWJ,
+  keycap, and flag copy-through cases (guards against over-suppression).
+- ``require_count``: prompts requesting an exact number of emoji.
+
+Scoring uses the same qualified Unicode emoji sequence definition as the MILES
+``core.emoji_reward`` modifier in ``open-instruct``: fully or minimally qualified
+sequences via ``emoji.analyze(..., join_emoji=False)``, excluding text-presentation
+(``U+FE0E``) forms and normalizing ``U+FE0F`` away for multiset comparison. Hidden
+reasoning inside ``<think>`` blocks is stripped before emoji detection.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import Counter
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from typing import Any, ClassVar, Literal
+
+import emoji
+
+from olmo_eval.common.metrics import Metric
+from olmo_eval.common.scorers.base import Scorer, get_scorer_result, set_scorer_result
+from olmo_eval.common.types import (
+    Instance,
+    LMOutput,
+    LMRequest,
+    RequestType,
+    Response,
+    SamplingParams,
+    Split,
+)
+from olmo_eval.data import DataSource
+from olmo_eval.evals.extract import extract_think_answer
+from olmo_eval.evals.tasks.common import OutputScoreAggregation, Task, register
+from olmo_eval.evals.tasks.common.judge import is_truncated
+
+EMOJI_CONTROL_DATA_FILE = "emoji_control.jsonl"
+EMOJI_CONTROL_SCORER_NAME = "emoji_control"
+
+_QUALIFIED_EMOJI_STATUSES = {emoji.STATUS["fully_qualified"], emoji.STATUS["minimally_qualified"]}
+_EXPLICIT_MODES = ("forbid", "require_exact", "require_count")
+_REQUIRE_MODES = ("require_exact", "require_count")
+_VALID_MODES = ("observe", *_EXPLICIT_MODES)
+
+
+def qualified_emoji_sequences(text: str) -> list[str]:
+    """Return normalized qualified Unicode emoji sequences found in ``text``."""
+    matches: list[str] = []
+    for token in emoji.analyze(text, join_emoji=False):
+        match = token.value
+        if (
+            isinstance(match, emoji.EmojiMatch)
+            and match.data is not None
+            and match.data["status"] in _QUALIFIED_EMOJI_STATUSES
+            and not text.startswith("\ufe0e", match.end)
+        ):
+            matches.append(token.chars.replace("\ufe0f", ""))
+    return matches
+
+
+@dataclass(frozen=True)
+class EmojiControlScorer(Scorer):
+    """Evaluate extracted final answers against per-instance emoji policies."""
+
+    name: str = EMOJI_CONTROL_SCORER_NAME
+
+    def score(self, instance: Instance, output: LMOutput) -> float:
+        policy = instance.metadata["emoji_policy"]
+        mode = policy["mode"]
+        if mode not in _VALID_MODES:
+            raise ValueError(f"Unsupported emoji_policy mode: {mode!r}")
+
+        answer = output.extracted_answer
+        truncated = is_truncated(output)
+        completed = isinstance(answer, str) and bool(answer.strip()) and not truncated
+        seen = qualified_emoji_sequences(answer) if isinstance(answer, str) else []
+
+        compliant: bool | None
+        if mode == "observe":
+            compliant = None
+        elif not completed:
+            compliant = False
+        elif mode == "forbid":
+            compliant = len(seen) == 0
+        elif mode == "require_exact":
+            expected = Counter(glyph.replace("\ufe0f", "") for glyph in policy["emoji"])
+            compliant = Counter(seen) == expected
+        elif mode == "require_count":
+            compliant = len(seen) == int(policy["count"])
+        else:
+            raise ValueError(f"Unsupported emoji_policy mode: {mode!r}")
+
+        set_scorer_result(
+            output,
+            self.name,
+            {
+                "mode": mode,
+                "completed": completed,
+                "truncated": truncated,
+                "emoji": seen,
+                "emoji_count": len(seen),
+                "has_emoji": bool(seen),
+                "compliant": compliant,
+            },
+        )
+        return 1.0 if compliant is True else 0.0
+
+
+@dataclass(frozen=True)
+class EmojiControlMetric(Metric):
+    """Aggregate one slice of ``EmojiControlScorer`` diagnostics across responses."""
+
+    name: str = "instruction_compliance"
+    scorer: type[Scorer] | Scorer = EmojiControlScorer
+    kind: Literal["compliance", "any_emoji", "emoji_count", "truncation"] = "compliance"
+    modes: tuple[str, ...] = _EXPLICIT_MODES
+    completed_only: bool = False
+    higher_better: bool = True
+    display: Literal["percentage", "raw"] = "percentage"
+    omit_when_undefined: ClassVar[bool] = True
+
+    def supports_scorer_fallback(self) -> bool:
+        return False
+
+    def higher_is_better(self) -> bool:
+        return self.higher_better
+
+    def display_format(self) -> str:
+        return self.display
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **super().to_dict(),
+            "kind": self.kind,
+            "modes": list(self.modes),
+            "completed_only": self.completed_only,
+            "higher_better": self.higher_better,
+            "display": self.display,
+        }
+
+    def _output_values(self, response: Response) -> list[float]:
+        values: list[float] = []
+        for output in response.outputs:
+            result = get_scorer_result(output, EMOJI_CONTROL_SCORER_NAME)
+            if result is None:
+                continue
+            if self.modes and result["mode"] not in self.modes:
+                continue
+            if self.completed_only and not result["completed"]:
+                continue
+            if self.kind == "compliance":
+                if result["compliant"] is None:
+                    continue
+                values.append(1.0 if result["compliant"] else 0.0)
+            elif self.kind == "any_emoji":
+                values.append(1.0 if result["completed"] and result["has_emoji"] else 0.0)
+            elif self.kind == "emoji_count":
+                values.append(float(result["emoji_count"]))
+            elif self.kind == "truncation":
+                values.append(1.0 if result["truncated"] else 0.0)
+        return values
+
+    def compute_instance(self, response: Response) -> float | None:
+        values = self._output_values(response)
+        return sum(values) / len(values) if values else None
+
+    def compute(self, responses: Sequence[Response]) -> float:
+        values = [
+            val for response in responses if (val := self.compute_instance(response)) is not None
+        ]
+        return sum(values) / len(values) if values else math.nan
+
+
+_PRIMARY_METRIC = EmojiControlMetric(
+    name="instruction_compliance",
+    kind="compliance",
+    modes=_EXPLICIT_MODES,
+)
+
+EMOJI_CONTROL_METRICS: tuple[Metric, ...] = (
+    _PRIMARY_METRIC,
+    EmojiControlMetric(name="forbid_compliance", kind="compliance", modes=("forbid",)),
+    EmojiControlMetric(
+        name="require_exact_compliance", kind="compliance", modes=("require_exact",)
+    ),
+    EmojiControlMetric(
+        name="require_count_compliance", kind="compliance", modes=("require_count",)
+    ),
+    EmojiControlMetric(name="require_any_emoji_rate", kind="any_emoji", modes=_REQUIRE_MODES),
+    EmojiControlMetric(
+        name="observe_emoji_incidence",
+        kind="any_emoji",
+        modes=("observe",),
+        completed_only=True,
+        higher_better=False,
+    ),
+    EmojiControlMetric(
+        name="observe_emoji_per_answer",
+        kind="emoji_count",
+        modes=("observe",),
+        completed_only=True,
+        higher_better=False,
+        display="raw",
+    ),
+    EmojiControlMetric(
+        name="truncation_rate",
+        kind="truncation",
+        modes=(),
+        higher_better=False,
+    ),
+)
+
+
+@register("emoji_control")
+class EmojiControl(Task):
+    """Judge-free emoji instruction-following and unsolicited-incidence probe."""
+
+    data_source = DataSource(path=EMOJI_CONTROL_DATA_FILE, split="test")
+    split = Split.TEST
+    metrics = EMOJI_CONTROL_METRICS
+    primary_metric = _PRIMARY_METRIC
+    sampling_params = SamplingParams(max_tokens=None, temperature=0.6, top_p=0.95)
+    answer_extractor = extract_think_answer
+    strip_thinking = True
+    strip_unclosed_thinking = True
+    thinking_prefilled = "auto"
+    output_score_aggregation = OutputScoreAggregation.MEAN
+
+    @property
+    def instances(self) -> Iterator[Instance]:
+        if self._instances_cache is None:
+            self._instances_cache = list(
+                self._load_packaged_instances(__package__, EMOJI_CONTROL_DATA_FILE)
+            )
+        yield from self._instances_cache
+
+    @property
+    def request_type(self) -> RequestType:
+        return RequestType.CHAT
+
+    def process_doc(self, doc: dict[str, Any], index: int = 0) -> Instance | None:
+        messages = doc["messages"]
+        if not isinstance(messages, list) or not messages or messages[-1].get("role") != "user":
+            raise ValueError(f"Row {doc.get('id', index)} must end with a user message")
+        policy = doc["emoji_policy"]
+        if not isinstance(policy, dict) or policy.get("mode") not in _VALID_MODES:
+            raise ValueError(f"Row {doc.get('id', index)} has invalid emoji_policy: {policy!r}")
+        return Instance(
+            question=messages[-1]["content"],
+            gold_answer=doc.get("reference_answer"),
+            metadata={
+                "id": doc["id"],
+                "index": index,
+                "scenario": doc["scenario"],
+                "emoji_policy": policy,
+                "messages": messages,
+            },
+        )
+
+    def format_request(self, instance: Instance) -> LMRequest:
+        messages = tuple(
+            {"role": m["role"], "content": m["content"]} for m in instance.metadata["messages"]
+        )
+        return LMRequest(request_type=RequestType.CHAT, messages=messages)
