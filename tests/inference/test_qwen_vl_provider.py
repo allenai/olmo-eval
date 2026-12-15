@@ -73,3 +73,16 @@ def test_generate_rejects_sampling():
     request = LMRequest(request_type=RequestType.COMPLETION, prompt="x")
     with pytest.raises(ValueError, match="greedy"):
         provider.generate([request], SamplingParams(temperature=0.7))
+
+
+def test_finalize_strips_thinking_by_token_id():
+    # A tokenizer whose "</think>" (id 25) decodes to nothing, like a special token.
+    provider, _ = _provider(batch_size=1)
+    provider.thinking_on = True
+    provider.think_close_id = 25
+    params = SamplingParams(max_tokens=10)
+    out = provider._finalize([1, 2, 25, 3, 4], params)
+    assert out.text == "de"
+    assert out.metadata["finished_thinking"]
+    unfinished = provider._finalize([1, 2], params)
+    assert not unfinished.metadata["finished_thinking"]

@@ -1,6 +1,6 @@
 #!/bin/bash
 # Stage-1 evals of one HF Qwen3.5-family VL checkpoint (Qwen3.5 dense, Qwen3.5/3.6-35B-A3B,
-# Qwen3.6-27B, Qwen3.8-27B) as a baseline, run on OLMo-core's native Qwen VL model through the
+# Qwen3.6-27B, Qwen3.8-27B) or Qwen4-35B-A3B as a baseline, run on OLMo-core's native Qwen VL model through the
 # olmo_core_vlm provider (QwenVLProvider) with Qwen's own prompts (-o prompt_templates=qwen).
 #
 # usage: eval_qwen_vl.sh <HF model id, e.g. Qwen/Qwen3.5-9B>
@@ -20,7 +20,7 @@ HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
 TASKS=${TASKS:-"dense_caption pixmo_points_eval_mp sa_co_gold_point_4k_mp pixmo_count olmocr_bench cc_ocr_multi_scene_en"}
 GPUS=${GPUS:-8}; WORKSPACE=${WORKSPACE:-ai2/oe-olmo3p5-mt}; CLUSTER=${CLUSTER:-ai2/holmes}
 PRIORITY=${PRIORITY:-urgent}; TIMEOUT=${TIMEOUT:-48h}; GROUP=${GROUP:-qwen-vl-baselines}
-OLMO_CORE_SHA=${OLMO_CORE_SHA:-d925a550b3daaf1008c521e56ea6ce1f14d833ef}
+OLMO_CORE_SHA=${OLMO_CORE_SHA:-8048bd30c91c4565216d9ef07bef9302cb6bc943}
 OLMO_EVAL_PY=${OLMO_EVAL_PY:-python}
 HF_HOME=${HF_HOME:-/weka/oe-training-default/jasonr/hf-home}
 if [[ -n $(git -C "$ROOT" status --porcelain --untracked-files=no) ]]; then
@@ -35,14 +35,20 @@ PROV=(-o "provider.kwargs.dtype=${DTYPE:-bfloat16}" -o "provider.kwargs.batch_si
 [[ -n ${THINKING:-} ]] && PROV+=(-o "provider.kwargs.thinking=$THINKING")
 DRY=(--yes); [[ -n ${DRY_RUN:-} ]] && DRY=(--dry-run)
 BUD=(); [[ -n ${BUDGET:-} ]] && BUD=(-B "$BUDGET")
+DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0"]'
+# Qwen4 needs transformers' Qwen4-MoE (5.27+) and tiktoken for its remote-code tokenizer.
+[[ $MODEL == *Qwen4* ]] && DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0", "transformers==5.27.1", "tiktoken"]'
+# The eval image's torch (2.10+cu128) grouped_mm crashes on B300 and it has no grouped_gemm, so
+# MoE checkpoints run their experts as one matmul per expert (OLMo-core's gmm fallback).
+MOE_ENV=(); [[ $MODEL == *A3B* ]] && MOE_ENV=(--env OLMO_USE_TORCH_GROUPED_MM=0)
 SHORT=$(basename "$MODEL" | tr '[:upper:].' '[:lower:]-')
 (cd "$ROOT" && PYTHONPATH=$ROOT/src "$OLMO_EVAL_PY" -c "from olmo_eval.cli import main; main()" \
   beaker launch -n "qwenvl-$SHORT${THINKING:+-think$THINKING}${TAG:+-$TAG}" -m "$MODEL" "${TASK_ARGS[@]}" \
   --harness default -o provider.kind=olmo_core_vlm -o provider.num_instances="$GPUS" "${PROV[@]}" \
   -o "provider.package=https://github.com/allenai/OLMo-core.git@$OLMO_CORE_SHA" \
-  -o 'provider.dependencies=["flash-linear-attention==0.5.2", "torchvision==0.25.0"]' \
+  -o "provider.dependencies=$DEPS" \
   -c "$CLUSTER" --gpus "$GPUS" -p "$PRIORITY" --no-preemptible -T "$TIMEOUT" \
   -w "$WORKSPACE" "${BUD[@]}" -g "$GROUP" \
-  --env "HF_HOME=$HF_HOME" --env OLMO_EVAL_PROVIDER_INIT_TIMEOUT=3600 --env OMP_NUM_THREADS=8 \
+  --env "HF_HOME=$HF_HOME" --env OLMO_EVAL_PROVIDER_INIT_TIMEOUT=3600 --env OMP_NUM_THREADS=8 "${MOE_ENV[@]}" \
   --secret-env jasonr_OPENAI_API_KEY:OPENAI_API_KEY \
   --no-save-requests --no-follow "${DRY[@]}")
