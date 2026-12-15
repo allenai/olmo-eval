@@ -11,6 +11,7 @@ from olmo_eval.inference.errors import (
     first_output,
     is_context_overflow,
     is_context_overflow_output,
+    nonfinite_logprob_error,
 )
 
 VLLM_MESSAGE = (
@@ -68,3 +69,13 @@ def test_first_output_raises_on_a_marked_failure() -> None:
 def test_first_output_raises_when_nothing_came_back() -> None:
     with pytest.raises(RuntimeError, match="no output"):
         first_output([])
+
+
+def test_a_vllm_nan_rejection_is_recognised() -> None:
+    message = "Out of range float values are not JSON compliant: nan"
+    wrapped = RuntimeError("provider call failed")
+    wrapped.__cause__ = ValueError(f"Error code: 400 - {{'error': {{'message': '{message}'}}}}")
+
+    assert message in (nonfinite_logprob_error(wrapped) or "")
+    assert nonfinite_logprob_error(ValueError("Error code: 400 - invalid tool schema")) is None
+    assert nonfinite_logprob_error(ValueError(VLLM_MESSAGE)) is None

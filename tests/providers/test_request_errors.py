@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from olmo_eval.common.types import LMOutput, LMRequest, RequestType
@@ -110,3 +111,56 @@ def test_dispatch_requests_preserves_order_and_records_individual_failures() -> 
     outputs = asyncio.run(dispatch_requests(requests, process))
     assert [batch[0].text if batch else None for batch in outputs] == ["first", "", None, "last"]
     assert outputs[1][0].metadata[REQUEST_ERROR_KEY] == "RuntimeError: service down"
+
+
+VLLM_NAN_MESSAGE = (
+    "Error code: 400 - {'error': {'message': 'Out of range float values are not JSON "
+    "compliant: nan', 'type': 'BadRequestError', 'param': None, 'code': 400}}"
+)
+
+
+def _vllm_nan_http_error() -> httpx.HTTPStatusError:
+    """The error ``raise_for_status`` gives for vLLM's NaN rejection; its text omits the body."""
+    request = httpx.Request("POST", "http://localhost:8000/v1/completions")
+    response = httpx.Response(
+        400,
+        request=request,
+        json={
+            "error": {
+                "message": "Out of range float values are not JSON compliant: nan",
+                "type": "BadRequestError",
+                "code": 400,
+            }
+        },
+    )
+    return httpx.HTTPStatusError(
+        "Client error '400 Bad Request'", request=request, response=response
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "error"),
+    [
+        ("agenerate", ValueError(VLLM_NAN_MESSAGE)),
+        ("alogprobs", _vllm_nan_http_error()),
+    ],
+)
+def test_vllm_server_nan_logprob_rejection_is_recorded_without_retrying(method, error) -> None:
+    provider = VLLMServerProvider.__new__(VLLMServerProvider)
+    provider.model_name = "mock"
+    provider._tool_calls_parsed = None
+    provider._openai_params = None
+    provider.max_concurrency = 1
+    provider.max_retries = 3
+    process_mock = AsyncMock(side_effect=error)
+    attribute = "_generate_single_async" if method == "agenerate" else "_logprobs_single_async"
+    setattr(provider, attribute, process_mock)
+    request = LMRequest(request_type=RequestType.COMPLETION, prompt="q")
+
+    outputs = asyncio.run(getattr(provider, method)([request]))
+    error_text = request_error(outputs[0])
+
+    assert process_mock.await_count == 1
+    assert error_text is not None
+    assert error_text.startswith("non-finite logprob: ")
+    assert "Out of range float values are not JSON compliant: nan" in error_text
