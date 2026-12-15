@@ -36,8 +36,9 @@ PROV=(-o "provider.kwargs.dtype=${DTYPE:-bfloat16}" -o "provider.kwargs.batch_si
 DRY=(--yes); [[ -n ${DRY_RUN:-} ]] && DRY=(--dry-run)
 BUD=(); [[ -n ${BUDGET:-} ]] && BUD=(-B "$BUDGET")
 DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0"]'
-# Qwen4 needs transformers' Qwen4-MoE (5.27+) and tiktoken for its remote-code tokenizer.
-[[ $MODEL == *Qwen4* ]] && DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0", "transformers==5.27.1", "tiktoken"]'
+# Qwen4 needs transformers' Qwen4-MoE (5.27+), and tiktoken + xgrammar for its remote-code
+# tokenizer (transformers checks every import of a remote-code file).
+[[ $MODEL == *Qwen4* ]] && DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0", "transformers==5.27.1", "tiktoken", "xgrammar"]'
 # The eval image's torch (2.10+cu128) grouped_mm crashes on B300 and it has no grouped_gemm, so
 # MoE checkpoints run their experts as one matmul per expert (OLMo-core's gmm fallback).
 MOE_ENV=(); [[ $MODEL == *A3B* ]] && MOE_ENV=(--env OLMO_USE_TORCH_GROUPED_MM=0)
