@@ -762,9 +762,24 @@ class OlmoCoreVLMProvider(InferenceProvider):
         if blocks is not None:
             for block in blocks.values():
                 attn = getattr(block, "attention", None)
-                fn = getattr(attn, "_apply_scalable_softmax", None)
-                if fn is not None and "image_span_ids" in inspect.signature(fn).parameters:
-                    accepts = True
+                if attn is None:
+                    continue
+                # Inspect the underlying OLMo-core attention class (unwrapping
+                # ``CachedAttention`` installed by ``cache.enable_kv_cache``) so
+                # ``CachedAttention._apply_scalable_softmax``'s signature neither hides
+                # support nor produces false positives on older OLMo-core builds.
+                attn_cls = type(attn)
+                orig_cls = cache.unwrap_cached_attention_class(attn_cls)
+                ssmax_fn = (
+                    getattr(orig_cls, "_apply_scalable_softmax", None)
+                    if orig_cls is not attn_cls
+                    else getattr(attn, "_apply_scalable_softmax", None)
+                )
+                for fn in (getattr(attn, "forward", None), ssmax_fn):
+                    if fn is not None and "image_span_ids" in inspect.signature(fn).parameters:
+                        accepts = True
+                        break
+                if accepts:
                     break
         self._cached_accepts_image_span_ids = accepts
         return accepts
@@ -1093,8 +1108,39 @@ class OlmoCoreVLMProvider(InferenceProvider):
 
         results: list[list[LMOutput]] = []
         for chunk in self._iter_chunks(requests):
-            results.extend(self._generate_chunk(chunk, params))
+            results.extend(self._generate_chunk_oom_safe(chunk, params))
         return results
+
+    def _generate_chunk_oom_safe(
+        self, requests: list[LMRequest], params: SamplingParams
+    ) -> list[list[LMOutput]]:
+        import torch
+
+        oom = False
+        try:
+            return self._generate_chunk(requests, params)
+        except torch.cuda.OutOfMemoryError:
+            if len(requests) <= 1:
+                raise
+            oom = True
+        assert oom
+        # Run cleanup and retry outside the except block so the OOM traceback
+        # no longer pins GPU frame locals (prefill activations / KV caches).
+        with getattr(self, "_model_lock", contextlib.nullcontext()):
+            cache.free_kv_caches(self.model)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        mid = len(requests) // 2
+        logger.warning(
+            "CUDA OOM on batch of %d rows; splitting into %d + %d and retrying",
+            len(requests),
+            mid,
+            len(requests) - mid,
+        )
+        return self._generate_chunk_oom_safe(requests[:mid], params) + (
+            self._generate_chunk_oom_safe(requests[mid:], params)
+        )
 
     def _generate_chunk(
         self, requests: list[LMRequest], params: SamplingParams

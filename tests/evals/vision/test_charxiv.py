@@ -254,7 +254,7 @@ class TestJudgeCall:
             charxiv_judge.grade_descriptive_batch("prompt-a", 1, cache_dir=str(tmp_path))
         )
         assert result["score_T1"] == 1
-        assert client.calls[0]["model"] == "gpt-4o-2024-05-13"
+        assert client.calls[0]["model"] == "gpt-4o-2024-08-06"
         assert client.calls[0]["response_format"] == {"type": "json_object"}
         assert client.calls[0]["seed"] == 42 and client.calls[0]["max_tokens"] == 256
         # second call is served from cache (no new API call)
@@ -287,3 +287,36 @@ class TestJudgeCall:
             charxiv_judge.grade_descriptive_batch("p3", 1, cache_dir=str(tmp_path))
         )
         assert result["score_T1"] == 0 and len(client.calls) == 2
+
+    def test_judge_model_default_and_env_override(self) -> None:
+        import os
+        import subprocess
+        import sys
+
+        expected = os.environ.get("CHARXIV_JUDGE_MODEL", "gpt-4o-2024-08-06")
+        assert expected == charxiv_judge.CHARXIV_JUDGE_MODEL
+        base_env = {k: v for k, v in os.environ.items() if k != "CHARXIV_JUDGE_MODEL"}
+        default_out = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                "from olmo_eval.evals.vision.scoring.judges import CHARXIV_JUDGE_MODEL; "
+                "print(CHARXIV_JUDGE_MODEL)",
+            ],
+            env=base_env,
+            text=True,
+        ).strip()
+        assert default_out == "gpt-4o-2024-08-06"
+
+        override_env = {**base_env, "CHARXIV_JUDGE_MODEL": "gpt-4o-custom-test"}
+        override_out = subprocess.check_output(
+            [
+                sys.executable,
+                "-c",
+                "from olmo_eval.evals.vision.scoring.judges import CHARXIV_JUDGE_MODEL; "
+                "print(CHARXIV_JUDGE_MODEL)",
+            ],
+            env=override_env,
+            text=True,
+        ).strip()
+        assert override_out == "gpt-4o-custom-test"

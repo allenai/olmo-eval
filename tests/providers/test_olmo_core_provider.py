@@ -1411,6 +1411,60 @@ def test_grouped_mm_loop_matches_per_group_matmul():
     torch.testing.assert_close(out, expected)
 
 
+def test_grouped_mm_padded_matches_loop_across_buckets_and_chunks():
+    import torch
+
+    from olmo_eval.inference.providers.olmo_core_vlm import moe_fallback
+
+    torch.manual_seed(42)
+    sizes = [0, 1, 1, 2, 3, 4, 0, 5, 7, 8, 9, 15, 0, 16, 17, 3]
+    total = sum(sizes) + 5  # trailing padding rows past offs[-1]
+    offs = torch.tensor(sizes, dtype=torch.int32).cumsum(0)
+    a = torch.randn(total, 12, dtype=torch.bfloat16)
+    b = torch.randn(len(sizes), 12, 16, dtype=torch.bfloat16)
+    expected = moe_fallback.grouped_mm_loop(a, b, offs=offs)
+    out = moe_fallback.grouped_mm_padded(a, b, offs=offs)
+    torch.testing.assert_close(out, expected, atol=0.0, rtol=0.0)
+    # Force multi-chunk execution inside buckets
+    out_chunked = moe_fallback.grouped_mm_padded(a, b, offs=offs, max_chunk_bytes=512)
+    torch.testing.assert_close(out_chunked, expected, atol=0.0, rtol=0.0)
+    # All-empty groups
+    zero_offs = torch.zeros(len(sizes), dtype=torch.int32)
+    out_zero = moe_fallback.grouped_mm_padded(a, b, offs=zero_offs)
+    assert torch.equal(out_zero, torch.zeros(total, 16, dtype=torch.bfloat16))
+
+
+def test_moe_unpermute_slot_loop_matches_vectorized():
+    import torch
+
+    from olmo_eval.inference.providers.olmo_core_vlm import moe_fallback
+
+    torch.manual_seed(7)
+    num_tokens, top_k, hidden = 19, 8, 16
+    x = torch.randn(num_tokens, hidden, dtype=torch.bfloat16)
+    routing = torch.randint(0, 12, (num_tokens, top_k))
+    probs = torch.softmax(torch.randn(num_tokens, top_k), dim=-1)
+    for num_out in (-1, num_tokens * top_k - 7):
+        perm, rid = moe_fallback.moe_permute(x, routing, num_out_tokens=num_out)
+        # Apply per-row transform so each slot contributes distinct values
+        perm = perm * torch.linspace(0.5, 1.5, perm.shape[0], dtype=perm.dtype).unsqueeze(-1)
+        ref = moe_fallback.moe_unpermute(
+            perm,
+            rid,
+            restore_shape=(num_tokens, hidden),
+            merging_probs=probs,
+            _slot_loop_threshold=10**9,
+        )
+        got = moe_fallback.moe_unpermute(
+            perm,
+            rid,
+            restore_shape=(num_tokens, hidden),
+            merging_probs=probs,
+            _slot_loop_threshold=0,
+        )
+        torch.testing.assert_close(got, ref, atol=1e-3, rtol=1e-3)
+
+
 def _reference_swiglu_valid_prefix(x, num_elements, *, start=None, out=None):
     """OLMo-core's ``swiglu_valid_prefix`` semantics, including its ``row < rows`` mask."""
     import torch.nn.functional as F
@@ -1784,6 +1838,161 @@ class TestCachedDecodeState:
         module = cache._cached_attention_class(Base)()
         assert module._apply_scalable_softmax("q", None, position_ids="p", start_pos=3) == "q"
         assert seen == [(None, "p", 3)]
+
+    def test_cached_scalable_softmax_forwards_image_span_ids_position_ids_and_start_pos(
+        self,
+    ) -> None:
+        import inspect
+
+        from olmo_eval.inference.providers.olmo_core_vlm import cache
+
+        torch = self.torch
+        seen: list[tuple[Any, Any, Any, Any]] = []
+
+        class Base:
+            scalable_softmax = True
+            kv_cache_manager = None
+
+            def _apply_scalable_softmax(
+                self, q, cu_doc_lens, *, position_ids=None, image_span_ids=None, start_pos=None
+            ):
+                seen.append((cu_doc_lens, position_ids, image_span_ids, start_pos))
+                return q
+
+        cached_cls = cache._cached_attention_class(Base)
+        params = inspect.signature(cached_cls._apply_scalable_softmax).parameters
+        assert "image_span_ids" in params
+        assert "position_ids" in params
+
+        module = cached_cls()
+        module.ssmax_scale = torch.tensor([0.5, 2.0])
+        assert (
+            module._apply_scalable_softmax(
+                "q", None, position_ids="p", image_span_ids="s", start_pos=7
+            )
+            == "q"
+        )
+        assert seen == [(None, "p", "s", 7)]
+
+        # Cached path with explicit position_ids + image_span_ids + start_pos all supplied.
+        leftpad = torch.tensor([0, 2])
+        module.kv_cache_manager = SimpleNamespace(
+            _position_mirror=0, _has_leftpad=True, cache_leftpad=leftpad
+        )
+        ones = torch.ones(2, 5, 2, 3)
+        position_ids = (torch.arange(5)[None, :] - leftpad[:, None]).clamp_min(0)
+        span = torch.tensor([[0, 1, 1, 1, 0], [0, 0, 1, 1, 0]])
+        out = module._apply_scalable_softmax(
+            ones, None, position_ids=position_ids, image_span_ids=span, start_pos=0
+        )
+        assert torch.allclose(out[0, :, 0, 0], torch.tensor([1.0, 4.0, 4.0, 4.0, 5.0]).log() * 0.5)
+        assert torch.allclose(out[1, 2:, 0, 0], torch.tensor([2.0, 2.0, 3.0]).log() * 0.5)
+
+    def test_lm_accepts_image_span_ids_before_and_after_cached_attention_patching(self) -> None:
+        from olmo_eval.inference.providers.olmo_core_vlm import cache
+        from olmo_eval.inference.providers.olmo_core_vlm.provider import OlmoCoreVLMProvider
+
+        class KimiDeltaAttention:
+            def forward(self, x, cu_doc_lens=None, **kwargs):
+                return x
+
+        class NewAttention:
+            scalable_softmax = True
+            kv_cache_manager = None
+
+            def forward(self, x, position_ids=None, image_span_ids=None):
+                return x
+
+            def _apply_scalable_softmax(
+                self, q, cu_doc_lens, *, position_ids=None, image_span_ids=None
+            ):
+                return q
+
+        class NewSsmaxOnlyAttention:
+            scalable_softmax = True
+            kv_cache_manager = None
+
+            def _apply_scalable_softmax(
+                self, q, cu_doc_lens, *, position_ids=None, image_span_ids=None
+            ):
+                return q
+
+        class OldAttention998:
+            scalable_softmax = True
+            kv_cache_manager = None
+
+            def forward(self, x, position_ids=None):
+                return x
+
+            def _apply_scalable_softmax(self, q, cu_doc_lens, position_ids=None, start_pos=None):
+                return q
+
+        class OldLegacyAttention:
+            scalable_softmax = True
+            kv_cache_manager = None
+
+            def _apply_scalable_softmax(self, q, cu_doc_lens):
+                return q
+
+        def _check(attn_cls: type, *, patch: bool, per_image_layout: bool = True) -> bool:
+            attn = attn_cls()
+            if patch:
+                attn.__class__ = cache._cached_attention_class(attn_cls)
+            prov = object.__new__(OlmoCoreVLMProvider)
+            prov.per_image_layout = per_image_layout
+            prov.model = SimpleNamespace(
+                lm=SimpleNamespace(
+                    blocks={
+                        "0": SimpleNamespace(attention=KimiDeltaAttention()),
+                        "1": SimpleNamespace(attention=attn),
+                    }
+                )
+            )
+            return prov._lm_accepts_image_span_ids()
+
+        # Supports image_span_ids: True both before and after CachedAttention patching.
+        assert _check(NewAttention, patch=False) is True
+        assert _check(NewAttention, patch=True) is True
+        assert _check(NewSsmaxOnlyAttention, patch=False) is True
+        assert _check(NewSsmaxOnlyAttention, patch=True) is True
+        # Disabled when checkpoint doesn't use per_image_layout.
+        assert _check(NewAttention, patch=True, per_image_layout=False) is False
+
+        # Older OLMo-core builds without image_span_ids: False both before and after patching.
+        assert _check(OldAttention998, patch=False) is False
+        assert _check(OldAttention998, patch=True) is False
+        assert _check(OldLegacyAttention, patch=False) is False
+        assert _check(OldLegacyAttention, patch=True) is False
+
+    def test_generate_chunk_oom_safe_splits_and_recovers(self) -> None:
+        torch = self.torch
+        from olmo_eval.common.types import LMOutput, SamplingParams
+        from olmo_eval.inference.providers.olmo_core_vlm.provider import OlmoCoreVLMProvider
+
+        seen_sizes: list[int] = []
+        prov = object.__new__(OlmoCoreVLMProvider)
+        prov.model = SimpleNamespace(lm=SimpleNamespace(blocks={}))
+
+        def fake_chunk(reqs, params):
+            seen_sizes.append(len(reqs))
+            if len(reqs) > 2:
+                raise torch.cuda.OutOfMemoryError("simulated OOM")
+            return [[LMOutput(text=f"out-{r.prompt}")] for r in reqs]
+
+        prov._generate_chunk = fake_chunk
+        reqs = [SimpleNamespace(prompt=str(i)) for i in range(5)]
+        params = SamplingParams(max_tokens=4, do_sample=False, temperature=0.0)
+        got = prov._generate_chunk_oom_safe(reqs, params)
+        assert seen_sizes == [5, 2, 3, 1, 2]
+        assert [out[0].text for out in got] == [f"out-{i}" for i in range(5)]
+
+        # Single-row OOM propagates rather than looping indefinitely.
+        def always_oom(reqs, params):
+            raise torch.cuda.OutOfMemoryError("single-row OOM")
+
+        prov._generate_chunk = always_oom
+        with pytest.raises(torch.cuda.OutOfMemoryError):
+            prov._generate_chunk_oom_safe([reqs[0]], params)
 
     def test_native_recurrent_cache_is_preferred_over_the_restated_forward(self) -> None:
         from olmo_eval.inference.providers.olmo_core_vlm import cache

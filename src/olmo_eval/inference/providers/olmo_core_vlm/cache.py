@@ -452,19 +452,31 @@ def _cached_attention_class(base: type) -> type:
     import torch
 
     class CachedAttention(base):  # type: ignore[misc, valid-type]
-        def _apply_scalable_softmax(self, q, cu_doc_lens=None, **kwargs):
-            # ``kwargs`` are whatever this OLMo-core build's own forward passes (nothing,
-            # ``position_ids``/``start_pos``, or ``position_ids``/``image_span_ids``), so the
-            # uncached path hands them back unchanged.
+        _cached_attention_base: type = base
+
+        def _apply_scalable_softmax(
+            self,
+            q,
+            cu_doc_lens=None,
+            *,
+            position_ids=None,
+            image_span_ids=None,
+            **kwargs,
+        ):
+            # ``kwargs`` covers any extra arguments this OLMo-core build's own forward passes
+            # (e.g. ``start_pos``), so the uncached path hands them back unchanged.
             manager = self.kv_cache_manager
             if not self.scalable_softmax or manager is None:
-                return super()._apply_scalable_softmax(q, cu_doc_lens, **kwargs)
+                extra = dict(kwargs)
+                if position_ids is not None:
+                    extra["position_ids"] = position_ids
+                if image_span_ids is not None:
+                    extra["image_span_ids"] = image_span_ids
+                return super()._apply_scalable_softmax(q, cu_doc_lens, **extra)
             if cu_doc_lens is not None:
                 raise NotImplementedError(
                     "Cached Scalable-Softmax doesn't support intra-document masking"
                 )
-            position_ids = kwargs.get("position_ids")
-            image_span_ids = kwargs.get("image_span_ids")
             if position_ids is not None:
                 # Explicit per-row positions already discount the left pad (the provider
                 # clamps pad slots to 0); Transformer and OLMoDDPModel (OLMo-core with the
@@ -500,6 +512,13 @@ def _cached_attention_class(base: type) -> type:
     CachedAttention.__name__ = f"Cached{base.__name__}"
     _CACHED_ATTENTION_CLS[base] = CachedAttention
     return CachedAttention
+
+
+def unwrap_cached_attention_class(cls: type) -> type:
+    """Return the original OLMo-core attention class beneath ``CachedAttention``."""
+    while (base := getattr(cls, "_cached_attention_base", None)) is not None and base is not cls:
+        cls = base
+    return cls
 
 
 def enable_kv_cache(model: Any) -> bool:

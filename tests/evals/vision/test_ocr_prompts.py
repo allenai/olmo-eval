@@ -136,3 +136,11 @@ def test_omnidocbench_english_keeps_only_english_pages(tmp_path, monkeypatch) ->
 
     full = get_task("omnidocbench_v15")
     assert len(list(full._build_instances())) == 4
+
+
+def test_omnidocbench_evaluator_specs_pin_pyarrow_and_startup_imports() -> None:
+    from olmo_eval.evals.vision.scoring.omnidocbench import EVALUATORS
+
+    assert "pyarrow<20" in EVALUATORS["v1.6"].install
+    assert "src.dataset" in EVALUATORS["v1.6"].startup_imports
+    assert "pyarrow<20" in EVALUATORS["v1.5"].install

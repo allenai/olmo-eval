@@ -44,6 +44,8 @@ def moe_unpermute(
     restore_shape: Any = None,
     map_type: str = "index",
     merging_probs: Any = None,
+    *,
+    _slot_loop_threshold: int = 65536,
     **_: Any,
 ) -> Any:
     """Merge permuted rows back into their tokens, weighted by ``merging_probs``.
@@ -61,12 +63,31 @@ def moe_unpermute(
         )
     num_tokens = restore_shape[0]
     top_k = row_id_map.numel() // num_tokens if merging_probs is None else merging_probs.shape[1]
+    if num_tokens * top_k > _slot_loop_threshold:
+        # Large prefill path: accumulate one top_k slot at a time directly into
+        # (num_tokens, hidden) float32 so peak temporary memory drops by ~top_k x
+        # (e.g. ~35 GiB saved per MoE layer on 24-crop batched prefill).
+        out = inp.new_zeros((num_tokens, inp.shape[-1]), dtype=torch.float32)
+        rid = row_id_map.long()
+        tok_idx = rid // top_k
+        slot_idx = rid - tok_idx * top_k
+        probs_f32 = merging_probs.float() if merging_probs is not None else None
+        for slot in range(top_k):
+            mask = slot_idx == slot
+            sub_tok = tok_idx[mask]
+            if sub_tok.numel() == 0:
+                continue
+            contrib = inp[mask].float()
+            if probs_f32 is not None:
+                contrib.mul_(probs_f32[sub_tok, slot].unsqueeze(-1))
+            out.index_add_(0, sub_tok, contrib)
+        return out.to(inp.dtype)
     # Dropped slots (num_out_tokens below tokens * top_k) contribute zeros.
     rows = inp.new_zeros((num_tokens * top_k, inp.shape[-1]), dtype=torch.float32)
     rows[row_id_map.long()] = inp.float()
     rows = rows.view(num_tokens, top_k, -1)
     if merging_probs is not None:
-        rows = rows * merging_probs.float().unsqueeze(-1)
+        rows.mul_(merging_probs.float().unsqueeze(-1))
     return rows.sum(dim=1).to(inp.dtype)
 
 
@@ -343,14 +364,93 @@ def grouped_mm_loop(mat_a: Any, mat_b: Any, *, offs: Any = None, **kwargs: Any) 
     return out
 
 
+def grouped_mm_padded(
+    mat_a: Any,
+    mat_b: Any,
+    *,
+    offs: Any = None,
+    max_chunk_bytes: int = 512 * 1024 * 1024,
+    **kwargs: Any,
+) -> Any:
+    """Power-of-two bucketed ``torch.bmm`` stand-in for ``F.grouped_mm``.
+
+    Groups active experts by ``ceil(log2(group_size))`` so each bucket executes in a single
+    batched ``torch.bmm`` instead of one Python matmul launch per expert (3-4.5x faster
+    decode on Blackwell with torch < 2.13, matching ``grouped_mm_loop`` to exact matmul
+    precision). Large buckets (e.g. long prefills) are sliced into expert chunks bounded by
+    ``max_chunk_bytes`` so peak temporary memory stays bounded.
+    """
+    import torch
+
+    if offs is None or mat_a.dim() != 2 or mat_b.dim() != 3 or kwargs:
+        raise NotImplementedError("grouped_mm fallback supports 2D x 3D with offs only")
+    out = mat_a.new_zeros((mat_a.shape[0], mat_b.shape[-1]))
+    offs_i64 = offs.to(torch.long)
+    if offs_i64.numel() == 0:
+        return out
+    n = int(offs_i64[-1].item())
+    if n == 0:
+        return out
+
+    starts = torch.cat([offs_i64.new_zeros(1), offs_i64[:-1]])
+    sizes = offs_i64 - starts
+    bucket = torch.where(
+        sizes > 0,
+        torch.ceil(torch.log2(sizes.clamp_min(1).float())).long() + 1,
+        sizes.new_zeros(()),
+    )
+
+    k_dim = mat_a.shape[-1]
+    n_dim = mat_b.shape[-1]
+    elem_bytes = mat_a.element_size()
+    cast_b = mat_b.dtype != mat_a.dtype
+
+    for bk in torch.unique(bucket).tolist():
+        if bk == 0:
+            continue
+        gsel = torch.nonzero(bucket == bk, as_tuple=False)[:, 0]
+        if gsel.numel() == 1:
+            g = int(gsel[0].item())
+            s0 = int(starts[g].item())
+            e0 = int(offs_i64[g].item())
+            bg = mat_b[g].to(mat_a.dtype) if cast_b else mat_b[g]
+            out[s0:e0] = mat_a[s0:e0] @ bg
+            continue
+
+        m = int(sizes[gsel].max().item())
+        per_group_bytes = (m * (k_dim + n_dim) + k_dim * n_dim) * elem_bytes
+        chunk_g = max(1, max_chunk_bytes // max(per_group_bytes, 1))
+        ar = torch.arange(m, device=mat_a.device)
+
+        total_g = int(gsel.numel())
+        for lo in range(0, total_g, chunk_g):
+            sub = gsel[lo : lo + chunk_g]
+            sub_starts = starts[sub]
+            sub_sizes = sizes[sub]
+            sub_m = int(sub_sizes.max().item()) if total_g > chunk_g else m
+            sub_ar = ar[:sub_m]
+            idx = sub_starts[:, None] + sub_ar[None, :]
+            valid = sub_ar[None, :] < sub_sizes[:, None]
+            a_pad = mat_a[idx.clamp_max(n - 1)]
+            b_sel = mat_b[sub]
+            if cast_b:
+                b_sel = b_sel.to(mat_a.dtype)
+            o = torch.bmm(a_pad, b_sel)
+            out[idx[valid]] = o[valid]
+    return out
+
+
 def install_grouped_mm_fallback(device: Any) -> bool:
-    """Replace ``F.grouped_mm`` with :func:`grouped_mm_loop` on Blackwell with torch < 2.13.
+    """Replace ``F.grouped_mm`` with :func:`grouped_mm_padded` on Blackwell with torch < 2.13.
 
     torch 2.10's grouped-mm CUTLASS kernels are not built for Blackwell (sm_10x) and fail
     with an unspecified launch failure on B200/B300; the training stack runs torch 2.13.
+    Set ``OLMO_EVAL_GROUPED_MM_IMPL=loop`` to force the legacy per-expert loop.
 
     :returns: Whether the fallback was installed.
     """
+    import os
+
     import torch
     import torch.nn.functional as F
 
@@ -360,9 +460,12 @@ def install_grouped_mm_fallback(device: Any) -> bool:
     version = tuple(int(p) for p in torch.__version__.split("+")[0].split(".")[:2])
     if major < 10 or version >= (2, 13):
         return False
-    setattr(F, "grouped_mm", grouped_mm_loop)  # noqa: B010
+    use_loop = os.environ.get("OLMO_EVAL_GROUPED_MM_IMPL", "padded").lower() == "loop"
+    impl = grouped_mm_loop if use_loop else grouped_mm_padded
+    setattr(F, "grouped_mm", impl)  # noqa: B010
     logger.warning(
-        "torch %s grouped_mm has no Blackwell kernels; MoE experts use a per-expert matmul loop",
+        "torch %s grouped_mm has no Blackwell kernels; MoE experts use %s",
         torch.__version__,
+        impl.__name__,
     )
     return True

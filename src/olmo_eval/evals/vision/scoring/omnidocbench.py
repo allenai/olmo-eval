@@ -146,10 +146,10 @@ EVALUATORS: dict[str, EvaluatorVersion] = {
         name="v1.6",
         repo_commit="f133a71e9e91c3621c7ce8994200a7b394a06eb3",
         python_version="3.11",
-        install=("-e", "{repo}", "filelock==3.16.1"),
+        install=("-e", "{repo}", "filelock==3.16.1", "pyarrow<20"),
         zero_fills_missing_pages=True,
         cdm_probe_tex=_PDFLATEX_PROBE_TEX,
-        startup_imports=("src.cli",),
+        startup_imports=("src.cli", "src.dataset"),
     ),
     # Head of the ``v1_5`` branch. Its ``requirements.txt`` pins a whole notebook
     # environment; these are the packages the evaluator imports, at those pins.
@@ -173,6 +173,7 @@ EVALUATORS: dict[str, EvaluatorVersion] = {
             "numpy==1.24.4",
             "pandas==2.0.3",
             "pillow==10.4.0",
+            "pyarrow<20",
             "pycocotools==2.0.7",
             "pylatexenc==3.0a30",
             "PyYAML==6.0.2",
