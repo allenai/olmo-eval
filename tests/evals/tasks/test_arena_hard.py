@@ -387,15 +387,45 @@ class TestMetrics:
 
         assert len(calls) == 10
         assert result.error is None
-        assert result.metrics["emoji_incidence"] == {"arena_hard_judge": 0.5}
+        assert result.metrics["emoji_incidence"] == {"emoji_incidence": 0.5}
         assert result.metrics["truncation_rate"] == {"arena_hard_judge": pytest.approx(1 / 12)}
         predictions = build_predictions(responses, metrics=task.config.metrics)
         assert predictions[0]["instance_metrics"]["emoji_incidence"] == {
-            "arena_hard_judge": pytest.approx(2 / 3)
+            "emoji_incidence": pytest.approx(2 / 3)
         }
-        assert predictions[1]["instance_metrics"]["emoji_incidence"] == {"arena_hard_judge": 0.0}
+        assert predictions[1]["instance_metrics"]["emoji_incidence"] == {"emoji_incidence": 0.0}
         assert "emoji_incidence" not in predictions[2]["instance_metrics"]
         assert "emoji_incidence" not in task.compute_metrics([unfinished])
+
+    @pytest.mark.anyio
+    async def test_emoji_incidence_includes_completed_answers_when_judge_fails(self, monkeypatch):
+        spec = "arena_hard_v2:hard_prompt:v2:emoji_incidence"
+        task = _task(spec)
+        task.baseline_answers = {f"q{i}": BASELINE for i in range(100)}
+        responses = [
+            _response(task, "Answer with emoji ✅", uid="q0"),
+            *(_response(task, f"Plain answer {i}.", uid=f"q{i}") for i in range(1, 100)),
+        ]
+
+        # q0 fails judge parsing on all retries; q1..q99 are judged as ties.
+        async def judge(prompt: str, **kwargs) -> str:
+            if "Answer with emoji ✅" in prompt:
+                return "no verdict here"
+            return "[[A=B]]"
+
+        use_judge(monkeypatch, judge)
+
+        await task.score_responses(responses)
+        result = compute_task_metrics(spec, task, responses, {}, len(responses), 0.0)
+
+        assert result.error is None
+        assert result.instances_unscored == 1
+        assert result.metrics["win_rate"] == {"arena_hard_judge": pytest.approx(0.5)}
+        assert result.metrics["emoji_incidence"] == {"emoji_incidence": pytest.approx(0.01)}
+        assert result.predictions is not None
+        assert result.predictions[0]["instance_metrics"]["emoji_incidence"] == {
+            "emoji_incidence": 1.0
+        }
 
     @pytest.mark.anyio
     async def test_win_rate_pools_weighted_battles_and_slices_subcategories(

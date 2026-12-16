@@ -128,6 +128,7 @@ ARENA_HARD_DEFAULT_JUDGE_MODEL = "gpt-4.1-2025-04-14"
 ARENA_HARD_JUDGE_MAX_TOKENS = 16000
 
 ARENA_HARD_SCORER_NAME = "arena_hard_judge"
+ARENA_HARD_EMOJI_SCORER_NAME = "emoji_incidence"
 
 #: How many battles a decisive (``>>``) verdict counts as.
 STRONG_VERDICT_WEIGHT = 3
@@ -361,11 +362,24 @@ class ArenaHardScorer(JudgeScorer):
 
 
 @dataclass(frozen=True)
+class ArenaHardEmojiScorer(Scorer):
+    """Score channel for Arena-Hard emoji incidence, independent of judge failures."""
+
+    name: str = ARENA_HARD_EMOJI_SCORER_NAME
+
+    def score(self, instance: Instance, output: LMOutput) -> float:
+        answer = output.extracted_answer
+        if not isinstance(answer, str) or not answer.strip() or is_truncated(output):
+            return 0.0
+        return 1.0 if has_qualified_emoji(answer) else 0.0
+
+
+@dataclass(frozen=True)
 class ArenaHardEmojiIncidenceMetric(Metric):
     """Measure Unicode emoji presence in completed, extracted answers."""
 
     name: str = "emoji_incidence"
-    scorer: type[Scorer] | Scorer = ArenaHardScorer
+    scorer: type[Scorer] | Scorer = ArenaHardEmojiScorer
     omit_when_undefined: ClassVar[bool] = True
 
     def _sample_flags(self, response: Response) -> Iterator[bool]:
