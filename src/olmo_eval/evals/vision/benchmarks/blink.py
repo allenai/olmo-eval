@@ -113,3 +113,24 @@ class BlinkTask(MultiImageQATask):
                     "images": images,
                 },
             )
+
+
+#: The standard letter-only instruction (LLaVA / lmms-eval multiple-choice post-prompt).
+LETTER_INSTRUCTION = "Answer with the option's letter from the given choices directly."
+
+
+@register("blink_letter")
+class BlinkLetterTask(BlinkTask):
+    """:class:`BlinkTask` with the letter-only instruction appended to each prompt.
+
+    Same data, decoding (``max_tokens=12``) and scoring as ``blink``; only the question text
+    differs: the official ``prompt`` (question and lettered choices) followed by a newline and
+    :data:`LETTER_INSTRUCTION`.
+    """
+
+    def _build_instances(self) -> Iterator[Instance]:
+        from dataclasses import replace
+
+        for instance in super()._build_instances():
+            question = f"{instance.question.rstrip()}\n{LETTER_INSTRUCTION}"
+            yield replace(instance, question=question)
