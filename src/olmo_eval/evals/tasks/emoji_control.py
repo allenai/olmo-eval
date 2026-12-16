@@ -11,11 +11,21 @@ with explicit emoji instructions across four policy modes:
   keycap, and flag copy-through cases (guards against over-suppression).
 - ``require_count``: prompts requesting an exact number of emoji.
 
-Scoring uses the same qualified Unicode emoji sequence definition as the MILES
-``core.emoji_reward`` modifier in ``open-instruct``: fully or minimally qualified
+Scoring uses the shared ``olmo_eval.evals.extract.qualified_emoji_sequences``
+detector (matching Arena-Hard's ``emoji_incidence`` metric and the MILES
+``core.emoji_reward`` modifier in ``open-instruct``): fully or minimally qualified
 sequences via ``emoji.analyze(..., join_emoji=False)``, excluding text-presentation
-(``U+FE0E``) forms and normalizing ``U+FE0F`` away for multiset comparison. Hidden
-reasoning inside ``<think>`` blocks is stripped before emoji detection.
+(``U+FE0E``) forms and normalizing ``U+FE0F`` away for multiset comparison. In
+``require_exact`` mode only, the unqualified form of an explicitly requested glyph
+(without ``U+FE0E``) is also accepted so models or tokenizers that drop ``U+FE0F``
+are not penalized as instruction failures. Hidden reasoning inside ``<think>``
+blocks is stripped before emoji detection.
+
+Because the slices are compact (12 observe, 13 forbid, 15 require_exact, and 4
+require_count prompts), the task defaults to ``num_samples=8`` (352 generations).
+The Spanish, French, and Japanese scenarios deliberately append English emoji
+instructions so the probe also checks instruction following across a language
+switch.
 """
 
 from __future__ import annotations
@@ -25,8 +35,6 @@ from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal
-
-import emoji
 
 from olmo_eval.common.metrics import Metric
 from olmo_eval.common.scorers.base import Scorer, get_scorer_result, set_scorer_result
@@ -40,37 +48,28 @@ from olmo_eval.common.types import (
     Split,
 )
 from olmo_eval.data import DataSource
-from olmo_eval.evals.extract import extract_think_answer
+from olmo_eval.evals.extract import extract_think_answer, qualified_emoji_sequences
 from olmo_eval.evals.tasks.common import OutputScoreAggregation, Task, register
 from olmo_eval.evals.tasks.common.judge import is_truncated
 
 EMOJI_CONTROL_DATA_FILE = "emoji_control.jsonl"
 EMOJI_CONTROL_SCORER_NAME = "emoji_control"
 
-_QUALIFIED_EMOJI_STATUSES = {emoji.STATUS["fully_qualified"], emoji.STATUS["minimally_qualified"]}
 _EXPLICIT_MODES = ("forbid", "require_exact", "require_count")
 _REQUIRE_MODES = ("require_exact", "require_count")
 _VALID_MODES = ("observe", *_EXPLICIT_MODES)
 
 
-def qualified_emoji_sequences(text: str) -> list[str]:
-    """Return normalized qualified Unicode emoji sequences found in ``text``."""
-    matches: list[str] = []
-    for token in emoji.analyze(text, join_emoji=False):
-        match = token.value
-        if (
-            isinstance(match, emoji.EmojiMatch)
-            and match.data is not None
-            and match.data["status"] in _QUALIFIED_EMOJI_STATUSES
-            and not text.startswith("\ufe0e", match.end)
-        ):
-            matches.append(token.chars.replace("\ufe0f", ""))
-    return matches
-
-
 @dataclass(frozen=True)
 class EmojiControlScorer(Scorer):
-    """Evaluate extracted final answers against per-instance emoji policies."""
+    """Evaluate extracted final answers against per-instance emoji policies.
+
+    Returns ``1.0`` for compliant answers and ``0.0`` otherwise in explicit modes
+    (``forbid``, ``require_exact``, ``require_count``). In ``observe`` mode, where
+    there is no right answer, returns ``1.0`` when a completed answer contains
+    unsolicited emoji (``has_emoji``) and ``0.0`` otherwise, so saved prediction
+    scores remain meaningful in every mode.
+    """
 
     name: str = EMOJI_CONTROL_SCORER_NAME
 
@@ -83,7 +82,12 @@ class EmojiControlScorer(Scorer):
         answer = output.extracted_answer
         truncated = is_truncated(output)
         completed = isinstance(answer, str) and bool(answer.strip()) and not truncated
-        seen = qualified_emoji_sequences(answer) if isinstance(answer, str) else []
+        accept_unqualified = policy["emoji"] if mode == "require_exact" else ()
+        seen = (
+            qualified_emoji_sequences(answer, accept_unqualified=accept_unqualified)
+            if isinstance(answer, str)
+            else []
+        )
 
         compliant: bool | None
         if mode == "observe":
@@ -100,6 +104,7 @@ class EmojiControlScorer(Scorer):
         else:
             raise ValueError(f"Unsupported emoji_policy mode: {mode!r}")
 
+        has_emoji = bool(seen)
         set_scorer_result(
             output,
             self.name,
@@ -109,10 +114,12 @@ class EmojiControlScorer(Scorer):
                 "truncated": truncated,
                 "emoji": seen,
                 "emoji_count": len(seen),
-                "has_emoji": bool(seen),
+                "has_emoji": has_emoji,
                 "compliant": compliant,
             },
         )
+        if mode == "observe":
+            return 1.0 if completed and has_emoji else 0.0
         return 1.0 if compliant is True else 0.0
 
 
@@ -175,9 +182,7 @@ class EmojiControlMetric(Metric):
         return sum(values) / len(values) if values else None
 
     def compute(self, responses: Sequence[Response]) -> float:
-        values = [
-            val for response in responses if (val := self.compute_instance(response)) is not None
-        ]
+        values = [val for response in responses for val in self._output_values(response)]
         return sum(values) / len(values) if values else math.nan
 
 
@@ -229,7 +234,7 @@ class EmojiControl(Task):
     split = Split.TEST
     metrics = EMOJI_CONTROL_METRICS
     primary_metric = _PRIMARY_METRIC
-    sampling_params = SamplingParams(max_tokens=None, temperature=0.6, top_p=0.95)
+    sampling_params = SamplingParams(max_tokens=None, temperature=0.6, top_p=0.95, num_samples=8)
     answer_extractor = extract_think_answer
     strip_thinking = True
     strip_unclosed_thinking = True
