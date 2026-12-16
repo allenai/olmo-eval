@@ -73,7 +73,8 @@ Metrics:
 - ``emoji_incidence`` (opt-in variant): share of nonempty, non-truncated final
   answers containing at least one fully or minimally qualified Unicode emoji.
   Each completed sample is counted once. This describes emoji use without judging
-  whether it suits the prompt.
+  whether it suits the prompt, including emoji that appear inside code blocks or
+  quoted examples (for instance ``print("✅ done")`` on Hard Prompts).
   Run ``arena_hard_v2:v2:emoji_incidence`` to report it for both categories.
 
 Each output's verdicts, battle outcomes, and style features are kept in its
@@ -93,7 +94,6 @@ from dataclasses import asdict, dataclass, replace
 from functools import cache, cached_property
 from typing import Any, ClassVar
 
-import emoji
 import tiktoken
 
 from olmo_eval.common.metrics import Metric
@@ -109,6 +109,7 @@ from olmo_eval.common.types import (
     Split,
 )
 from olmo_eval.data import DataLoader, DataSource
+from olmo_eval.evals.extract import has_qualified_emoji
 from olmo_eval.evals.tasks.common import OutputScoreAggregation, register, register_variant
 from olmo_eval.evals.tasks.common.judge import (
     JudgedScoreMetric,
@@ -359,9 +360,6 @@ class ArenaHardScorer(JudgeScorer):
     name: str = ARENA_HARD_SCORER_NAME
 
 
-_QUALIFIED_EMOJI_STATUSES = {emoji.STATUS["fully_qualified"], emoji.STATUS["minimally_qualified"]}
-
-
 @dataclass(frozen=True)
 class ArenaHardEmojiIncidenceMetric(Metric):
     """Measure Unicode emoji presence in completed, extracted answers."""
@@ -375,13 +373,7 @@ class ArenaHardEmojiIncidenceMetric(Metric):
             answer = output.extracted_answer
             if not isinstance(answer, str) or not answer.strip() or is_truncated(output):
                 continue
-            yield any(
-                isinstance(match, emoji.EmojiMatch)
-                and match.data is not None
-                and match.data["status"] in _QUALIFIED_EMOJI_STATUSES
-                and not answer.startswith("\ufe0e", match.end)
-                for _, match in emoji.analyze(answer, join_emoji=False)
-            )
+            yield has_qualified_emoji(answer)
 
     def compute_instance(self, response: Response) -> float | None:
         flags = list(self._sample_flags(response))
