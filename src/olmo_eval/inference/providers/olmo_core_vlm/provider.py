@@ -292,7 +292,7 @@ class OlmoCoreVLMProvider(InferenceProvider):
         self._model_lock = threading.Lock()
 
     def _add_missing_image_tokens(self) -> None:
-        """Append the Molmo2 image tokens to a text tokenizer that lacks them.
+        """Append the Molmo2 image tokens (and optional v9 coord tokens) to a text tokenizer.
 
         Runs trained on a text model's own tokenizer (``dataset.model_vocab_size`` in
         the config) appended the image tokens with OLMo-core's
@@ -300,19 +300,36 @@ class OlmoCoreVLMProvider(InferenceProvider):
         in a fixed order; repeating it here reproduces the training IDs, which the
         ``image_patch_token_id`` check in ``__init__`` then confirms.
         """
-        if self.tokenizer.convert_tokens_to_ids("<im_patch>") not in (
-            None,
-            getattr(self.tokenizer, "unk_token_id", None),
-        ):
-            return
         dataset = self.checkpoint_info.config.get("dataset")
         model_vocab_size = dataset.get("model_vocab_size") if isinstance(dataset, dict) else None
+        add_coord_tokens = False
+        if isinstance(dataset, dict):
+            add_coord_tokens = bool(dataset.get("add_coord_tokens", False))
+            if not add_coord_tokens and isinstance(dataset.get("sources"), dict):
+                add_coord_tokens = any(
+                    isinstance(src, dict) and src.get("coord_format") == "coord_tokens"
+                    for src in dataset["sources"].values()
+                )
+        unk_id = getattr(self.tokenizer, "unk_token_id", None)
+        has_image = self.tokenizer.convert_tokens_to_ids("<im_patch>") not in (None, unk_id)
+        has_coord = (not add_coord_tokens) or (
+            self.tokenizer.convert_tokens_to_ids("<|coord_0|>") not in (None, unk_id)
+        )
+        if has_image and has_coord:
+            return
         if not isinstance(model_vocab_size, int):
             return
         from olmo_core.nn.vision.molmo2_tokens import prepare_molmo2_tokenizer
 
-        prepare_molmo2_tokenizer(self.tokenizer, model_vocab_size=model_vocab_size)
-        logger.info("Appended the Molmo2 image tokens to the checkpoint's text tokenizer")
+        prepare_molmo2_tokenizer(
+            self.tokenizer,
+            model_vocab_size=model_vocab_size,
+            add_coord_tokens=add_coord_tokens,
+        )
+        logger.info(
+            "Appended the Molmo2 image tokens%s to the checkpoint's text tokenizer",
+            " + coord tokens" if add_coord_tokens else "",
+        )
 
     def _resolve_special_token_ids(self, tokenizer_path: str) -> None:
         """Resolve Molmo2 image special-token IDs through the tokenizer."""
@@ -337,8 +354,17 @@ class OlmoCoreVLMProvider(InferenceProvider):
             )
         self.image_placeholder_id = placeholder
         # Everything from the first image-special token onward is extra vocab
-        # (inputs-only in Molmo2); generation must never select these ids.
+        # (inputs-only in Molmo2); generation must never select these ids, except
+        # explicitly registered output coord tokens (<|coord_0|>..<|coord_9|>).
         self._first_extra_token_id = min(self.image_structural_token_ids)
+        coord_ids = [
+            tid
+            for d in range(10)
+            if (tid := self.tokenizer.convert_tokens_to_ids(f"<|coord_{d}|>")) is not None
+            and tid != unk_id
+            and tid >= self._first_extra_token_id
+        ]
+        self._allowed_extra_token_ids: tuple[int, ...] = tuple(coord_ids)
 
         # Image token blocks use OLMo-core's (Qwen-vocab) IDs unless told otherwise.
         self.molmo2_token_ids = self._molmo2_token_ids(by_name)
@@ -747,7 +773,12 @@ class OlmoCoreVLMProvider(InferenceProvider):
         # zeros (or z-loss noise) there. A zero row outscores every real token
         # whenever the model's true distribution is diffuse (all logits < 0),
         # which silently hijacks generation — mask them out like HF does.
-        logits[:, self._first_extra_token_id :] = float("-inf")
+        if self._allowed_extra_token_ids:
+            saved_coord = logits[:, self._allowed_extra_token_ids].clone()
+            logits[:, self._first_extra_token_id :] = float("-inf")
+            logits[:, self._allowed_extra_token_ids] = saved_coord
+        else:
+            logits[:, self._first_extra_token_id :] = float("-inf")
 
         do_sample = params.do_sample and params.temperature > 0
         return select_next_token(

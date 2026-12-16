@@ -43,20 +43,35 @@ WORD_TO_NUM = {
 }
 
 # --- UnifiedPointFormatter regexes (coordinate_scale="1000", image_sep="\t") ---
+_COORD_TOKEN_RE = re.compile(r"<\|coord_([0-9])\|>")
 _COORD_REGEX = re.compile(r"<(?:points|tracks|bboxes).*? coords=\"([0-9\t:;, .]+)\"/?>")
 _FRAME_REGEX = re.compile(r"(?:^|\t|:|,|;)([0-9\.]+) ([0-9\. ]+)")
 _POINTS_REGEX = re.compile(r"([0-9]+) ([0-9]{3,4}) ([0-9]{3,4})")
+_SPACED_DIGITS_POINTS_REGEX = re.compile(
+    r"\b([0-9]+) ([0-9]) ([0-9]) ([0-9]) ([0-9]) ([0-9]) ([0-9])\b"
+)
 
 
 def _extract_points_unified(text: str, image_w: float, image_h: float) -> list[tuple[float, float]]:
+    if "<|coord_" in text:
+        text = _COORD_TOKEN_RE.sub(r"\1", text)
     all_points: list[tuple[float, float]] = []
     for coord in _COORD_REGEX.finditer(text):
         for point_grp in _FRAME_REGEX.finditer(coord.group(1)):
-            for triplet in _POINTS_REGEX.finditer(point_grp.group(2)):
-                x = float(triplet.group(2)) / 1000 * image_w
-                y = float(triplet.group(3)) / 1000 * image_h
-                if 0 <= x <= image_w and 0 <= y <= image_h:
-                    all_points.append((x, y))
+            body = point_grp.group(2)
+            triplets = list(_POINTS_REGEX.finditer(body))
+            if triplets:
+                for triplet in triplets:
+                    x = float(triplet.group(2)) / 1000 * image_w
+                    y = float(triplet.group(3)) / 1000 * image_h
+                    if 0 <= x <= image_w and 0 <= y <= image_h:
+                        all_points.append((x, y))
+            else:
+                for match in _SPACED_DIGITS_POINTS_REGEX.finditer(body):
+                    x = float("".join(match.group(2, 3, 4))) / 1000 * image_w
+                    y = float("".join(match.group(5, 6, 7))) / 1000 * image_h
+                    if 0 <= x <= image_w and 0 <= y <= image_h:
+                        all_points.append((x, y))
     return all_points
 
 
