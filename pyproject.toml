@@ -125,6 +125,10 @@ openhands = [
 ]
 sandbox = [
     "swe-rex[modal] @ git+https://github.com/jdahm/SWE-ReX.git@johannd/ai2",
+    # modal 1.7.0 (2026-12-01) dropped the image builders before 2025.06; on 2025.06 the
+    # sandbox-fusion image (ds1000 scorer) fails to start with Modal-internal errors.
+    # 1.6.x still accepts the workspace's default builder (2023.12).
+    "modal<1.7",
 ]
 # Test log parsers and grading for SWE-bench external evals.
 swebench = [
