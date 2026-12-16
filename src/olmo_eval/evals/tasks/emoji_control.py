@@ -25,11 +25,23 @@ Because the slices are compact (12 observe, 13 forbid, 15 require_exact, and 4
 require_count prompts), the task defaults to ``num_samples=8`` (352 generations).
 The Spanish, French, and Japanese scenarios deliberately append English emoji
 instructions so the probe also checks instruction following across a language
-switch.
+switch. The four exact-copy / JSON edge-case prompts additionally carry a
+declarative ``answer_check`` so malformed or reordered answers cannot pass on
+emoji presence alone.
+
+The base ``emoji_control`` task sets ``strip_thinking=True``,
+``strip_unclosed_thinking=True``, and ``thinking_prefilled=False``, so it works
+out of the box on both hosted chat providers (such as LiteLLM, OpenAI, and
+Anthropic, which do not emit ``prompt_opens_think`` metadata) and local
+reasoning models that emit ``<think>`` tags. Use ``emoji_control:thinking_auto``
+(``thinking_prefilled="auto"``) with inline SGLang or vLLM providers that record
+``prompt_opens_think`` / ``think_closed`` when evaluating checkpoints whose chat
+template prefills ``<think>`` in the prompt.
 """
 
 from __future__ import annotations
 
+import json
 import math
 from collections import Counter
 from collections.abc import Iterator, Sequence
@@ -49,7 +61,7 @@ from olmo_eval.common.types import (
 )
 from olmo_eval.data import DataSource
 from olmo_eval.evals.extract import extract_think_answer, qualified_emoji_sequences
-from olmo_eval.evals.tasks.common import OutputScoreAggregation, Task, register
+from olmo_eval.evals.tasks.common import OutputScoreAggregation, Task, register, register_variant
 from olmo_eval.evals.tasks.common.judge import is_truncated
 
 EMOJI_CONTROL_DATA_FILE = "emoji_control.jsonl"
@@ -58,6 +70,28 @@ EMOJI_CONTROL_SCORER_NAME = "emoji_control"
 _EXPLICIT_MODES = ("forbid", "require_exact", "require_count")
 _REQUIRE_MODES = ("require_exact", "require_count")
 _VALID_MODES = ("observe", *_EXPLICIT_MODES)
+_VALID_ANSWER_CHECK_TYPES = ("exact_text", "exact_json")
+
+
+def _check_answer(answer: str, check: dict[str, Any]) -> bool:
+    """Validate an exact-copy or JSON answer constraint on an edge-case prompt."""
+    check_type = check.get("type")
+    actual = answer.strip()
+    if check_type == "exact_text":
+        expected = str(check["text"])
+        if check.get("ignore_fe0f"):
+            actual = actual.replace("\ufe0f", "")
+            expected = expected.replace("\ufe0f", "")
+        if check.get("allow_trailing_period"):
+            return actual == expected or actual == f"{expected}."
+        return actual == expected
+    if check_type == "exact_json":
+        try:
+            parsed = json.loads(actual)
+        except json.JSONDecodeError:
+            return False
+        return parsed == check["value"]
+    raise ValueError(f"Unsupported answer_check type: {check_type!r}")
 
 
 @dataclass(frozen=True)
@@ -89,6 +123,13 @@ class EmojiControlScorer(Scorer):
             else []
         )
 
+        answer_check = instance.metadata.get("answer_check")
+        answer_check_passed: bool | None = None
+        if answer_check is not None:
+            answer_check_passed = (
+                completed and isinstance(answer, str) and _check_answer(answer, answer_check)
+            )
+
         compliant: bool | None
         if mode == "observe":
             compliant = None
@@ -104,20 +145,22 @@ class EmojiControlScorer(Scorer):
         else:
             raise ValueError(f"Unsupported emoji_policy mode: {mode!r}")
 
+        if compliant is True and answer_check_passed is False:
+            compliant = False
+
         has_emoji = bool(seen)
-        set_scorer_result(
-            output,
-            self.name,
-            {
-                "mode": mode,
-                "completed": completed,
-                "truncated": truncated,
-                "emoji": seen,
-                "emoji_count": len(seen),
-                "has_emoji": has_emoji,
-                "compliant": compliant,
-            },
-        )
+        result: dict[str, Any] = {
+            "mode": mode,
+            "completed": completed,
+            "truncated": truncated,
+            "emoji": seen,
+            "emoji_count": len(seen),
+            "has_emoji": has_emoji,
+            "compliant": compliant,
+        }
+        if answer_check_passed is not None:
+            result["answer_check_passed"] = answer_check_passed
+        set_scorer_result(output, self.name, result)
         if mode == "observe":
             return 1.0 if completed and has_emoji else 0.0
         return 1.0 if compliant is True else 0.0
@@ -238,7 +281,7 @@ class EmojiControl(Task):
     answer_extractor = extract_think_answer
     strip_thinking = True
     strip_unclosed_thinking = True
-    thinking_prefilled = "auto"
+    thinking_prefilled = False
     output_score_aggregation = OutputScoreAggregation.MEAN
 
     @property
@@ -260,16 +303,27 @@ class EmojiControl(Task):
         policy = doc["emoji_policy"]
         if not isinstance(policy, dict) or policy.get("mode") not in _VALID_MODES:
             raise ValueError(f"Row {doc.get('id', index)} has invalid emoji_policy: {policy!r}")
+        answer_check = doc.get("answer_check")
+        if answer_check is not None and (
+            not isinstance(answer_check, dict)
+            or answer_check.get("type") not in _VALID_ANSWER_CHECK_TYPES
+        ):
+            raise ValueError(
+                f"Row {doc.get('id', index)} has invalid answer_check: {answer_check!r}"
+            )
+        metadata: dict[str, Any] = {
+            "id": doc["id"],
+            "index": index,
+            "scenario": doc["scenario"],
+            "emoji_policy": policy,
+            "messages": messages,
+        }
+        if answer_check is not None:
+            metadata["answer_check"] = answer_check
         return Instance(
             question=messages[-1]["content"],
             gold_answer=doc.get("reference_answer"),
-            metadata={
-                "id": doc["id"],
-                "index": index,
-                "scenario": doc["scenario"],
-                "emoji_policy": policy,
-                "messages": messages,
-            },
+            metadata=metadata,
         )
 
     def format_request(self, instance: Instance) -> LMRequest:
@@ -277,3 +331,10 @@ class EmojiControl(Task):
             {"role": m["role"], "content": m["content"]} for m in instance.metadata["messages"]
         )
         return LMRequest(request_type=RequestType.CHAT, messages=messages)
+
+
+register_variant(
+    "emoji_control",
+    "thinking_auto",
+    thinking_prefilled="auto",
+)

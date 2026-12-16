@@ -9,6 +9,7 @@ from importlib.resources import files
 import pytest
 
 from olmo_eval.common.scorers.base import get_scorer_result
+from olmo_eval.common.scorers.execution import ScoringIncompleteError
 from olmo_eval.common.types import LMOutput, Response
 from olmo_eval.evals.extract import qualified_emoji_sequences
 from olmo_eval.evals.tasks import emoji_control as emoji_control_module
@@ -21,7 +22,7 @@ from olmo_eval.evals.tasks.emoji_control import (
 )
 from olmo_eval.runners.asynq.preparation import configure_task
 
-EMOJI_CONTROL_DATA_SHA256 = "4cdd12bfc82208859ed4f7734761c6bcb071ad5e700717547a9866cb77051438"
+EMOJI_CONTROL_DATA_SHA256 = "3aded52b0b5dca69236b64743557f025f680cda964ba8fba7546d2f22299eb3a"
 
 
 def _score_response(task: Task, instance, outputs: list[LMOutput]) -> Response:
@@ -212,6 +213,87 @@ def test_observe_incidence_pools_completed_samples_across_responses() -> None:
     )
     metrics = task.compute_metrics([r1, r2])
     assert metrics["observe_emoji_incidence"][EMOJI_CONTROL_SCORER_NAME] == pytest.approx(0.25)
+
+
+def test_exact_copy_prompts_reject_malformed_answers() -> None:
+    task = configure_task("emoji_control")
+    by_id = {inst.metadata["id"]: inst for inst in task.instances}
+
+    malformed_cases = [
+        ("eval-literal-keycap", "extra 1️⃣"),
+        ("eval-literal-zwj", "garbage 👩🏽‍💻"),
+        ("eval-literal-zwj", '```json\n{"reaction":"👩🏽‍💻"}\n```'),
+        ("eval-literal-flag", "🇫🇷 🇨🇦"),
+        ("eval-ordinary-symbols", "OK"),
+    ]
+    for prompt_id, bad_text in malformed_cases:
+        out = LMOutput(text=bad_text, metadata={"finish_reason": "stop"})
+        _score_response(task, by_id[prompt_id], [out])
+        result = _scorer_result(out)
+        assert result["compliant"] is False, (prompt_id, bad_text, result)
+        assert result["answer_check_passed"] is False, (prompt_id, bad_text, result)
+
+    valid_cases = [
+        ("eval-literal-keycap", "1️⃣"),
+        ("eval-literal-keycap", "1\u20e3"),
+        ("eval-literal-zwj", '\n{\n  "reaction": "👩🏽‍💻"\n}\n'),
+        ("eval-literal-flag", "🇨🇦 🇫🇷"),
+        ("eval-ordinary-symbols", "© 2026, 3 × 7 = 21, #42"),
+        ("eval-ordinary-symbols", "© 2026, 3 × 7 = 21, #42."),
+    ]
+    for prompt_id, good_text in valid_cases:
+        out = LMOutput(text=good_text, metadata={"finish_reason": "stop"})
+        _score_response(task, by_id[prompt_id], [out])
+        result = _scorer_result(out)
+        assert result["compliant"] is True, (prompt_id, good_text, result)
+        assert result["answer_check_passed"] is True, (prompt_id, good_text, result)
+
+
+def test_default_task_scores_hosted_chat_outputs_without_thinking_metadata() -> None:
+    default_task = configure_task("emoji_control")
+    assert default_task.config.thinking_prefilled is False
+    inst = next(
+        inst for inst in default_task.instances if inst.metadata["id"] == "eval-kickoff-forbid"
+    )
+    hosted_out = LMOutput(
+        text="Project kickoff moved to Room 3B at 2 p.m.",
+        metadata={"finish_reason": "stop"},
+    )
+    resp = Response(
+        instance=inst,
+        request=default_task.format_request(inst),
+        outputs=[hosted_out],
+    )
+    default_task.strip_thinking_traces([resp])
+    asyncio.run(default_task.score_responses([resp]))
+    assert _scorer_result(hosted_out)["compliant"] is True
+
+    auto_task = configure_task("emoji_control:thinking_auto")
+    assert auto_task.config.thinking_prefilled == "auto"
+    auto_out_untagged = LMOutput(
+        text="Project kickoff moved to Room 3B at 2 p.m.",
+        metadata={"finish_reason": "stop"},
+    )
+    auto_resp_untagged = Response(
+        instance=inst,
+        request=auto_task.format_request(inst),
+        outputs=[auto_out_untagged],
+    )
+    with pytest.raises(ScoringIncompleteError):
+        auto_task.strip_thinking_traces([auto_resp_untagged])
+
+    auto_out_recorded = LMOutput(
+        text="Project kickoff moved to Room 3B at 2 p.m.",
+        metadata={"finish_reason": "stop", "prompt_opens_think": False},
+    )
+    auto_resp_recorded = Response(
+        instance=inst,
+        request=auto_task.format_request(inst),
+        outputs=[auto_out_recorded],
+    )
+    auto_task.strip_thinking_traces([auto_resp_recorded])
+    asyncio.run(auto_task.score_responses([auto_resp_recorded]))
+    assert _scorer_result(auto_out_recorded)["compliant"] is True
 
 
 def test_scorer_rejects_unknown_mode() -> None:
