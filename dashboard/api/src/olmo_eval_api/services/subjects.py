@@ -376,7 +376,7 @@ class SideLoader:
         if vec is not None:
             vals = vec[1][np.isfinite(vec[1])]
             if vals.size and score is not None:
-                found = detect_scale(float(vals.mean()), score)
+                found = detect_scale(float(vals.mean()), score, tr["task_name"], metric_key)
                 if found is not None:
                     is_mean, scale = True, found
                     if vals.size >= 2:
