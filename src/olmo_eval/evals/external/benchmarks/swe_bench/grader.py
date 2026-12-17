@@ -249,6 +249,8 @@ async def grade_in_sandbox(
     log = await executor.execute_command(f"cat {EVAL_LOG_PATH}", timeout=300.0)
     if not finished:
         return GradeResult(patch_applied=True, test_output=_tail(log.output), error="eval_timeout")
+    if not log.success:
+        raise RuntimeError(f"Failed to read eval log: {log.output[-2000:]}")
 
     test_log = log.output
     resolved, tests_ran, tests_status = grade_log(instance, patch, test_log)
