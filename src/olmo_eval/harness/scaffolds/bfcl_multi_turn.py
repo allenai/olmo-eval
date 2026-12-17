@@ -34,8 +34,32 @@ from olmo_eval.harness.result import HarnessResult
 from olmo_eval.harness.scaffolds import Scaffold, register_scaffold
 from olmo_eval.inference.base import InferenceProvider, require_tool_support
 from olmo_eval.inference.errors import first_output, is_context_overflow_output, request_error
+from olmo_eval.runners.common.usage import nonneg_int
 
 logger = logging.getLogger(__name__)
+
+_TOKEN_KEYS = ("prompt_tokens", "completion_tokens")
+
+
+def _rollout_metadata(
+    last: LMOutput,
+    call_metadata: list[dict[str, Any]],
+    *,
+    context_overflow: str | None,
+) -> dict[str, Any]:
+    """Build final output metadata aggregating usage and cap hits across all model calls."""
+    metadata = dict(last.metadata or {})
+    for key in _TOKEN_KEYS:
+        metadata.pop(key, None)
+        counts = [nonneg_int(record.get(key)) for record in call_metadata]
+        if counts and all(count is not None for count in counts):
+            metadata[key] = sum(count for count in counts if count is not None)
+    if context_overflow is not None or any(
+        record.get("finish_reason") == "length" for record in call_metadata
+    ):
+        metadata["finish_reason"] = "length"
+    return metadata
+
 
 #: A turn stops once more than this many steps have run, so it can run one
 #: more; the reference implementation counts the same way. Set ``max_steps``
@@ -90,6 +114,7 @@ class BFCLMultiTurnScaffold(Scaffold):
         messages: list[dict[str, Any]] = [dict(m) for m in request.messages]
         tools: list[ToolSchema] = list(request.tools or ())
         calls_per_turn: list[list[list[dict[str, Any]]]] = []
+        call_metadata: list[dict[str, Any]] = []
         step_budget_exhausted = False
         context_overflow: str | None = None
         last_output = LMOutput(text="")
@@ -143,6 +168,7 @@ class BFCLMultiTurnScaffold(Scaffold):
                     )
                     break
                 last_output = first_output(replies)
+                call_metadata.append(dict(last_output.metadata or {}))
 
                 decoded = self._decode(last_output, from_tool_calls, language, payload)
                 if not decoded:
@@ -169,7 +195,12 @@ class BFCLMultiTurnScaffold(Scaffold):
             if step_budget_exhausted or context_overflow is not None:
                 break
 
-        final = LMOutput(text=last_output.text, metadata=dict(last_output.metadata or {}))
+        final = LMOutput(
+            text=last_output.text,
+            metadata=_rollout_metadata(
+                last_output, call_metadata, context_overflow=context_overflow
+            ),
+        )
         final.extracted_answer = calls_per_turn
         if step_budget_exhausted:
             final.metadata[STEP_BUDGET_METADATA_KEY] = True
