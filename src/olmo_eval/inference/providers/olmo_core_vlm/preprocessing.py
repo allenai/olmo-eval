@@ -144,6 +144,20 @@ def uses_document_layout(info: MultimodalCheckpointInfo) -> bool:
     return _contains_class(info.model_config.get("lm"), "KimiDeltaAttentionConfig")
 
 
+def checkpoint_bidirectional_image_attention(info: MultimodalCheckpointInfo) -> bool | None:
+    """The checkpoint's own ``MultimodalLMConfig.bidirectional_image_attention``, if recorded.
+
+    OLMo-core checkpoints trained with per-image bidirectional attention record the flag in
+    their model config (``None`` when the config predates it or the checkpoint is mm_olmo's).
+    When set, each image span attends bidirectionally within itself, in the attention layers
+    only (hybrid Kimi Delta Attention layers stay causal).
+    """
+    if info.format == "mm_olmo_dcp":
+        return None
+    value = info.model_config.get("bidirectional_image_attention")
+    return None if value is None else bool(value)
+
+
 def trains_in_bfloat16(info: MultimodalCheckpointInfo) -> bool:
     """Whether the checkpoint's language model is an OLMoDDP model.
 

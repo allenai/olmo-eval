@@ -30,6 +30,14 @@ chat template and causal image attention (``prompt_format="document"``, picked
 automatically; see ``preprocessing.uses_document_layout``). Their recurrent
 mixers have no KV cache, so they decode without one, batched by right-padding:
 every forward is causal, so pad slots after a row's last token never reach it.
+
+Image attention: ``bidirectional_image_attention`` (default: the checkpoint config's
+``MultimodalLMConfig.bidirectional_image_attention`` when recorded, else on for the ``chat``
+format only) adds an ``or_mask`` to the attention layers at prefill. ``image_attention_spans``
+picks its shape: per-image spans (each contiguous run of image tokens attends to itself, as
+OLMo-core's ``image_span_ids_from_token_types``; the default for checkpoints that record the
+flag and for the OLMo-core formats) or every image token of the prompt to every other (the
+Molmo2 ``chat`` default). Recurrent mixers never see the mask; decode steps add text only.
 """
 
 from __future__ import annotations
@@ -114,6 +122,34 @@ class _PreparedBatch:
     """Per-row max new tokens (``max_tokens`` clamped to the context window)."""
 
 
+def image_span_ids(is_image: torch.Tensor) -> torch.Tensor:
+    """Number each contiguous run of image tokens in a row ``1, 2, ...``; text gets ``0``.
+
+    The same spans as OLMo-core's ``image_span_ids_from_token_types`` for one example per
+    row: images separated by text are separate spans, and an image's tokens laid out back to
+    back (global crop, then local crops) are one.
+    """
+    import torch
+
+    starts = is_image.clone()
+    if is_image.shape[-1] > 1:
+        starts[:, 1:] = is_image[:, 1:] & ~is_image[:, :-1]
+    span_ids = starts.to(torch.long).cumsum(dim=-1)
+    return torch.where(is_image, span_ids, torch.zeros_like(span_ids))
+
+
+def image_attention_or_mask(is_image: torch.Tensor, *, spans: bool) -> torch.Tensor:
+    """The ``(B, 1, S, S)`` bidirectional image allow-mask for ``(B, S)`` image-token flags.
+
+    :param spans: Per-image spans (a token sees the tokens of its own image) when ``True``;
+        every image token sees every other image token of its row when ``False``.
+    """
+    if not spans:
+        return (is_image[:, :, None] & is_image[:, None, :]).unsqueeze(1)
+    span = image_span_ids(is_image)
+    return ((span[:, :, None] > 0) & (span[:, :, None] == span[:, None, :])).unsqueeze(1)
+
+
 class OlmoCoreVLMProvider(InferenceProvider):
     """Provider for multimodal OLMo-core (``MultimodalLM``) checkpoints."""
 
@@ -131,6 +167,7 @@ class OlmoCoreVLMProvider(InferenceProvider):
         max_model_len: int | None = None,
         device: str | None = None,
         bidirectional_image_attention: bool | None = None,
+        image_attention_spans: bool | None = None,
         prompt_format: str | None = None,
         reserved_slot_tokens: list[str] | tuple[str, ...] | None = None,
         thinking: str = "generate",
@@ -198,17 +235,28 @@ class OlmoCoreVLMProvider(InferenceProvider):
             document = preprocessing.uses_document_layout(self.checkpoint_info)
             prompt_format = "document" if document else "chat"
         self.prompt_format = prompt_format
+        checkpoint_bidir = preprocessing.checkpoint_bidirectional_image_attention(
+            self.checkpoint_info
+        )
         if bidirectional_image_attention is None:
-            bidirectional_image_attention = prompt_format == "chat"
+            bidirectional_image_attention = (
+                checkpoint_bidir if checkpoint_bidir is not None else prompt_format == "chat"
+            )
+        if image_attention_spans is None:
+            image_attention_spans = bool(checkpoint_bidir) or prompt_format != "chat"
+        self.image_attention_spans = image_attention_spans
         bf16_checkpoint = preprocessing.trains_in_bfloat16(self.checkpoint_info)
         if dtype == "auto":
             dtype = "bfloat16" if bf16_checkpoint else "float32"
         if autocast_dtype == "auto":
             autocast_dtype = None if bf16_checkpoint else "bfloat16"
         logger.info(
-            "Prompt format %r, bidirectional image attention %s, dtype %s, autocast %s",
+            "Prompt format %r, bidirectional image attention %s (%s; checkpoint config %s), "
+            "dtype %s, autocast %s",
             prompt_format,
             bidirectional_image_attention,
+            "per-image spans" if image_attention_spans else "all image tokens",
+            checkpoint_bidir,
             dtype,
             autocast_dtype,
         )
@@ -663,7 +711,9 @@ class OlmoCoreVLMProvider(InferenceProvider):
         """One full LM forward over the current sequence; returns last-position logits."""
         or_mask = None
         if is_image is not None:
-            or_mask = (is_image[None, :, None] & is_image[None, None, :]).unsqueeze(1)
+            or_mask = image_attention_or_mask(
+                is_image[None, :], spans=getattr(self, "image_attention_spans", False)
+            )
         logits = self.model.lm(ids, input_embeddings=h, or_mask=or_mask, logits_to_keep=1)
         return logits[:, -1, :].float()
 
@@ -726,7 +776,9 @@ class OlmoCoreVLMProvider(InferenceProvider):
                 self.image_structural_token_ids, dtype=torch.long, device=self.device
             )
             is_image = torch.isin(ids, structural)  # pad_id is never a structural token
-            or_mask = (is_image[:, :, None] & is_image[:, None, :]).unsqueeze(1)
+            or_mask = image_attention_or_mask(
+                is_image, spans=getattr(self, "image_attention_spans", False)
+            )
 
         position_ids = (
             torch.arange(seq_len, device=self.device)[None, :] - leftpad[:, None].to(torch.long)
