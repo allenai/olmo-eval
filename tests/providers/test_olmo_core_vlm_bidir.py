@@ -24,6 +24,7 @@ from olmo_eval.inference.providers.olmo_core_vlm.checkpoint import (  # noqa: E4
 )
 from olmo_eval.inference.providers.olmo_core_vlm.provider import (  # noqa: E402
     OlmoCoreVLMProvider,
+    image_attention_lm_kwargs,
     image_attention_or_mask,
     image_span_ids,
 )
@@ -166,9 +167,9 @@ def _uncached_logits(provider, row: list[int]) -> torch.Tensor:
     """Full forward over one unpadded row with the provider's image mask; all positions."""
     ids = torch.tensor([row])
     is_image = torch.isin(ids, torch.tensor(_IMAGE_IDS))
-    or_mask = image_attention_or_mask(is_image, spans=provider.image_attention_spans)
+    kwargs = image_attention_lm_kwargs(is_image, spans=provider.image_attention_spans)
     with torch.no_grad():
-        return provider.model.lm(ids, input_embeddings=provider._embed(ids), or_mask=or_mask)[0]
+        return provider.model.lm(ids, input_embeddings=provider._embed(ids), **kwargs)[0]
 
 
 @pytest.mark.parametrize("spans", [True, False], ids=["per-image", "all-images"])
@@ -271,3 +272,51 @@ def test_checkpoint_flag_is_read_from_the_model_config(model_config, expected) -
         format="olmo_core_dcp", config={"model": model_config}, model_config=model_config
     )
     assert preprocessing.checkpoint_bidirectional_image_attention(info) is expected
+
+
+def _maxtext_ssmax_lengths(prompt: list[int]) -> list[int]:
+    """MaxText's Scalable-Softmax count for one unpadded row (``attentions.py`` with
+    ``image_span_tail``): position + 1, plus, for an image token, the distance to its span's
+    last token."""
+    is_image = [token in _IMAGE_IDS for token in prompt]
+    lengths = []
+    for t, image in enumerate(is_image):
+        end = t
+        while image and end + 1 < len(prompt) and is_image[end + 1]:
+            end += 1
+        lengths.append(t + 1 + (end - t))
+    return lengths
+
+
+def test_cached_prefill_ssmax_lengths_match_maxtext(monkeypatch) -> None:
+    """The visible lengths Scalable-Softmax uses at the eval's left-padded cached prefill equal
+    MaxText's formula on each unpadded prompt (two images per prompt), in every attention
+    layer; decode steps count plain positions."""
+    from olmo_core.nn.attention import Attention
+
+    recorded: list[torch.Tensor] = []
+    original = Attention._apply_scalable_softmax
+
+    def spy(self, q, cu_doc_lens, *args, **kwargs):
+        ones = original(self, torch.ones_like(q), cu_doc_lens, *args, **kwargs)
+        recorded.append((ones[:, :, 0, 0] / self.ssmax_scale[0]).exp())
+        return original(self, q, cu_doc_lens, *args, **kwargs)
+
+    monkeypatch.setattr(Attention, "_apply_scalable_softmax", spy)
+    provider = _provider(spans=True)
+    assert cache.enable_kv_cache(provider.model)
+    params = SamplingParams(temperature=0.0, max_tokens=3)
+    with torch.no_grad():
+        batch = provider._build_batch([(prompt, None, None, 3) for prompt in _PROMPTS])
+        provider._decode_batch_cached(batch, params)
+    n_layers = len(_ATTENTION_LAYERS)
+    prefill, decode = recorded[:n_layers], recorded[n_layers:]
+    seq_len = batch.ids.shape[1]
+    for lengths in prefill:
+        for row, prompt in enumerate(_PROMPTS):
+            pad = seq_len - len(prompt)
+            expected = torch.tensor(_maxtext_ssmax_lengths(prompt), dtype=torch.float32)
+            assert torch.allclose(lengths[row, pad:], expected, rtol=1e-5)
+    for step, lengths in enumerate(decode[::n_layers]):
+        expected = torch.tensor([[len(prompt) + step + 1] for prompt in _PROMPTS])
+        assert torch.allclose(lengths, expected.float(), rtol=1e-5)

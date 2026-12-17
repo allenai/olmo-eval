@@ -121,6 +121,10 @@ class _PreparedBatch:
     budgets: list[int]
     """Per-row max new tokens (``max_tokens`` clamped to the context window)."""
 
+    image_span_ids: torch.Tensor | None = None
+    """``(B, S)`` per-image span ids when the mask is per-image, else ``None``. Scalable-Softmax
+    extends an image query's visible length to the end of its span (as in training)."""
+
 
 def image_span_ids(is_image: torch.Tensor) -> torch.Tensor:
     """Number each contiguous run of image tokens in a row ``1, 2, ...``; text gets ``0``.
@@ -136,6 +140,21 @@ def image_span_ids(is_image: torch.Tensor) -> torch.Tensor:
         starts[:, 1:] = is_image[:, 1:] & ~is_image[:, :-1]
     span_ids = starts.to(torch.long).cumsum(dim=-1)
     return torch.where(is_image, span_ids, torch.zeros_like(span_ids))
+
+
+def image_attention_lm_kwargs(is_image: torch.Tensor | None, *, spans: bool) -> dict[str, Any]:
+    """The LM-call kwargs of the bidirectional image mask for ``(B, S)`` image-token flags.
+
+    Per-image spans also pass ``image_span_ids``, so OLMo-core's Scalable-Softmax counts an
+    image query's keys up to the end of its span, as the bidirectional training did (MaxText
+    ``image_span_tail``, OLMo-core #987).
+    """
+    if is_image is None:
+        return {}
+    kwargs: dict[str, Any] = {"or_mask": image_attention_or_mask(is_image, spans=spans)}
+    if spans:
+        kwargs["image_span_ids"] = image_span_ids(is_image)
+    return kwargs
 
 
 def image_attention_or_mask(is_image: torch.Tensor, *, spans: bool) -> torch.Tensor:
@@ -709,12 +728,11 @@ class OlmoCoreVLMProvider(InferenceProvider):
         is_image: torch.Tensor | None,
     ) -> torch.Tensor:
         """One full LM forward over the current sequence; returns last-position logits."""
-        or_mask = None
-        if is_image is not None:
-            or_mask = image_attention_or_mask(
-                is_image[None, :], spans=getattr(self, "image_attention_spans", False)
-            )
-        logits = self.model.lm(ids, input_embeddings=h, or_mask=or_mask, logits_to_keep=1)
+        mask_kwargs = image_attention_lm_kwargs(
+            None if is_image is None else is_image[None, :],
+            spans=getattr(self, "image_attention_spans", False),
+        )
+        logits = self.model.lm(ids, input_embeddings=h, logits_to_keep=1, **mask_kwargs)
         return logits[:, -1, :].float()
 
     def _select_tokens(self, logits: torch.Tensor, params: SamplingParams) -> list[int]:
@@ -770,13 +788,13 @@ class OlmoCoreVLMProvider(InferenceProvider):
         h = self._embed(ids).clone()
         any_images = self._splice_image_features(ids, h, entries)
 
-        or_mask = None
+        mask_kwargs: dict[str, Any] = {}
         if self.bidirectional_image_attention and any_images:
             structural = torch.tensor(
                 self.image_structural_token_ids, dtype=torch.long, device=self.device
             )
             is_image = torch.isin(ids, structural)  # pad_id is never a structural token
-            or_mask = image_attention_or_mask(
+            mask_kwargs = image_attention_lm_kwargs(
                 is_image, spans=getattr(self, "image_attention_spans", False)
             )
 
@@ -787,10 +805,11 @@ class OlmoCoreVLMProvider(InferenceProvider):
         return _PreparedBatch(
             ids=ids,
             embeddings=h,
-            or_mask=or_mask,
+            or_mask=mask_kwargs.get("or_mask"),
             position_ids=position_ids,
             leftpad=leftpad,
             budgets=budgets,
+            image_span_ids=mask_kwargs.get("image_span_ids"),
         )
 
     def _splice_image_features(
@@ -931,6 +950,10 @@ class OlmoCoreVLMProvider(InferenceProvider):
                 pos_sin=pos_sin,
                 pos_cos=pos_cos,
                 logits_to_keep=1,
+                # Prefill only: decode steps add text tokens, whose counts are unchanged.
+                **(
+                    {} if batch.image_span_ids is None else {"image_span_ids": batch.image_span_ids}
+                ),
             )
             logits = logits[:, -1, :].float()
             for step in range(max_budget):
