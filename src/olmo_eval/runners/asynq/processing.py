@@ -177,15 +177,19 @@ async def process_chat_request(
         "instance_id": item.instance.metadata.get("id", str(item.instance_idx)),
         "date_cutoff": item.instance.metadata.get("retrieval_date_cutoff"),
     }
-    prepared_request = harness._apply_config(item.request)
-    request_trace = harness.provider.describe_request(prepared_request, item.sampling_params)
-    sent_at = time.time()
+    prepared_request = item.request
+    request_trace = None
+    sent_at = None
+    seconds = 0.0
     if clock is None:
         clock = ShareClock()
-    token = clock.start()
-    seconds = 0.0
 
     try:
+        # A preparation error also needs a queue result to retire the pending instance.
+        prepared_request = harness._apply_config(item.request)
+        request_trace = harness.provider.describe_request(prepared_request, item.sampling_params)
+        sent_at = time.time()
+        token = clock.start()
         try:
             harness_result = await harness.run(
                 item.request, item.sampling_params, trace_metadata=trace_metadata
@@ -252,7 +256,7 @@ async def process_chat_request(
                 attempt=item.attempt,
                 sent_at=sent_at,
                 attributed_seconds=seconds,
-                request_caused=is_context_overflow(e),
+                request_caused=sent_at is None or is_context_overflow(e),
             )
         )
 
