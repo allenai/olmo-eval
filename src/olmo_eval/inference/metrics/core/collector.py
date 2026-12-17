@@ -5,6 +5,8 @@ from __future__ import annotations
 import uuid
 from typing import TYPE_CHECKING, Any
 
+from olmo_eval.inference.errors import REQUEST_NOT_SENT_KEY
+
 from .gpu import GPUMonitor
 from .schema import GPUSnapshot, RequestMetrics
 from .timer import Timer
@@ -282,11 +284,13 @@ class InstrumentedProvider:
                 if "completion_tokens" in out.metadata:
                     completion_tokens += out.metadata["completion_tokens"]
 
-        # Fall back to estimation if metadata not available
-        if prompt_tokens == 0:
-            prompt_tokens = self._count_prompt_tokens(request)
-        if completion_tokens == 0:
-            completion_tokens = sum(self._count_output_tokens(out) for out in outputs)
+        # A pre-dispatch rejection consumed no tokens. Estimation may itself call
+        # the backend when the provider uses a remote tokenizer.
+        if not (outputs and all((out.metadata or {}).get(REQUEST_NOT_SENT_KEY) for out in outputs)):
+            if prompt_tokens == 0:
+                prompt_tokens = self._count_prompt_tokens(request)
+            if completion_tokens == 0:
+                completion_tokens = sum(self._count_output_tokens(out) for out in outputs)
 
         # Compute tokens per second
         tps = completion_tokens / latency_s if latency_s > 0 else 0.0

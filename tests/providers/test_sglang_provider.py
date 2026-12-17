@@ -262,6 +262,52 @@ def test_generic_profile_allows_manual_engine_settings(setup_engine, monkeypatch
     assert "cuda_graph_backend_decode" not in constructor.call_args.kwargs
 
 
+@pytest.mark.anyio
+async def test_mixed_completion_fails_before_engine_generation(setup_engine):
+    from olmo_eval.harness.harness import Harness, apply_harness_config
+
+    engine, _, tokenizer = setup_engine
+    provider = SGLangProvider("model")
+    harness = Harness(HarnessConfig(name="fixture", system_prompt="Answer with the key only."))
+    harness._provider = provider
+    request = LMRequest(RequestType.COMPLETION, prompt="Haystack. What is the key?")
+    with pytest.raises(ValueError, match="COMPLETION"):
+        await harness.agenerate([request])
+    with pytest.raises(ValueError, match="COMPLETION"):
+        provider.describe_request(apply_harness_config(harness.config, request))
+    engine.generate.assert_not_called()
+    tokenizer.apply_chat_template.assert_not_called()
+
+
+def test_mixed_raw_completion_leaves_neighboring_raw_payloads_unchanged(setup_engine):
+    from olmo_eval.evals.tasks.common.registry import get_task
+    from olmo_eval.harness.harness import apply_harness_config
+    from olmo_eval.inference.metrics import InstrumentedProvider
+
+    engine, _, _ = setup_engine
+    provider = InstrumentedProvider(SGLangProvider("model"))
+    task = get_task("serialized")
+    task._records_by_doc_id = {
+        0: {"doc_id": 0, "request_type": "completion", "prompt": "Q"},
+        1: {
+            "doc_id": 1,
+            "request_type": "completion",
+            "prompt": "Q",
+            "messages": [{"role": "user", "content": "Q"}],
+        },
+    }
+    raw, mirrored = (task.format_request(instance) for instance in task.instances)
+    mixed = apply_harness_config(HarnessConfig(name="fixture", system_prompt="I"), raw)
+    control = provider.generate([raw, raw])
+    control_call = engine.generate.call_args
+    outputs = provider.generate([mirrored, mixed, raw])
+    assert engine.generate.call_args == control_call
+    assert control_call.kwargs["prompt"] == ["Q", "Q"]
+    assert [outputs[i][0].text for i in (0, 2)] == [row[0].text for row in control]
+    assert "Raw COMPLETION" in (request_error(outputs[1]) or "")
+    assert provider.get_metrics()[-2].prompt_tokens == 0
+
+
 def test_chat_sampling_and_sampled_token_logprobs(setup_engine):
     engine, _, tokenizer = setup_engine
     provider = create_provider("sglang", "model")

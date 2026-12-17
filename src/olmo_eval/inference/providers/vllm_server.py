@@ -27,10 +27,15 @@ from olmo_eval.inference.base import InferenceProvider
 from olmo_eval.inference.errors import (
     CONTEXT_OVERFLOW_KEY,
     REQUEST_ERROR_KEY,
+    RequestNotSentError,
     is_context_overflow,
 )
 from olmo_eval.inference.hf_cache import refresh_hf_cache
-from olmo_eval.inference.request_utils import THINK_CLOSE, prompt_opens_think
+from olmo_eval.inference.request_utils import (
+    THINK_CLOSE,
+    check_raw_completion_system_prompt,
+    prompt_opens_think,
+)
 from olmo_eval.inference.tokenizer_utils import encode_context_and_continuation
 from olmo_eval.inference.utils import run_async
 
@@ -677,6 +682,7 @@ class VLLMServerProvider(InferenceProvider):
         self, request: LMRequest, params: SamplingParams
     ) -> list[LMOutput]:
         """Generate completions for a single request."""
+        check_raw_completion_system_prompt(request)
         client = self._get_or_create_client()
 
         cut_tokens = 0
@@ -766,6 +772,7 @@ class VLLMServerProvider(InferenceProvider):
         request: LMRequest,
         sampling_params: SamplingParams | None = None,
     ) -> dict[str, Any] | None:
+        check_raw_completion_system_prompt(request)
         params = self._default_sampling_params(sampling_params)
         trace = super().describe_request(request, sampling_params)
         if trace is None:
@@ -1434,6 +1441,8 @@ class VLLMServerProvider(InferenceProvider):
         """
         try:
             return await self._generate_single_async(request, params)
+        except RequestNotSentError as exc:
+            return [exc.as_output()]
         except Exception as exc:
             if not is_context_overflow(exc):
                 raise
