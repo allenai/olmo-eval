@@ -70,6 +70,12 @@ Metrics:
 - ``win_rate_<subcategory>``: the plain win rate on the coding and math prompts.
 - ``truncation_rate``: share of prompts whose response hit the generation token
   limit; lower is better. The judge still sees whatever visible text they contain.
+- ``emoji_incidence`` (opt-in variant): share of nonempty, non-truncated final
+  answers containing at least one fully or minimally qualified Unicode emoji.
+  Each completed sample is counted once. This describes emoji use without judging
+  whether it suits the prompt, including emoji that appear inside code blocks or
+  quoted examples (for instance ``print("✅ done")`` on Hard Prompts).
+  Run ``arena_hard_v2:v2:emoji_incidence`` to report it for both categories.
 
 Each output's verdicts, battle outcomes, and style features are kept in its
 ``judge_result``, so the metrics can be recomputed from saved predictions.
@@ -90,6 +96,7 @@ from typing import Any, ClassVar
 
 import tiktoken
 
+from olmo_eval.common.metrics import Metric
 from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.scorers.llm_judge import Judge
 from olmo_eval.common.types import (
@@ -102,12 +109,14 @@ from olmo_eval.common.types import (
     Split,
 )
 from olmo_eval.data import DataLoader, DataSource
+from olmo_eval.evals.extract import has_qualified_emoji
 from olmo_eval.evals.tasks.common import OutputScoreAggregation, register, register_variant
 from olmo_eval.evals.tasks.common.judge import (
     JudgedScoreMetric,
     JudgedTask,
     JudgeScorer,
     TruncationRateMetric,
+    is_truncated,
 )
 
 ARENA_HARD_REPO = "lmarena-ai/arena-hard-auto"
@@ -119,6 +128,7 @@ ARENA_HARD_DEFAULT_JUDGE_MODEL = "gpt-4.1-2025-04-14"
 ARENA_HARD_JUDGE_MAX_TOKENS = 16000
 
 ARENA_HARD_SCORER_NAME = "arena_hard_judge"
+ARENA_HARD_EMOJI_SCORER_NAME = "emoji_incidence"
 
 #: How many battles a decisive (``>>``) verdict counts as.
 STRONG_VERDICT_WEIGHT = 3
@@ -349,6 +359,52 @@ class ArenaHardScorer(JudgeScorer):
     """Serves the win rate the Arena-Hard judge stored for each output."""
 
     name: str = ARENA_HARD_SCORER_NAME
+
+
+@dataclass(frozen=True)
+class ArenaHardEmojiScorer(Scorer):
+    """Score channel for Arena-Hard emoji incidence, independent of judge failures."""
+
+    name: str = ARENA_HARD_EMOJI_SCORER_NAME
+
+    def score(self, instance: Instance, output: LMOutput) -> float:
+        answer = output.extracted_answer
+        if not isinstance(answer, str) or not answer.strip() or is_truncated(output):
+            return 0.0
+        return 1.0 if has_qualified_emoji(answer) else 0.0
+
+
+@dataclass(frozen=True)
+class ArenaHardEmojiIncidenceMetric(Metric):
+    """Measure Unicode emoji presence in completed, extracted answers."""
+
+    name: str = "emoji_incidence"
+    scorer: type[Scorer] | Scorer = ArenaHardEmojiScorer
+    omit_when_undefined: ClassVar[bool] = True
+
+    def _sample_flags(self, response: Response) -> Iterator[bool]:
+        for output in response.outputs:
+            answer = output.extracted_answer
+            if not isinstance(answer, str) or not answer.strip() or is_truncated(output):
+                continue
+            yield has_qualified_emoji(answer)
+
+    def compute_instance(self, response: Response) -> float | None:
+        flags = list(self._sample_flags(response))
+        return sum(flags) / len(flags) if flags else None
+
+    def compute(self, responses: Sequence[Response]) -> float:
+        flags = [flag for response in responses for flag in self._sample_flags(response)]
+        return sum(flags) / len(flags) if flags else math.nan
+
+    def supports_scorer_fallback(self) -> bool:
+        return False
+
+    def higher_is_better(self) -> bool:
+        return False
+
+    def display_format(self) -> str:
+        return "percentage"
 
 
 #: Battles of a prompt the model gave no output for: decisive losses in both games.
@@ -612,10 +668,18 @@ class ArenaHardV2CreativeWriting(_ArenaHardV2):
     primary_metric = CREATIVE_WRITING_WIN_RATE
 
 
-for _arena_task in ("arena_hard_v2:hard_prompt", "arena_hard_v2:creative_writing"):
+for _arena_task, _task_type in (
+    ("arena_hard_v2:hard_prompt", ArenaHardV2HardPrompt),
+    ("arena_hard_v2:creative_writing", ArenaHardV2CreativeWriting),
+):
     register_variant(
         _arena_task,
         "v2",
         strip_unclosed_thinking=True,
         thinking_prefilled="auto",
+    )
+    register_variant(
+        _arena_task,
+        "emoji_incidence",
+        metrics=(*_task_type.metrics, ArenaHardEmojiIncidenceMetric()),
     )
