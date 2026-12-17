@@ -16,6 +16,18 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Comparability**: which earlier results remain comparable and what replaces the old
   behavior, if anything.
 
+## 2026-12-12 · SWE-bench Verified checks progress before resuming (#617)
+
+- **Affected** — `swe_bench_verified` runs with `resume_from`.
+- **Change** — Earlier runs could count another model's grades, including reference
+  patches graded in oracle mode, when instance IDs matched. Resume now checks the
+  run configuration and the selected dataset rows before reusing grades.
+- **Identity** — Task and model hashes are unchanged. New progress records carry
+  `run_config` and `instance_hash`. Older progress files cannot be resumed.
+- **Comparability** — Fresh runs and compatible resumes score identically. For an
+  earlier resume, verify the source run and dataset independently or rerun from
+  scratch before comparing scores.
+
 ## 2026-12-07: vLLM server runs stream with 256 requests in flight by default (#629)
 
 - **Affected**: every task run on a `vllm_server` the run starts itself, under the
