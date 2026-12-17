@@ -28,6 +28,7 @@ from olmo_eval.inference.errors import (
     CONTEXT_OVERFLOW_KEY,
     REQUEST_ERROR_KEY,
     is_context_overflow,
+    nonfinite_logprob_error,
 )
 from olmo_eval.inference.hf_cache import refresh_hf_cache
 from olmo_eval.inference.request_utils import THINK_CLOSE, prompt_opens_think
@@ -1435,6 +1436,8 @@ class VLLMServerProvider(InferenceProvider):
         try:
             return await self._generate_single_async(request, params)
         except Exception as exc:
+            if (marked := _mark_nonfinite_logprob(exc)) is not None:
+                return marked
             if not is_context_overflow(exc):
                 raise
             return [
@@ -1630,6 +1633,17 @@ class VLLMServerProvider(InferenceProvider):
         """Compute logprobs for a single request."""
         return await self._logprobs_single_impl(request, params)
 
+    async def _logprobs_or_mark_nonfinite(
+        self, request: LMRequest, params: SamplingParams
+    ) -> list[LMOutput]:
+        """Compute logprobs, recording a NaN or infinite logprob on the reply instead of raising."""
+        try:
+            return await self._logprobs_single_async(request, params)
+        except Exception as exc:
+            if (marked := _mark_nonfinite_logprob(exc)) is None:
+                raise
+            return marked
+
     async def alogprobs(
         self,
         requests: list[LMRequest],
@@ -1653,7 +1667,7 @@ class VLLMServerProvider(InferenceProvider):
             )
         results = await dispatch_requests(
             requests,
-            lambda request: self._logprobs_single_async(request, params),
+            lambda request: self._logprobs_or_mark_nonfinite(request, params),
             max_in_flight=self.max_concurrency,
             max_retries=self.max_retries,
         )
@@ -1674,6 +1688,18 @@ class VLLMServerProvider(InferenceProvider):
             List of output lists with logprobs populated.
         """
         return run_async(self.alogprobs(requests, sampling_params))
+
+
+def _mark_nonfinite_logprob(exc: BaseException) -> list[LMOutput] | None:
+    """A failed reply for vLLM's rejection of a NaN or infinite logprob, if that is the error.
+
+    The server computes the same value on every attempt, so the request is not retried,
+    and the marked reply keeps the server's reason, which an HTTP status error drops.
+    """
+    message = nonfinite_logprob_error(exc)
+    if message is None:
+        return None
+    return [LMOutput(text="", metadata={REQUEST_ERROR_KEY: f"non-finite logprob: {message}"})]
 
 
 def _replace_context_text(request: LMRequest, text: str, kept: str) -> LMRequest:

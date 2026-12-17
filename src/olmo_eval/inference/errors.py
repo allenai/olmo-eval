@@ -87,6 +87,35 @@ def is_context_overflow_output(outputs: Sequence[LMOutput]) -> bool:
     )
 
 
+_NONFINITE_LOGPROB_MESSAGES = ("out of range float values are not json compliant",)
+
+
+def _error_texts(exc: BaseException) -> Iterator[str]:
+    """An exception's message and, for an HTTP status error, its response body."""
+    yield str(exc)
+    response = getattr(exc, "response", None)
+    try:
+        body = getattr(response, "text", None)
+    except RuntimeError:  # httpx raises ResponseNotRead for an unread streamed body.
+        body = None
+    if isinstance(body, str):
+        yield body
+
+
+def nonfinite_logprob_error(exc: BaseException) -> str | None:
+    """The server's message when it rejected a reply holding a NaN or infinite logprob.
+
+    vLLM's OpenAI-compatible server cannot serialize such a value, so it answers 400 for
+    the whole request. The model computes the same value when the request is sent again.
+    """
+    for current in _exception_chain(exc):
+        for text in _error_texts(current):
+            lowered = text.lower()
+            if any(marker in lowered for marker in _NONFINITE_LOGPROB_MESSAGES):
+                return text
+    return None
+
+
 def first_output(outputs: Sequence[LMOutput]) -> LMOutput:
     """The first output of a request, raising if the provider marked it failed.
 
@@ -108,5 +137,6 @@ __all__ = [
     "is_context_overflow",
     "is_context_overflow_message",
     "is_context_overflow_output",
+    "nonfinite_logprob_error",
     "request_error",
 ]
