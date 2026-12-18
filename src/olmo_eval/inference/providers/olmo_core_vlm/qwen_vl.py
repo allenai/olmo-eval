@@ -18,6 +18,12 @@ Gemma 4 (``model_type`` ``gemma4``, e.g. ``google/gemma-4-26B-A4B-it``) runs on
 :class:`~olmo_core.nn.vision.gemma4_vl.Gemma4VL` the same way: its processor tokenizes the chat
 with the images inline (default ``max_soft_tokens`` 280), thinking is off unless ``thinking=True``
 (Gemma's default), and a ``<|channel>thought ... <channel|>`` block is dropped from the answer.
+
+Nemotron 3 Nano Omni (``model_type`` ``NemotronH_Nano_Omni_Reasoning_V3``, e.g.
+``nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16``) runs on
+:class:`~olmo_core.nn.vision.nemotron_omni_vl.NemotronOmniVL` for images and text. Its remote-code
+processor (dynamic resolution, 256-3328 image tokens per image) and chat template are used as
+shipped; reasoning is on by default (``<think> ... </think>``, stripped from the answer).
 """
 
 from __future__ import annotations
@@ -49,13 +55,18 @@ QWEN4_MODEL_TYPES = ("qwen4_moe",)
 #: Gemma 4 checkpoints (OLMo-core ``gemma4_vl``).
 GEMMA4_MODEL_TYPES = ("gemma4",)
 
+#: Nemotron 3 Nano Omni checkpoints (OLMo-core ``nemotron_omni_vl``; image + text only).
+NEMOTRON_OMNI_MODEL_TYPES = ("NemotronH_Nano_Omni_Reasoning_V3",)
+
 #: Every ``model_type`` this provider loads.
-NATIVE_VL_MODEL_TYPES = QWEN_VL_MODEL_TYPES + GEMMA4_MODEL_TYPES
+NATIVE_VL_MODEL_TYPES = QWEN_VL_MODEL_TYPES + GEMMA4_MODEL_TYPES + NEMOTRON_OMNI_MODEL_TYPES
 
 THINK_CLOSE = "</think>"
 #: Gemma 4 closes its thought channel with this token, and ends a turn with ``<turn|>``.
 GEMMA_THOUGHT_CLOSE = "<channel|>"
 GEMMA_STOP_TOKENS = ("<turn|>", "<|tool_response>")
+#: Nemotron Omni ends a turn with ``<|im_end|>``; ``generation_config.json`` also stops on ``</s>``.
+NEMOTRON_STOP_TOKENS = ("<|im_end|>", "</s>")
 
 #: Generation-budget kwargs other providers take that mean nothing here.
 _IGNORED_KWARGS = {
@@ -80,10 +91,14 @@ def _model_type(model_name: str) -> str | None:
         return None
     if Path(model_name).exists() or model_name.count("/") != 1:
         return None
+    # Read config.json itself rather than AutoConfig: remote-code checkpoints (Nemotron Omni)
+    # would otherwise need trust_remote_code just to report their model_type.
     try:
-        from transformers import AutoConfig
+        from huggingface_hub import hf_hub_download
 
-        return AutoConfig.from_pretrained(model_name).model_type
+        return json.loads(Path(hf_hub_download(model_name, "config.json")).read_text()).get(
+            "model_type"
+        )
     except Exception:
         return None
 
@@ -94,7 +109,8 @@ def is_qwen_vl_checkpoint(model_name: str) -> bool:
 
 
 def is_native_vl_checkpoint(model_name: str) -> bool:
-    """Whether ``model_name`` is any HF VL checkpoint this provider loads (Qwen or Gemma 4)."""
+    """Whether ``model_name`` is any HF VL checkpoint this provider loads (Qwen, Gemma 4,
+    Nemotron Omni)."""
     return _model_type(model_name) in NATIVE_VL_MODEL_TYPES
 
 
@@ -148,6 +164,7 @@ class QwenVLProvider(InferenceProvider):
     #: Model family, set in ``__init__`` (class defaults keep stubs built without it working).
     qwen4 = False
     gemma4 = False
+    nemotron = False
 
     def __init__(
         self,
@@ -187,7 +204,14 @@ class QwenVLProvider(InferenceProvider):
         model_type = _model_type(model_name)
         self.qwen4 = model_type in QWEN4_MODEL_TYPES
         self.gemma4 = model_type in GEMMA4_MODEL_TYPES
-        if self.gemma4:
+        self.nemotron = model_type in NEMOTRON_OMNI_MODEL_TYPES
+        if self.nemotron:
+            from olmo_core.nn.vision.nemotron_omni_vl import load_nemotron_omni_vl_from_hf
+
+            self.model, self.processor = load_nemotron_omni_vl_from_hf(
+                model_name, device=self.device, dtype=torch_dtype
+            )
+        elif self.gemma4:
             from olmo_core.nn.vision.gemma4_vl import load_gemma4_vl_from_hf
 
             self.model, self.processor = load_gemma4_vl_from_hf(
@@ -228,7 +252,13 @@ class QwenVLProvider(InferenceProvider):
                 self.tokenizer.eos_token_id,
                 *(
                     _single_token_id(self.tokenizer, token)
-                    for token in (GEMMA_STOP_TOKENS if self.gemma4 else ("<|im_end|>",))
+                    for token in (
+                        GEMMA_STOP_TOKENS
+                        if self.gemma4
+                        else NEMOTRON_STOP_TOKENS
+                        if self.nemotron
+                        else ("<|im_end|>",)
+                    )
                 ),
             }
             if isinstance(t, int) and t >= 0
@@ -370,7 +400,7 @@ class QwenVLProvider(InferenceProvider):
             pixel_values = inputs.get("pixel_values")
             if pixel_values is not None:
                 pixel_values = pixel_values.to(dtype)
-            if self.gemma4:
+            if self.gemma4 or self.nemotron:
                 prompt = dict(inputs)
                 if pixel_values is not None:
                     prompt["pixel_values"] = pixel_values

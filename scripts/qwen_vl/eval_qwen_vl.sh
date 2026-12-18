@@ -4,7 +4,7 @@
 # olmo_core_vlm provider (QwenVLProvider) with Qwen's own prompts (-o prompt_templates=qwen).
 #
 # usage: eval_qwen_vl.sh <HF model id, e.g. Qwen/Qwen3.5-9B>
-# PROMPTS (prompt family: qwen, or gemma for Gemma 4 — the default follows the model id).
+# PROMPTS (prompt family: qwen, gemma for Gemma 4, nemotron for Nemotron Omni — the default follows the model id).
 # Env: TASKS (default: the six stage-1 tasks below), LIMIT (examples per task; unset = all), GPUS
 # (default 8, one model replica per GPU), BATCH (requests decoded together per GPU, default 32),
 # THINKING (unset = the chat template's default: on for Qwen3.5 >= 9B and the 3.6/3.8 models,
@@ -52,6 +52,9 @@ DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0"]'
 # tokenizer (transformers checks every import of a remote-code file).
 # Gemma 4 needs transformers with gemma4 (5.5+; parity-tested on 5.27.1).
 [[ $MODEL == *gemma-4* ]] && DEPS='["torchvision==0.25.0", "transformers==5.27.1"]'
+# Nemotron 3 Nano Omni: remote-code processor needs transformers 5 (parity-tested on 5.22.2);
+# OLMo-core's model needs no mamba-ssm / causal-conv1d (those are only for the HF reference).
+[[ $MODEL == *Nemotron* ]] && DEPS='["torchvision==0.25.0", "transformers==5.22.2"]'
 [[ $MODEL == *Qwen4* ]] && DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0", "transformers==5.27.1", "tiktoken", "xgrammar"]'
 # The eval image's torch (2.10+cu128) grouped_mm crashes on B300 and it has no grouped_gemm, so
 # MoE checkpoints run their experts as one matmul per expert (OLMo-core's gmm fallback).

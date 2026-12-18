@@ -127,3 +127,54 @@ def test_gemma_image_tokens_sets_the_visual_token_budget(monkeypatch, image_toke
     provider = QwenVLProvider("google/gemma-4-26B-A4B-it", device="cpu", image_tokens=image_tokens)
     assert provider.gemma4
     assert processor.image_processor.max_soft_tokens == expected
+
+
+def test_nemotron_omni_loads_with_its_stop_tokens_and_default_reasoning(monkeypatch):
+    import sys
+    import types
+
+    from olmo_eval.inference.providers.olmo_core_vlm import qwen_vl
+
+    ids = {"<|im_end|>": 11, "</s>": 2, "</think>": 13}
+
+    class _Tokenizer:
+        eos_token_id = 11
+        unk_token_id = 0
+
+        def convert_tokens_to_ids(self, token):
+            return ids.get(token, 0)
+
+    class _Processor:
+        tokenizer = _Tokenizer()
+
+        def apply_chat_template(self, chat, tokenize, add_generation_prompt, **kwargs):
+            # The shipped template: reasoning on unless enable_thinking=False.
+            think = "<think></think>" if kwargs.get("enable_thinking") is False else "<think>\n"
+            return "<|im_start|>assistant\n" + think
+
+    module = types.ModuleType("olmo_core.nn.vision.nemotron_omni_vl")
+    module.load_nemotron_omni_vl_from_hf = lambda name, device, dtype: (
+        types.SimpleNamespace(lm=object()),
+        _Processor(),
+    )
+    monkeypatch.setitem(sys.modules, "olmo_core.nn.vision.nemotron_omni_vl", module)
+    monkeypatch.setattr(qwen_vl, "_model_type", lambda name: "NemotronH_Nano_Omni_Reasoning_V3")
+
+    name = "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16"
+    provider = QwenVLProvider(name, device="cpu")
+    assert provider.nemotron and not provider.gemma4 and not provider.qwen4
+    assert set(provider.stop_token_ids) == {11, 2}
+    assert provider.thinking_on
+    assert not QwenVLProvider(name, device="cpu", thinking=False).thinking_on
+
+
+def test_model_type_reads_hub_config_without_remote_code(monkeypatch, tmp_path):
+    import huggingface_hub
+
+    from olmo_eval.inference.providers.olmo_core_vlm import qwen_vl
+
+    config = tmp_path / "config.json"
+    config.write_text('{"model_type": "NemotronH_Nano_Omni_Reasoning_V3"}')
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda repo, name: str(config))
+    assert qwen_vl._model_type("nvidia/x") == "NemotronH_Nano_Omni_Reasoning_V3"
+    assert qwen_vl.is_native_vl_checkpoint("nvidia/x")
