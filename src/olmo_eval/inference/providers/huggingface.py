@@ -61,6 +61,9 @@ def _ensure_default_rope_registered() -> None:
     before ``from_pretrained`` so the model can be instantiated; it is a no-op
     when ``"default"`` is already present. Vendored transformers-compat shim
     (no olmo-core dependency).
+
+    Only call it for remote code: transformers lets a registered ``"default"``
+    override the one each native model defines for itself.
     """
     import torch
     from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
@@ -69,7 +72,10 @@ def _ensure_default_rope_registered() -> None:
         return
 
     def _default_rope(config, device=None, seq_len=None, **kwargs):
-        base = getattr(config, "rope_theta", 10000.0)
+        rope_parameters = getattr(config, "rope_parameters", None) or {}
+        base = rope_parameters.get("rope_theta") or getattr(config, "rope_theta", None)
+        if base is None:
+            raise ValueError(f"{type(config).__name__} defines no rope_theta")
         head_dim = getattr(config, "head_dim", None) or (
             config.hidden_size // config.num_attention_heads
         )
@@ -409,7 +415,8 @@ class HuggingFaceProvider(InferenceProvider):
                 "Install with: pip install 'transformers>=5.4.0'"
             ) from e
 
-        _ensure_default_rope_registered()
+        if model_kwargs.get("trust_remote_code"):
+            _ensure_default_rope_registered()
         _patch_processor_optional_attribute_kwargs()
         _patch_masking_kwargs()
 
