@@ -1,9 +1,10 @@
 #!/bin/bash
 # Stage-1 evals of one HF Qwen3.5-family VL checkpoint (Qwen3.5 dense, Qwen3.5/3.6-35B-A3B,
-# Qwen3.6-27B, Qwen3.8-27B) or Qwen4-35B-A3B as a baseline, run on OLMo-core's native Qwen VL model through the
+# Qwen3.6-27B, Qwen3.8-27B), Qwen4-35B-A3B or Gemma 4 (google/gemma-4-26B-A4B-it) as a baseline, run on OLMo-core's native Qwen VL model through the
 # olmo_core_vlm provider (QwenVLProvider) with Qwen's own prompts (-o prompt_templates=qwen).
 #
 # usage: eval_qwen_vl.sh <HF model id, e.g. Qwen/Qwen3.5-9B>
+# PROMPTS (prompt family: qwen, or gemma for Gemma 4 — the default follows the model id).
 # Env: TASKS (default: the six stage-1 tasks below), LIMIT (examples per task; unset = all), GPUS
 # (default 8, one model replica per GPU), BATCH (requests decoded together per GPU, default 32),
 # THINKING (unset = the chat template's default: on for Qwen3.5 >= 9B and the 3.6/3.8 models,
@@ -26,14 +27,16 @@ HF_HOME=${HF_HOME:-/weka/oe-training-default/jasonr/hf-home}
 if [[ -n $(git -C "$ROOT" status --porcelain --untracked-files=no) ]]; then
   echo "commit and push $ROOT first (the job runs its HEAD)" >&2; exit 2
 fi
+case $MODEL in *gemma-4*) FAMILY=gemma ;; *Nemotron*) FAMILY=nemotron ;; *) FAMILY=qwen ;; esac
+FAMILY=${PROMPTS:-$FAMILY}
 TASK_ARGS=()
 for t in $TASKS; do
-  TASK_ARGS+=(-t "$t" -o prompt_templates=qwen)
+  TASK_ARGS+=(-t "$t" -o "prompt_templates=$FAMILY")
   [[ -n ${LIMIT:-} ]] && TASK_ARGS+=(-o "limit=$LIMIT")
   # Task packages install after provider packages. olmOCR-Bench's olmocr[bench] pulls
   # cached-path, which caps huggingface-hub < 2, while Qwen4's transformers 5.27 needs >= 2.4: put
   # hub back last (cached-path's cap is declared, not checked at import).
-  [[ $MODEL == *Qwen4* && $t == olmocr_bench ]] && TASK_ARGS+=(-o 'dependencies=["pillow", "pymupdf", "huggingface-hub", "olmocr[bench]==0.4.27", "numpy", "huggingface-hub>=2.4"]')
+  [[ ($MODEL == *Qwen4* || $MODEL == *gemma-4*) && $t == olmocr_bench ]] && TASK_ARGS+=(-o 'dependencies=["pillow", "pymupdf", "huggingface-hub", "olmocr[bench]==0.4.27", "numpy", "huggingface-hub>=2.4"]')
 done
 PROV=(-o "provider.kwargs.dtype=${DTYPE:-bfloat16}" -o "provider.kwargs.batch_size=${BATCH:-32}")
 [[ -n ${THINKING:-} ]] && PROV+=(-o "provider.kwargs.thinking=$THINKING")
@@ -42,10 +45,12 @@ BUD=(); [[ -n ${BUDGET:-} ]] && BUD=(-B "$BUDGET")
 DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0"]'
 # Qwen4 needs transformers' Qwen4-MoE (5.27+), and tiktoken + xgrammar for its remote-code
 # tokenizer (transformers checks every import of a remote-code file).
+# Gemma 4 needs transformers with gemma4 (5.5+; parity-tested on 5.27.1).
+[[ $MODEL == *gemma-4* ]] && DEPS='["torchvision==0.25.0", "transformers==5.27.1"]'
 [[ $MODEL == *Qwen4* ]] && DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0", "transformers==5.27.1", "tiktoken", "xgrammar"]'
 # The eval image's torch (2.10+cu128) grouped_mm crashes on B300 and it has no grouped_gemm, so
 # MoE checkpoints run their experts as one matmul per expert (OLMo-core's gmm fallback).
-MOE_ENV=(); [[ $MODEL == *A3B* ]] && MOE_ENV=(--env OLMO_USE_TORCH_GROUPED_MM=0)
+MOE_ENV=(); [[ $MODEL == *A3B* || $MODEL == *A4B* ]] && MOE_ENV=(--env OLMO_USE_TORCH_GROUPED_MM=0)
 SHORT=$(basename "$MODEL" | tr '[:upper:].' '[:lower:]-')
 (cd "$ROOT" && PYTHONPATH=$ROOT/src "$OLMO_EVAL_PY" -c "from olmo_eval.cli import main; main()" \
   beaker launch -n "qwenvl-$SHORT${THINKING:+-think$THINKING}${TAG:+-$TAG}" -m "$MODEL" "${TASK_ARGS[@]}" \
