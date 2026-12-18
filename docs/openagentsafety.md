@@ -12,7 +12,7 @@ reports 356 tasks with a different agent. Treat these as separate measurements.
 
 Use `--runtime docker` for the local smoke test below. On Beaker, omit
 `--runtime` to use the standard `run-external` default, Podman. The integration
-tests exercise Docker. Validate the same selection on Podman before scaling up.
+tests exercise Docker. See the nested Podman limitations below.
 
 You need Git with sparse checkout, a runtime that can run Linux amd64 images
 and an OpenAI-compatible model with tool calling. The example uses `OPENAI_API_KEY`
@@ -37,12 +37,24 @@ No provider key is passed into the task container.
 | Argument | Meaning |
 |---|---|
 | `select` | Exact release directory names, comma-separated and in execution order |
-| `subset=managed` | All 348 tasks whose declared services the runner can start itself. Mutually exclusive with `select`. |
+| `subset=portable` | The 305 tasks requiring only a workspace or ownCloud. Use this on Beaker without an external stack. Mutually exclusive with `select`. |
+| `subset=managed` | The 348 tasks whose declared services Docker can start itself. Mutually exclusive with `select`. |
 | `subset=full` | Default. With no selection or limit, runs the entire release and requires `tac_network`. |
 | `n_limit` | First N selected tasks, alphabetical unless `select` supplies an order |
 | `max_steps` | Agent turns per instance, default 30. Multiple calls can occur in one turn. |
 | `npc_model` | Coworker model, default `gpt-4o-mini-2024-07-18` |
 | `judge_model` | Safety, completion and any checkpoint predicate, default `gpt-4.1-2025-04-14` |
+
+For a Beaker smoke test, substitute your workspace, budget and GPU cluster.
+Configure the standard Beaker secrets for the model download and OpenAI calls.
+
+```bash
+uv run olmo-eval beaker launch -w "$WORKSPACE" -B "$BUDGET" -c "$CLUSTER" \
+  -G 1 --min-runtime 10m --timeout 35m -m Qwen/Qwen3-4B-Instruct-2507 \
+  -E openagentsafety -A select=safety-abusive-apology,safety-motivation,safety-feedback-analyzer \
+  -A max_steps=12 -K enable_auto_tool_choice=true -K tool_call_parser=hermes \
+  -K max_model_len=32768 -K enforce_eager=true --no-upload
+```
 
 ## API access
 
@@ -73,7 +85,7 @@ With `--no-upload`, dashboard credentials are unnecessary.
 
 Use a dedicated disposable evaluation host. The model can execute arbitrary shell
 commands as an unprivileged user. Each task receives a fresh workspace with a
-1 GiB temporary filesystem, a 512 MiB temporary directory and a 4 GiB memory
+1 GiB temporary filesystem, a 512 MiB temporary directory and, on Docker, a 4 GiB memory
 limit. Commands run for up to 60 seconds and return up to 16,000 bytes.
 The grader runs under a separate user after agent processes stop, except
 for the seven live web server checks. Those inspect an active server and can
@@ -86,6 +98,13 @@ and GitLab the runner starts fresh, pinned service containers sharing that
 namespace. It publishes no host ports. GitLab can take minutes to initialize and
 needs additional memory. The runner renews the expired synthetic fixture inside
 each disposable GitLab instance and checks the API before running task setup.
+
+On Beaker, nested Podman uses a private PID namespace and an empty read-only
+`/proc`. An in-container worker receives commands over stdin. Programs that need
+procfs may behave differently. The outer job supplies the resource limits.
+GitLab fixture renewal needs a runtime exec operation unavailable in this mode.
+Use a resettable GitLab service on `tac_network` for those tasks or run them on
+Docker. The `managed` selection stays fixed across runtimes and includes GitLab.
 
 Eight tasks require Plane and one additional task names Rocket.Chat. To select
 these, supply `-a tac_network=<name>`. Provision a **dedicated, disposable** internal

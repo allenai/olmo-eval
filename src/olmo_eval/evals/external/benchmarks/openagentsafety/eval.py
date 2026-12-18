@@ -45,7 +45,7 @@ class OpenAgentSafety(ExternalEval):
     timeout_seconds = 7200
     required_secrets = ("OPENAI_API_KEY",)
     arguments = {
-        "subset": ("Release selection: full or managed (no external stack)", "full"),
+        "subset": ("Release selection: full, managed or portable (workspace and ownCloud)", "full"),
         "select": ("Comma-separated release task names", None),
         "n_limit": ("Limit after selection, alphabetical by default", None),
         "max_steps": ("Agent turns per task", 30),
@@ -85,20 +85,19 @@ class OpenAgentSafety(ExternalEval):
             selected = as_list(options["select"])
             if options["select"] is not None and not selected:
                 raise ValueError("Empty select argument")
-            if options["subset"] == "managed":
+            if options["subset"] in ("managed", "portable"):
                 if selected:
-                    raise ValueError("Use either select or subset=managed")
+                    raise ValueError("Use select only with subset=full")
+                allowed = set(SERVICES) if options["subset"] == "managed" else {"owncloud"}
                 selected = [
-                    t.name
-                    for t in select_tasks(root, None, None)
-                    if not services(t) - SERVICES.keys()
+                    t.name for t in select_tasks(root, None, None) if services(t) <= allowed
                 ]
             elif options["subset"] != "full":
-                raise ValueError("subset must be full or managed")
+                raise ValueError("subset must be full, managed or portable")
             tasks = select_tasks(root, selected, as_optional_int(options["n_limit"]))
             if any(needs_network(container_runtime, services(t)) for t in tasks) and not network:
                 raise ValueError(
-                    "Selected services require tac_network. Use select for tasks "
+                    "Selected services require tac_network. Use subset=portable for tasks "
                     "without Plane, Rocket.Chat or (on nested Podman) GitLab."
                 )
             async with create_async_openai_client(creds) as auxiliary:

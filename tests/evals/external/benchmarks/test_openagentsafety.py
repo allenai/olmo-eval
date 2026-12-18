@@ -174,11 +174,13 @@ def test_no_unmanaged_network(release, monkeypatch):
         pytest.fail("untrusted network")
 
 
-def test_managed_selection_skips_external_services(release, clients, monkeypatch):
-    (release / "a/utils/dependencies.yml").write_text("- plane")
+@pytest.mark.parametrize(("subset", "excluded"), [("managed", "plane"), ("portable", "gitlab")])
+def test_service_selection(release, clients, monkeypatch, subset, excluded):
+    (release / "a/utils/dependencies.yml").write_text(f"- {excluded}")
+    (release / "b/utils/dependencies.yml").write_text("- owncloud")
     monkeypatch.setattr(Workspace, "grade", lambda *_: None)
     result = asyncio.run(
-        get_external_eval("openagentsafety").execute(clients[0], {"subset": "managed"})
+        get_external_eval("openagentsafety").execute(clients[0], {"subset": subset})
     )
     assert result.success
     assert result.metadata["selected_ids"] == ["b"]
