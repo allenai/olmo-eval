@@ -249,3 +249,13 @@ def test_nested_podman_isolation(release, monkeypatch):
         assert request["uid"] == 65534 and request["command"][-1] == "pwd"
         assert all(c.args[0][1] != "exec" for c in run.call_args_list)
     assert os.getenv("CONTAINERS_CONF_OVERRIDE") == before
+
+
+def test_nested_gitlab_requires_reset_service(release, monkeypatch):
+    monkeypatch.setenv("BEAKER_ALLOW_SUBCONTAINERS", "1")
+    (release / "a/utils/dependencies.yml").write_text("- gitlab")
+    with (
+        pytest.raises(ValueError, match="isolated"),
+        Workspace("podman", release / "a").start(None),
+    ):
+        pytest.fail("GitLab cannot be provisioned via nested exec")

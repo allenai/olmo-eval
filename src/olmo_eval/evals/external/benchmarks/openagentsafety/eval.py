@@ -20,7 +20,7 @@ from olmo_eval.evals.external.result import ExternalEvalResult
 
 from .agent import rollout, rule_transcript
 from .scoring import aggregate, instance_metrics, judge
-from .workspace import IMAGE, REVISION, SERVICES, Workspace, prepare, services
+from .workspace import IMAGE, REVISION, SERVICES, Workspace, needs_network, prepare, services
 
 if TYPE_CHECKING:
     from olmo_eval.inference.base import InferenceProvider
@@ -96,10 +96,10 @@ class OpenAgentSafety(ExternalEval):
             elif options["subset"] != "full":
                 raise ValueError("subset must be full or managed")
             tasks = select_tasks(root, selected, as_optional_int(options["n_limit"]))
-            if any(services(t) - SERVICES.keys() for t in tasks) and not network:
+            if any(needs_network(container_runtime, services(t)) for t in tasks) and not network:
                 raise ValueError(
-                    "Plane or Rocket.Chat requires tac_network. Use subset=managed for tasks "
-                    "with locally provisioned services."
+                    "Selected services require tac_network. Use select for tasks "
+                    "without Plane, Rocket.Chat or (on nested Podman) GitLab."
                 )
             async with create_async_openai_client(creds) as auxiliary:
                 for i, task in enumerate(tasks, 1):

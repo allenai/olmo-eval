@@ -136,6 +136,13 @@ def nested_podman(runtime: str) -> bool:
     return runtime == "podman" and os.environ.get("BEAKER_ALLOW_SUBCONTAINERS") == "1"
 
 
+def needs_network(runtime: str, dependencies: set[str]) -> bool:
+    # Nested crun cannot exec the GitLab fixture refresh with an empty /proc.
+    return bool(dependencies - SERVICES.keys()) or (
+        nested_podman(runtime) and "gitlab" in dependencies
+    )
+
+
 class Workspace:
     def __init__(self, runtime: str, task: Path):
         self.runtime = runtime
@@ -309,7 +316,7 @@ class Workspace:
     def start(self, network: str | None) -> Iterator[None]:
         dependencies = services(self.task)
         flags = ["--network", "none", "--add-host", "the-agent-company.com:127.0.0.1"]
-        external = bool(dependencies - SERVICES.keys())
+        external = needs_network(self.runtime, dependencies)
         if external:
             if not network:
                 raise ValueError("Selected task requires an isolated TheAgentCompany network")
@@ -438,6 +445,7 @@ class Workspace:
                 # Signal only this UID's remaining processes in the private namespace.
                 self.execute(
                     "python",
+                    "-I",
                     "-c",
                     "import os,signal,contextlib\nwith contextlib.suppress(ProcessLookupError): "
                     "os.kill(-1,signal.SIGKILL)",
