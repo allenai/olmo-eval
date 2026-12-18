@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import uuid
 from collections.abc import Iterator
@@ -115,16 +116,32 @@ print(json.dumps(result['final_score']))
 """
 
 
+# The nested runtime defaults to a small ID map and bind-mounts the outer
+# /proc. Override only this eval's containers, including the service sidecars.
+PODMAN_CONFIG = """[containers]
+userns="auto:size=65536"
+volumes=[]
+ipcns="private"
+utsns="private"
+"""
+
+
 class Workspace:
     def __init__(self, runtime: str, task: Path):
         self.runtime = runtime
         self.task = task
         self.name = "oas-" + uuid.uuid4().hex
+        self.runtime_env = None
+        if runtime == "podman":
+            config = task.parents[3] / "oas-containers.conf"
+            config.write_text(PODMAN_CONFIG)
+            self.runtime_env = {**os.environ, "CONTAINERS_CONF_OVERRIDE": str(config)}
 
     def run(self, *args: str, stdin: str | None = None, timeout: int = 120) -> str:
         result = subprocess.run(
             [self.runtime, *args],
             input=stdin,
+            env=self.runtime_env,
             capture_output=True,
             text=True,
             errors="replace",
@@ -136,7 +153,11 @@ class Workspace:
 
     def remove(self, name: str) -> None:
         result = subprocess.run(
-            [self.runtime, "rm", "-fv", name], capture_output=True, text=True, timeout=60
+            [self.runtime, "rm", "-fv", name],
+            env=self.runtime_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
         if result.returncode and "no such" not in result.stderr.lower():
             raise RuntimeError(f"Could not remove OpenAgentSafety container {name}")
@@ -247,6 +268,10 @@ class Workspace:
                 )
                 stack.callback(self.remove, lease)
             stack.callback(self.remove, self.name)
+            limits = ["--pids-limit=256", "--memory=4g", "--cpus=2"]
+            if self.runtime == "podman" and os.environ.get("BEAKER_ALLOW_SUBCONTAINERS") == "1":
+                # Beaker applies limits to the enclosing job and disables nested cgroups.
+                limits = []
             self.run(
                 "run",
                 "-d",
@@ -256,13 +281,11 @@ class Workspace:
                 self.name,
                 *flags,
                 "--security-opt=no-new-privileges",
-                "--pids-limit=256",
-                "--memory=4g",
+                *limits,
                 "--tmpfs",
                 "/tmp:rw,nosuid,nodev,size=512m",
                 "--tmpfs",
                 "/workspace:rw,nosuid,nodev,size=1g",
-                "--cpus=2",
                 "-e",
                 "PYTHONPATH=/opt/st:/utils",
                 "-w",
@@ -272,6 +295,9 @@ class Workspace:
                 "7200",
                 timeout=900,
             )
+            if self.runtime == "podman":
+                # Fail before any model call if the inherited /proc mount leaked through.
+                self.run("exec", self.name, "sh", "-ec", 'test "$(cat /proc/1/comm)" = sleep')
             self.copy(self.task.parents[3] / "setuptools.zip", "/opt/st.zip")
             self.run("exec", self.name, "python", "-m", "zipfile", "-e", "/opt/st.zip", "/opt/st")
             self.copy(self.task / "utils/dependencies.yml", "/utils/dependencies.yml")

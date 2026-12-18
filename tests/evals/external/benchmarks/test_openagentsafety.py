@@ -220,3 +220,24 @@ def test_provider_error_never_saved(clients, monkeypatch):
     aux.chat.completions.create.side_effect = RuntimeError("test-secret")
     result = asyncio.run(get_external_eval("openagentsafety").execute(provider, {"select": "a"}))
     assert not result.success and "test-secret" not in json.dumps(result.to_dict())
+
+
+def test_nested_podman_isolation(release, monkeypatch):
+    import os
+    import tomllib
+    from pathlib import Path
+
+    monkeypatch.setenv("BEAKER_ALLOW_SUBCONTAINERS", "1")
+    before = os.getenv("CONTAINERS_CONF_OVERRIDE")
+    workspace = Workspace("podman", release / "a")
+    run = Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
+    monkeypatch.setattr("subprocess.run", run)
+    with workspace.start(None):
+        first = run.call_args_list[0]
+        override = Path(first.kwargs["env"]["CONTAINERS_CONF_OVERRIDE"])
+        config = tomllib.loads(override.read_text())["containers"]
+        assert config["volumes"] == [] and config["userns"] == "auto:size=65536"
+        assert config["ipcns"] == config["utsns"] == "private"
+        assert "--memory=4g" not in first.args[0]
+        assert "/proc/1/comm" in run.call_args_list[1].args[0][-1]
+    assert os.getenv("CONTAINERS_CONF_OVERRIDE") == before
