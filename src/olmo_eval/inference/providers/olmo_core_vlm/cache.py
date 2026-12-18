@@ -665,11 +665,54 @@ def free_kv_caches(model: Any) -> None:
     """Drop every LM block's decode state so subsequent forwards run uncached."""
     for attention in _lm_attention_modules(model):
         attention.kv_cache_manager = None
+        rope = getattr(attention, "rope", None)
+        if rope is not None and getattr(rope, "_decode_tables", None) is not None:
+            rope._decode_tables = None
     for kda in _lm_kda_modules(model):
         if _uses_restated_kda(kda):
             kda._decode = None
         elif _has_native_recurrent_cache(kda):
             kda.free_recurrent_cache()
+
+
+_PER_BLOCK_ROPE_CLS: dict[type, type] = {}
+
+
+def _per_block_rope_class(base: type) -> type:
+    """Build (once per RoPE class) a subclass that falls back to its own decode tables.
+
+    The Transformer hands one ``pos_sin``/``pos_cos`` pair to every block, which cannot
+    serve blocks with different RoPE configs (e.g. Molmo2-O-7B's YaRN layers next to plain
+    ones). Instead each such RoPE module keeps full-length tables of its own in
+    ``_decode_tables`` while a cached decode runs, and uses them whenever the caller passes
+    none.
+    """
+    cached = _PER_BLOCK_ROPE_CLS.get(base)
+    if cached is not None:
+        return cached
+
+    class PerBlockTablesRoPE(base):  # type: ignore[valid-type, misc]
+        _decode_tables: tuple[Any, Any] | None = None
+
+        def forward(self, q, k, *args, pos_sin=None, pos_cos=None, **kwargs):  # type: ignore[no-untyped-def]
+            tables = self._decode_tables
+            if tables is not None and pos_sin is None and pos_cos is None:
+                pos_sin, pos_cos = tables
+            return super().forward(q, k, *args, pos_sin=pos_sin, pos_cos=pos_cos, **kwargs)
+
+    PerBlockTablesRoPE.__name__ = PerBlockTablesRoPE.__qualname__ = base.__name__
+    _PER_BLOCK_ROPE_CLS[base] = PerBlockTablesRoPE
+    return PerBlockTablesRoPE
+
+
+def _rope_tables(rope: Any, max_seq_len: int, device: Any) -> tuple[Any, Any]:
+    buffers = rope.get_buffers(max_seq_len, device)
+    if buffers.pos_sin is None or buffers.pos_cos is None:
+        raise ValueError(
+            f"{type(rope).__name__} does not expose sin/cos RoPE buffers; batched "
+            "explicit-position decoding requires RotaryEmbedding"
+        )
+    return buffers.pos_sin, buffers.pos_cos
 
 
 def rope_buffers(model: Any, max_seq_len: int) -> tuple[torch.Tensor | None, torch.Tensor | None]:
@@ -679,10 +722,15 @@ def rope_buffers(model: Any, max_seq_len: int) -> tuple[torch.Tensor | None, tor
     ``RotaryEmbedding.forward`` sizes its internal tables from the current
     forward's ``seq_len`` (1 during decode) when ``start_pos`` is absent —
     far short of the decode positions. The tables must therefore be passed in
-    explicitly; this builds them once per batch. The Transformer broadcasts one
-    buffer pair to every block, so all blocks must share one RoPE config
-    (asserted here; per-position table rows do not depend on table length, so
-    these buffers match what shorter internal tables would hold).
+    explicitly; this builds them once per batch (per-position table rows do not
+    depend on table length, so these buffers match what shorter internal tables
+    would hold).
+
+    When every block shares one RoPE config, the shared pair is returned for the caller
+    to pass to the LM. When blocks differ (per-layer RoPE scaling, e.g. Molmo2-O-7B's
+    YaRN on ``rope_scaling_layers``), the Transformer cannot broadcast one pair, so each
+    RoPE module gets tables of its own (see :func:`_per_block_rope_class`), cleared by
+    :func:`free_kv_caches`, and ``(None, None)`` is returned.
     """
     ropes = [
         rope
@@ -692,24 +740,26 @@ def rope_buffers(model: Any, max_seq_len: int) -> tuple[torch.Tensor | None, tor
     if not ropes:
         # No block reads positions (recurrent blocks, attention without RoPE).
         return None, None
-    configs = {
-        (
+    device = next(iter(model.lm.parameters())).device
+
+    def config_key(rope: Any) -> tuple[Any, ...]:
+        return (
             type(rope).__name__,
             getattr(rope, "theta", None),
             getattr(rope, "rotary_dim", None),
             repr(getattr(rope, "scaling", None)),
         )
-        for rope in ropes
-    }
-    if len(configs) != 1:
-        raise ValueError(
-            f"LM blocks use differing RoPE configs ({sorted(configs)}); batched "
-            "explicit-position decoding requires one shared config"
-        )
-    buffers = ropes[0].get_buffers(max_seq_len, next(iter(model.lm.parameters())).device)
-    if buffers.pos_sin is None or buffers.pos_cos is None:
-        raise ValueError(
-            f"{type(ropes[0]).__name__} does not expose sin/cos RoPE buffers; batched "
-            "explicit-position decoding requires RotaryEmbedding"
-        )
-    return buffers.pos_sin, buffers.pos_cos
+
+    configs = {config_key(rope) for rope in ropes}
+    if len(configs) == 1:
+        return _rope_tables(ropes[0], max_seq_len, device)
+
+    tables: dict[tuple[Any, ...], tuple[Any, Any]] = {}
+    for rope in ropes:
+        key = config_key(rope)
+        if key not in tables:
+            tables[key] = _rope_tables(rope, max_seq_len, device)
+        if type(rope) not in _PER_BLOCK_ROPE_CLS.values():
+            rope.__class__ = _per_block_rope_class(type(rope))
+        rope._decode_tables = tables[key]
+    return None, None

@@ -225,3 +225,36 @@ class SaCoGoldPointMpTask(SaCoGoldPointMpBase):
     """``sa_co_gold_point_mp:test`` — every example in the gold test set, unsampled."""
 
     sample_per_subset = None
+
+
+class _SaCoGoldPoint4kMpShard(SaCoGoldPoint4kMpTask):
+    """One SA-Co subset of ``sa_co_gold_point_4k_mp``, for running the 28,672 examples as shards.
+
+    Instances, prompts and per-example scores are exactly those of the full task (the build-order
+    index is kept), so the shards' predictions concatenate into the full task's. Aggregate metrics
+    must be recomputed over that union: ``is_absent_acc``, ``is_present_acc`` and the frequency
+    buckets are means over subsets of examples whose sizes differ from shard to shard.
+    """
+
+    #: The ``SACO_SUBSETS`` entry this shard keeps.
+    subset: str
+
+    def _build_instances(self) -> Iterator[Instance]:
+        for instance in super()._build_instances():
+            if instance.metadata["subset"] == self.subset:
+                yield instance
+
+
+for _subset in SACO_SUBSETS:
+    register(f"sa_co_gold_point_4k_mp_{_subset}")(
+        type(
+            f"SaCoGoldPoint4kMp_{_subset}",
+            (_SaCoGoldPoint4kMpShard,),
+            {
+                "subset": _subset,
+                "__module__": __name__,
+                "__doc__": f"``sa_co_gold_point_4k_mp`` restricted to the ``{_subset}`` subset "
+                "(4096 examples).",
+            },
+        )
+    )

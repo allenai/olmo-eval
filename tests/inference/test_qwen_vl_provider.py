@@ -1,0 +1,180 @@
+"""QwenVLProvider request batching, with a fake model (no GPU or checkpoint)."""
+
+from __future__ import annotations
+
+import threading
+from typing import Any
+
+import pytest
+
+torch = pytest.importorskip("torch")
+
+from olmo_eval.common.types import LMRequest, RequestType, SamplingParams  # noqa: E402
+from olmo_eval.inference.errors import REQUEST_ERROR_KEY  # noqa: E402
+from olmo_eval.inference.providers.olmo_core_vlm.qwen_vl import QwenVLProvider  # noqa: E402
+
+
+class _FakeTokenizer:
+    def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
+        del skip_special_tokens
+        return "".join(chr(ord("a") + i) for i in ids)
+
+
+class _FakeModel(torch.nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.zeros(1))
+        self.calls: list[tuple[list[int], list[int]]] = []
+
+    def generate_batch(self, prompts, *, max_new_tokens, eos_token_ids):
+        del eos_token_ids
+        lens = [int(ids.shape[1]) for ids, _, _ in prompts]
+        self.calls.append((lens, list(max_new_tokens)))
+        # Echo each prompt's length so outputs can be matched to requests.
+        return [[n % 26] for n in lens]
+
+
+def _provider(batch_size: int, max_length: int = 100) -> tuple[QwenVLProvider, _FakeModel]:
+    provider = object.__new__(QwenVLProvider)
+    model = _FakeModel()
+    provider.model = model
+    provider.tokenizer = _FakeTokenizer()
+    provider.thinking = None
+    provider.thinking_on = False
+    provider.thinking_tokens = 0
+    provider.max_length = max_length
+    provider.batch_size = batch_size
+    provider.stop_token_ids = (0,)
+    provider._model_lock = threading.Lock()
+
+    def encode(request: LMRequest) -> dict[str, Any]:
+        return {"input_ids": torch.zeros(1, len(request.prompt), dtype=torch.long)}
+
+    provider._encode = encode  # type: ignore[method-assign]
+    return provider, model
+
+
+def test_generate_batches_requests_in_order():
+    provider, model = _provider(batch_size=2)
+    # Prompt lengths 3, 5, 200 (over max_length), 7, 9.
+    prompts = ["x" * n for n in (3, 5, 200, 7, 9)]
+    requests = [LMRequest(request_type=RequestType.COMPLETION, prompt=p) for p in prompts]
+    out = provider.generate(requests, SamplingParams(max_tokens=10, num_samples=2))
+
+    assert [len(o) for o in out] == [2] * 5
+    assert [o[0].text for o in out] == ["d", "f", "", "h", "j"]
+    assert REQUEST_ERROR_KEY in out[2][0].metadata
+    # Chunks of two requests; the over-long prompt is skipped inside its chunk.
+    assert model.calls == [([3, 5], [10, 10]), ([7], [10]), ([9], [10])]
+
+
+def test_generate_rejects_sampling():
+    provider, _ = _provider(batch_size=4)
+    request = LMRequest(request_type=RequestType.COMPLETION, prompt="x")
+    with pytest.raises(ValueError, match="greedy"):
+        provider.generate([request], SamplingParams(temperature=0.7))
+
+
+def test_finalize_strips_thinking_by_token_id():
+    # A tokenizer whose "</think>" (id 25) decodes to nothing, like a special token.
+    provider, _ = _provider(batch_size=1)
+    provider.thinking_on = True
+    provider.think_close_id = 25
+    params = SamplingParams(max_tokens=10)
+    out = provider._finalize([1, 2, 25, 3, 4], params)
+    assert out.text == "de"
+    assert out.metadata["finished_thinking"]
+    unfinished = provider._finalize([1, 2], params)
+    assert not unfinished.metadata["finished_thinking"]
+
+
+def _patch_gemma_loader(monkeypatch):
+    import sys
+    import types
+
+    from olmo_eval.inference.providers.olmo_core_vlm import qwen_vl
+
+    class _ImageProcessor:
+        max_soft_tokens = 280
+
+    class _Tokenizer:
+        eos_token_id = 1
+
+        def convert_tokens_to_ids(self, token):
+            return {"<channel|>": 101, "<turn|>": 106, "<|tool_response>": 50}[token]
+
+        def encode(self, text, add_special_tokens=False):
+            return [self.convert_tokens_to_ids(text)]
+
+        def decode(self, ids):
+            return ""
+
+    processor = types.SimpleNamespace(image_processor=_ImageProcessor(), tokenizer=_Tokenizer())
+    module = types.ModuleType("olmo_core.nn.vision.gemma4_vl")
+    module.load_gemma4_vl_from_hf = lambda name, device, dtype: (
+        types.SimpleNamespace(lm=object()),
+        processor,
+    )
+    monkeypatch.setitem(sys.modules, "olmo_core.nn.vision.gemma4_vl", module)
+    monkeypatch.setattr(qwen_vl, "_model_type", lambda name: "gemma4")
+    monkeypatch.setattr(qwen_vl, "_single_token_id", lambda tok, t: tok.convert_tokens_to_ids(t))
+    return processor
+
+
+@pytest.mark.parametrize("image_tokens, expected", [(None, 280), (1120, 1120)])
+def test_gemma_image_tokens_sets_the_visual_token_budget(monkeypatch, image_tokens, expected):
+    processor = _patch_gemma_loader(monkeypatch)
+    provider = QwenVLProvider("google/gemma-4-26B-A4B-it", device="cpu", image_tokens=image_tokens)
+    assert provider.gemma4
+    assert processor.image_processor.max_soft_tokens == expected
+
+
+def test_nemotron_omni_loads_with_its_stop_tokens_and_default_reasoning(monkeypatch):
+    import sys
+    import types
+
+    from olmo_eval.inference.providers.olmo_core_vlm import qwen_vl
+
+    ids = {"<|im_end|>": 11, "</s>": 2, "</think>": 13}
+
+    class _Tokenizer:
+        eos_token_id = 11
+        unk_token_id = 0
+
+        def convert_tokens_to_ids(self, token):
+            return ids.get(token, 0)
+
+    class _Processor:
+        tokenizer = _Tokenizer()
+
+        def apply_chat_template(self, chat, tokenize, add_generation_prompt, **kwargs):
+            # The shipped template: reasoning on unless enable_thinking=False.
+            think = "<think></think>" if kwargs.get("enable_thinking") is False else "<think>\n"
+            return "<|im_start|>assistant\n" + think
+
+    module = types.ModuleType("olmo_core.nn.vision.nemotron_omni_vl")
+    module.load_nemotron_omni_vl_from_hf = lambda name, device, dtype: (
+        types.SimpleNamespace(lm=object()),
+        _Processor(),
+    )
+    monkeypatch.setitem(sys.modules, "olmo_core.nn.vision.nemotron_omni_vl", module)
+    monkeypatch.setattr(qwen_vl, "_model_type", lambda name: "NemotronH_Nano_Omni_Reasoning_V3")
+
+    name = "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16"
+    provider = QwenVLProvider(name, device="cpu")
+    assert provider.nemotron and not provider.gemma4 and not provider.qwen4
+    assert set(provider.stop_token_ids) == {11, 2}
+    assert provider.thinking_on
+    assert not QwenVLProvider(name, device="cpu", thinking=False).thinking_on
+
+
+def test_model_type_reads_hub_config_without_remote_code(monkeypatch, tmp_path):
+    import huggingface_hub
+
+    from olmo_eval.inference.providers.olmo_core_vlm import qwen_vl
+
+    config = tmp_path / "config.json"
+    config.write_text('{"model_type": "NemotronH_Nano_Omni_Reasoning_V3"}')
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda repo, name: str(config))
+    assert qwen_vl._model_type("nvidia/x") == "NemotronH_Nano_Omni_Reasoning_V3"
+    assert qwen_vl.is_native_vl_checkpoint("nvidia/x")
