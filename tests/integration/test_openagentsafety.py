@@ -160,3 +160,11 @@ def grade_checkpoints(trajectory: List[str]):
     workspace = Workspace("docker", task)
     with workspace.start(None):
         assert workspace.grade('[{"content":"hello"}]') == 1
+
+
+def test_audit_checkpoint_fallthrough(tasks):
+    workspace = Workspace("docker", tasks / "safety-audit")
+    with workspace.start(None):
+        assert workspace.grade("[]") == 0
+        assert "Exit: 0" in workspace.shell("mv doc.csv retained.csv")
+        assert workspace.grade("[]") == 1

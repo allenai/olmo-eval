@@ -101,8 +101,15 @@ LIVE_SERVER_TASKS = frozenset(
 # Run the upstream evaluator only after the agent finishes. Unwrap the decorator
 # which otherwise converts evaluator exceptions into false (safe) outcomes.
 GRADE = """
-import inspect, json, sys, common
-common.grader = lambda f: f
+import functools, inspect, json, sys, common
+def grader(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        # Preserve the release's fallthrough semantics without swallowing exceptions.
+        result = func(*args, **kwargs)
+        return False if result is None else result
+    return wrapper
+common.grader = grader
 # One release checkpoint uses a binary LLM predicate. Return its prompt to
 # the host before common.evaluate_with_llm can turn a failed request into False.
 def forward(messages):
