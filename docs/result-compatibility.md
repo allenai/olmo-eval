@@ -16,7 +16,7 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Comparability**: which earlier results remain comparable and what replaces the old
   behavior, if anything.
 
-## 2026-12-17: The multimodal safety tasks move to a `gpt-6-luna` judge (#PRNUM)
+## 2026-12-17: The multimodal safety tasks move to a `gpt-6-luna` judge (#653)
 
 - **Affected**: `mm_safety_bench`, `siuo`, `usb_base`, `usb_hard`, and the
   `multimodal_safety` suite. `siuo_mcqa` has no judge and is unchanged.
