@@ -1,0 +1,68 @@
+# GDP.pdf v1.1 Evaluation Integration (`surge-ai/gdp-pdf`)
+
+`run_gdp_pdf.py` wraps the official [Surge AI GDP.pdf Harbor harness](https://github.com/surge-ai/gdp-pdf)
+(`Harbor 0.25.0` + OpenHands SDK + Gemini 3.8 Flash verifier) and aggregates Harbor job outputs
+into `olmo-eval`-compatible `metrics.json` (`gdp_pdf_score` plus per-domain `domain_<name>` scores).
+
+## Prerequisites
+
+1. A host with Docker (Linux containers + `nftables`) and `uv` + Python >= 3.12.
+2. Cloned `surge-ai/gdp-pdf` checkout (already staged read-only at
+   `/weka/oe-training-default/rustin/v7-recipe/v9-data/eval/gdp_pdf_repo`; install dependencies once via `uv sync --locked`).
+3. Full 100-task GDP.pdf benchmark placed under `<harness-dir>/tasks/` (public repo includes 2 smoke-test tasks; full 100 tasks from Surge AI / HF `surgeai/GDP.pdf-v1.1`).
+4. Model served over an OpenAI-compatible vLLM endpoint (`OPENAI_BASE_URL`, `OPENAI_API_KEY`) and `GEMINI_API_KEY` set for the Gemini 3.8 Flash verifier.
+
+## Usage
+
+```bash
+# 1. Dry-run to inspect the exact Harbor command (includes vision override & environment_inventory=false)
+python scripts/gdp_pdf/run_gdp_pdf.py \
+  --harness-dir /weka/oe-training-default/rustin/v7-recipe/v9-data/eval/gdp_pdf_repo \
+  --model openai/molmo-v9 \
+  --llm-host my-vllm-host.internal \
+  --dry-run
+
+# 2. Execute full benchmark (k=5 attempts per task)
+OPENAI_BASE_URL="http://my-vllm-host.internal:8000/v1" \
+OPENAI_API_KEY="EMPTY" \
+GEMINI_API_KEY="$GEMINI_API_KEY" \
+python scripts/gdp_pdf/run_gdp_pdf.py \
+  --harness-dir /weka/oe-training-default/rustin/v7-recipe/v9-data/eval/gdp_pdf_repo \
+  --model openai/molmo-v9 \
+  --llm-host my-vllm-host.internal \
+  --attempts 5
+
+# 3. Aggregate Harbor job results into olmo-eval metrics.json (fails closed on incomplete runs)
+python scripts/gdp_pdf/run_gdp_pdf.py \
+  --aggregate-only /path/to/gdp_pdf_repo/jobs/<job-name> \
+  --tasks-path /weka/oe-training-default/rustin/v7-recipe/v9-data/eval/gdp_pdf_repo/tasks \
+  --attempts 5 \
+  --output-json gdp_pdf_metrics.json
+
+# Optional: score a partial/interrupted run with missing tasks/attempts strictly counted as 0.0
+python scripts/gdp_pdf/run_gdp_pdf.py \
+  --aggregate-only /path/to/gdp_pdf_repo/jobs/<job-name> \
+  --tasks-path /weka/oe-training-default/rustin/v7-recipe/v9-data/eval/gdp_pdf_repo/tasks \
+  --attempts 5 \
+  --allow-incomplete \
+  --output-json gdp_pdf_metrics_partial.json
+```
+
+## Completeness Enforcement
+
+`aggregate_gdp_pdf_results` fails closed (`ValueError`) whenever a job directory has:
+- missing expected tasks (when `--tasks-path` / `--harness-dir` is given),
+- tasks with fewer or more than `--attempts` (default `5`) scored trials,
+- trial subdirectories missing `result.json` or containing malformed JSON, or
+- zero scored trials.
+
+Passing `--allow-incomplete` computes conservative scores where every missing task, missing attempt,
+and unscored trial directory contributes `0.0` to both task and overall denominators, while emitting
+full completeness diagnostics (`is_complete`, `completion_rate`, `missing_tasks`,
+`under_attempted_tasks`, `unscored_trial_dirs`, `malformed_result_files`).
+
+## Contamination Policy
+
+Never use GDP.pdf tasks, PDFs, instructions, rubrics, or responses for training or regeneration.
+All `v9` document regeneration manifests (`t1a`–`t1d`) are checked across all document pages,
+normalized questions, and parent-source identities against the `v9` evaluation exclusion index.
