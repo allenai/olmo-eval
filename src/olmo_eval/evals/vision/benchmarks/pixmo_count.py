@@ -79,9 +79,7 @@ class PixmoCountTask(StylePrefixMixin, ImageQATask):
     def _build_instances(self) -> Iterator[Instance]:
         import datasets
 
-        ds = datasets.load_from_disk(
-            str(torch_datasets_dir() / "pixmo_datasets" / "count")
-        )
+        ds = datasets.load_from_disk(str(torch_datasets_dir() / "pixmo_datasets" / "count"))
         ds = ds[self.config.split.value]
         qwen_format = (
             {ANSWER_FORMAT_KEY: self.config.prompt_templates}

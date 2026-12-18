@@ -33,8 +33,7 @@ from typing import Any
 
 from olmo_eval.common.debug import is_debug_requests
 from olmo_eval.common.images import resolve_images
-from olmo_eval.common.types import (LMOutput, LMRequest, RequestType,
-                                    SamplingParams)
+from olmo_eval.common.types import LMOutput, LMRequest, RequestType, SamplingParams
 from olmo_eval.inference.base import InferenceProvider
 from olmo_eval.inference.errors import REQUEST_ERROR_KEY
 from olmo_eval.inference.request_utils import chat_messages_for_request
@@ -103,11 +102,7 @@ def _single_token_id(tokenizer: Any, token: str) -> int | None:
     """``token``'s id if the tokenizer encodes it as one token, else ``None``."""
     with contextlib.suppress(Exception):
         token_id = tokenizer.convert_tokens_to_ids(token)
-        if (
-            isinstance(token_id, int)
-            and token_id >= 0
-            and token_id != tokenizer.unk_token_id
-        ):
+        if isinstance(token_id, int) and token_id >= 0 and token_id != tokenizer.unk_token_id:
             return token_id
     return None
 
@@ -123,9 +118,7 @@ def _to_rgb(image: Any) -> Any:
     """RGB with transparency composited onto white, as the multimodal provider does."""
     from PIL import Image
 
-    if image.mode in ("RGBA", "LA") or (
-        image.mode == "P" and "transparency" in image.info
-    ):
+    if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
         rgba = image.convert("RGBA")
         background = Image.new("RGB", rgba.size, (255, 255, 255))
         background.paste(rgba, mask=rgba.getchannel("A"))
@@ -181,13 +174,9 @@ class QwenVLProvider(InferenceProvider):
             if key in _IGNORED_KWARGS:
                 kwargs.pop(key)
         if kwargs:
-            raise ValueError(
-                f"Unsupported QwenVLProvider kwargs: {', '.join(sorted(kwargs))}"
-            )
+            raise ValueError(f"Unsupported QwenVLProvider kwargs: {', '.join(sorted(kwargs))}")
         if dtype not in ("bfloat16", "float32", "auto"):
-            raise ValueError(
-                f"QwenVLProvider dtype must be bfloat16 or float32, got {dtype!r}"
-            )
+            raise ValueError(f"QwenVLProvider dtype must be bfloat16 or float32, got {dtype!r}")
 
         super().__init__(model_name)
         torch_dtype = torch.float32 if dtype == "float32" else torch.bfloat16
@@ -221,9 +210,7 @@ class QwenVLProvider(InferenceProvider):
         self.thinking_tokens = thinking_tokens
         self.max_length = max_model_len or 32768
         if batch_size < 1:
-            raise ValueError(
-                f"QwenVLProvider batch_size must be >= 1, got {batch_size}"
-            )
+            raise ValueError(f"QwenVLProvider batch_size must be >= 1, got {batch_size}")
         self.batch_size = batch_size
         self.thinking_on = self._thinking_on()
         self.stop_token_ids = tuple(
@@ -265,25 +252,20 @@ class QwenVLProvider(InferenceProvider):
         # Thinking off pre-fills an empty think block; thinking on opens one (or nothing).
         return THINK_CLOSE not in tail
 
-    def _chat(
-        self, request: LMRequest, images: list[Any], inline: bool
-    ) -> list[dict[str, Any]]:
+    def _chat(self, request: LMRequest, images: list[Any], inline: bool) -> list[dict[str, Any]]:
         """The request's turns with its images in front of the first user turn's text.
 
         :param inline: Put the images themselves in the image parts (Qwen4's processor
             tokenizes the chat with them); otherwise the parts are placeholders.
         """
         parts: list[dict[str, Any]] = [
-            {"type": "image", "image": image} if inline else {"type": "image"}
-            for image in images
+            {"type": "image", "image": image} if inline else {"type": "image"} for image in images
         ]
         chat: list[dict[str, Any]] = []
         attached = False
         for msg in chat_messages_for_request(request):
             role = msg.get("role", "user")
-            content: list[dict[str, Any]] = [
-                {"type": "text", "text": msg.get("content") or ""}
-            ]
+            content: list[dict[str, Any]] = [{"type": "text", "text": msg.get("content") or ""}]
             if role == "user" and not attached and parts:
                 content = parts + content
                 attached = True
@@ -295,8 +277,8 @@ class QwenVLProvider(InferenceProvider):
     def _encode(self, request: LMRequest) -> Any:
         images = [_to_rgb(image) for image in (resolve_images(request.images) or ())]
         if self.qwen4 or self.gemma4:
-            # Qwen4's and Gemma 4's prompt ids come only from its own chat tokenization (re-tokenizing the
-            # rendered string differs).
+            # Qwen4's and Gemma 4's prompt ids come only from their own chat tokenization
+            # (re-tokenizing the rendered string differs).
             inputs = self.processor.apply_chat_template(
                 self._chat(request, images, inline=True),
                 tokenize=True,
@@ -319,9 +301,9 @@ class QwenVLProvider(InferenceProvider):
         )
         if is_debug_requests():
             logger.info("Prompt:\n%s", text)
-        return self.processor(
-            text=[text], images=images or None, return_tensors="pt"
-        ).to(self.device)
+        return self.processor(text=[text], images=images or None, return_tensors="pt").to(
+            self.device
+        )
 
     # --------------------------------------------------------------- generation
 
@@ -340,9 +322,7 @@ class QwenVLProvider(InferenceProvider):
             # ids before decoding. Gemma may emit an empty thought block even with thinking off.
             last = len(generated) - 1 - generated[::-1].index(close)
             raw = THINK_CLOSE
-            text = self.tokenizer.decode(
-                generated[last + 1 :], skip_special_tokens=True
-            ).strip()
+            text = self.tokenizer.decode(generated[last + 1 :], skip_special_tokens=True).strip()
         else:
             raw = self.tokenizer.decode(generated, skip_special_tokens=True)
             text = strip_thinking(raw) if self.thinking_on else raw.strip()
@@ -359,9 +339,7 @@ class QwenVLProvider(InferenceProvider):
             },
         )
 
-    def _generate_chunk(
-        self, requests: list[LMRequest], params: SamplingParams
-    ) -> list[LMOutput]:
+    def _generate_chunk(self, requests: list[LMRequest], params: SamplingParams) -> list[LMOutput]:
         import torch
 
         dtype = next(self.model.parameters()).dtype
@@ -378,9 +356,7 @@ class QwenVLProvider(InferenceProvider):
                     f"Qwen VL prompt length ({prompt_len}) >= max_length ({self.max_length}); "
                     "raise max_model_len"
                 )
-                outputs[index] = LMOutput(
-                    text="", metadata={REQUEST_ERROR_KEY: message}
-                )
+                outputs[index] = LMOutput(text="", metadata={REQUEST_ERROR_KEY: message})
                 continue
             pixel_values = inputs.get("pixel_values")
             if pixel_values is not None:
@@ -410,9 +386,7 @@ class QwenVLProvider(InferenceProvider):
     ) -> list[list[LMOutput]]:
         params = self._default_sampling_params(sampling_params)
         if params.temperature not in (None, 0, 0.0):
-            raise ValueError(
-                "QwenVLProvider supports greedy decoding only (temperature 0)"
-            )
+            raise ValueError("QwenVLProvider supports greedy decoding only (temperature 0)")
         if params.max_tokens is not None and params.max_tokens <= 0:
             raise ValueError("QwenVLProvider requires sampling max_tokens > 0 when set")
         results: list[list[LMOutput]] = []

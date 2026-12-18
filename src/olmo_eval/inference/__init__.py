@@ -3,9 +3,12 @@
 from olmo_eval.common.types import ProviderKind
 
 from .base import InferenceProvider
-from .tokenizer_utils import (encode_context_and_continuation,
-                              get_bos_token_ids, get_context_token_ids,
-                              has_bos_token)
+from .tokenizer_utils import (
+    encode_context_and_continuation,
+    get_bos_token_ids,
+    get_context_token_ids,
+    has_bos_token,
+)
 
 __all__ = [
     "InferenceProvider",
@@ -145,8 +148,7 @@ def create_provider(
 
             return OlmoCoreProvider(model_name, **kwargs)
         case "olmo_core_vlm":
-            from .providers.olmo_core_vlm import (OlmoCoreVLMProvider,
-                                                  is_native_vl_checkpoint)
+            from .providers.olmo_core_vlm import OlmoCoreVLMProvider, is_native_vl_checkpoint
 
             if is_native_vl_checkpoint(model_name):
                 from .providers.olmo_core_vlm import QwenVLProvider

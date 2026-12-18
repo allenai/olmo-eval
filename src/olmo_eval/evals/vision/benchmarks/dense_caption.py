@@ -76,9 +76,7 @@ class DenseCaptionMetric(Metric):
     scale: float = 100.0
 
     def compute(self, responses: Sequence[Response]) -> float:
-        vals = [
-            v for v in (self.compute_instance(r) for r in responses) if v is not None
-        ]
+        vals = [v for v in (self.compute_instance(r) for r in responses) if v is not None]
         return sum(vals) / len(vals) if vals else 0.0
 
     def compute_instance(self, response: Response) -> float | None:
@@ -108,11 +106,7 @@ class DenseCaptionAvgMetric(Metric):
     scorer: type[Scorer] | Scorer = _JUDGE
 
     def compute(self, responses: Sequence[Response]) -> float:
-        results = [
-            r
-            for r in (_judge_result(response) for response in responses)
-            if r is not None
-        ]
+        results = [r for r in (_judge_result(response) for response in responses) if r is not None]
         recall_vals = [r["recall"] for r in results if r.get("recall_valid")]
         cons_vals = [r["consistency"] for r in results if r.get("consistency_valid")]
         mean_recall = sum(recall_vals) / len(recall_vals) if recall_vals else 0.0
@@ -131,12 +125,8 @@ class DenseCaptionAvgMetric(Metric):
 
 _DEFAULT_METRICS: tuple[Metric, ...] = (
     DenseCaptionMetric(name="recall", field_name="recall", valid_key="recall_valid"),
-    DenseCaptionMetric(
-        name="consistency", field_name="consistency", valid_key="consistency_valid"
-    ),
-    DenseCaptionMetric(
-        name="recall_at_10", field_name="recall_at_10", valid_key="recall_valid"
-    ),
+    DenseCaptionMetric(name="consistency", field_name="consistency", valid_key="consistency_valid"),
+    DenseCaptionMetric(name="recall_at_10", field_name="recall_at_10", valid_key="recall_valid"),
     # mm_olmo's reported num_statements: canonical statements GPT derives from the
     # *model caption* during the consistency judge, not the recall-side mturk count.
     DenseCaptionMetric(

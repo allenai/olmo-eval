@@ -124,10 +124,8 @@ class ModelPromptPointingTask(PointingTask):
         return build_pointing_prompt(
             label,
             index,
-            prompt_templates=self.config.prompt_templates
-            or self.default_prompt_templates,
-            system_prompt=self.config.system_prompt_style
-            or self.default_system_prompt_style,
+            prompt_templates=self.config.prompt_templates or self.default_prompt_templates,
+            system_prompt=self.config.system_prompt_style or self.default_system_prompt_style,
         )
 
 
@@ -219,9 +217,7 @@ class PointingErrorCountMetric(Metric):
     scorer: Scorer  # type: ignore[misc]
 
     def compute(self, responses: Sequence[Response]) -> float:
-        return float(
-            sum(1 for result in _pointing_results(responses) if result.get("error"))
-        )
+        return float(sum(1 for result in _pointing_results(responses) if result.get("error")))
 
     def compute_instance(self, response: Response) -> float | None:
         result = _pointing_result(response)
@@ -249,16 +245,12 @@ def pointing_metrics(
     bucket — reproducing the exact key set of the corresponding mm_olmo evaluator.
     """
     metrics: list[Metric] = [
-        PointingMetric(
-            name=kind, scorer=scorer, kind=kind, bucket="all", weighted=weighted_primary
-        )
+        PointingMetric(name=kind, scorer=scorer, kind=kind, bucket="all", weighted=weighted_primary)
         for kind in _KINDS
     ]
     for bucket in buckets:
         metrics.extend(
-            PointingMetric(
-                name=f"{bucket}_{kind}", scorer=scorer, kind=kind, bucket=bucket
-            )
+            PointingMetric(name=f"{bucket}_{kind}", scorer=scorer, kind=kind, bucket=bucket)
             for kind in _KINDS
         )
     metrics.append(PointingErrorCountMetric(name="n_scoring_errors", scorer=scorer))
@@ -298,11 +290,7 @@ class PresenceMetric(Metric):
         result = _pointing_result(response)
         if result is None or not result.get(self.gt_field):
             return None
-        return (
-            1.0
-            if bool(result.get("made_prediction")) is self.expect_prediction
-            else 0.0
-        )
+        return 1.0 if bool(result.get("made_prediction")) is self.expect_prediction else 0.0
 
     def supports_pairwise_scorer_fallback(self) -> bool:
         return False

@@ -92,9 +92,7 @@ def pointing_rng(index: int) -> np.random.RandomState:
     """RNG for the example at ``index``, matching mm_olmo's per-example seeding."""
     import numpy as np
 
-    return np.random.RandomState(
-        (EVAL_DATA_SEED * _SEED_MULTIPLIER + index) % (2**32 - 1)
-    )
+    return np.random.RandomState((EVAL_DATA_SEED * _SEED_MULTIPLIER + index) % (2**32 - 1))
 
 
 def system_prefix(system_prompt: str, style: str = POINTING_STYLE) -> str:

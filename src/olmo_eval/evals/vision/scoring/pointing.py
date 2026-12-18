@@ -17,13 +17,11 @@ import numpy as np
 from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.types import Instance, LMOutput
 from olmo_eval.evals.vision.scoring.common import response_text
-from olmo_eval.evals.vision.scoring.count_parsing import (
-    extract_image_points,
-    extract_qwen_points,
-)
+from olmo_eval.evals.vision.scoring.count_parsing import extract_image_points, extract_qwen_points
 from olmo_eval.evals.vision.scoring.prompts import (
     ANSWER_FORMAT_KEY,
     BASELINE_PROMPT_FAMILIES,
+    GEMMA_PROMPT_FAMILY,
 )
 
 logger = logging.getLogger(__name__)
@@ -102,9 +100,7 @@ def score_pointing_example(
         else:
             stacked = np.stack(masks, axis=-1)  # H x W x M
             mask_h, mask_w = stacked.shape[:2]
-            rounded = np.minimum(
-                np.round(points), np.array([mask_w, mask_h]) - 1
-            ).astype(np.int64)
+            rounded = np.minimum(np.round(points), np.array([mask_w, mask_h]) - 1).astype(np.int64)
             distances = np.zeros((len(points), len(masks)), dtype=bool)
             for p_idx, (x, y) in enumerate(rounded):
                 distances[p_idx] = stacked[y, x].astype(bool)
@@ -182,7 +178,9 @@ class PointingScorer(Scorer):
         # Predicted points in image-pixel coordinates.
         text = response_text(output).strip()
         if meta.get(ANSWER_FORMAT_KEY) in BASELINE_PROMPT_FAMILIES:
-            raw_points = extract_qwen_points(text, image_w, image_h)
+            raw_points = extract_qwen_points(
+                text, image_w, image_h, gemma=meta.get(ANSWER_FORMAT_KEY) == GEMMA_PROMPT_FAMILY
+            )
         else:
             raw_points = extract_image_points(text, image_w, image_h)
         points = np.asarray(raw_points, dtype=np.float64).reshape(-1, 2)
@@ -193,9 +191,7 @@ class PointingScorer(Scorer):
         if mask_res is not None and len(points) > 0:
             mask_h, mask_w = int(mask_res[0]), int(mask_res[1])
             if (mask_h, mask_w) != (image_h, image_w):
-                points = (
-                    points * np.array([mask_w / image_w, mask_h / image_h])[None, :]
-                )
+                points = points * np.array([mask_w / image_w, mask_h / image_h])[None, :]
 
         precision, recall, f1 = score_pointing_example(points, annotator_masks)
         count = max((len(m) for m in annotator_masks), default=0)

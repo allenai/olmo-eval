@@ -8,10 +8,7 @@ from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.types import Instance, LMOutput
 from olmo_eval.evals.vision.scoring.common import response_text
 from olmo_eval.evals.vision.scoring.count_parsing import parse_count, parse_qwen_count
-from olmo_eval.evals.vision.scoring.prompts import (
-    ANSWER_FORMAT_KEY,
-    BASELINE_PROMPT_FAMILIES,
-)
+from olmo_eval.evals.vision.scoring.prompts import ANSWER_FORMAT_KEY, BASELINE_PROMPT_FAMILIES
 
 
 @dataclass(frozen=True, slots=True)

@@ -182,3 +182,9 @@ def test_count_scorer_reads_baseline_answers(family: str):
     instance = Instance(question="q", metadata={"count": 3, ANSWER_FORMAT_KEY: family})
     output = LMOutput(text="There are three cows.")
     assert PointCountScorer().score(instance, output) == 1.0
+
+
+def test_gemma_points_are_y_first_only_for_the_gemma_family():
+    text = '```json\n[{"point": [200, 400], "label": "cat"}]\n```'
+    assert extract_qwen_points(text, 1000, 500, gemma=True) == [(400.0, 100.0)]
+    assert extract_qwen_points(text, 1000, 500) == []
