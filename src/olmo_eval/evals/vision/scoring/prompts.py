@@ -92,7 +92,9 @@ def pointing_rng(index: int) -> np.random.RandomState:
     """RNG for the example at ``index``, matching mm_olmo's per-example seeding."""
     import numpy as np
 
-    return np.random.RandomState((EVAL_DATA_SEED * _SEED_MULTIPLIER + index) % (2**32 - 1))
+    return np.random.RandomState(
+        (EVAL_DATA_SEED * _SEED_MULTIPLIER + index) % (2**32 - 1)
+    )
 
 
 def system_prefix(system_prompt: str, style: str = POINTING_STYLE) -> str:
@@ -162,6 +164,23 @@ def build_pointing_prompt(
 #: Qwen3.5-family VL checkpoints as baselines.
 QWEN_PROMPT_FAMILY = "qwen"
 
+#: ``prompt_templates`` for Gemma 4 baselines: Qwen's caption and counting questions, and
+#: Gemma's documented detection prompt for pointing (see :func:`baseline_pointing_prompt`).
+GEMMA_PROMPT_FAMILY = "gemma"
+
+#: ``prompt_templates`` for Nemotron Nano Omni baselines. NVIDIA documents no grounding prompt or
+#: output format, so it gets the Qwen prompts unchanged.
+NEMOTRON_PROMPT_FAMILY = "nemotron"
+
+#: Third-party baseline families: plain-language prompts, answers parsed with
+#: :func:`~olmo_eval.evals.vision.scoring.count_parsing.parse_qwen_count` and
+#: :func:`~olmo_eval.evals.vision.scoring.count_parsing.extract_qwen_points`.
+BASELINE_PROMPT_FAMILIES = (
+    QWEN_PROMPT_FAMILY,
+    GEMMA_PROMPT_FAMILY,
+    NEMOTRON_PROMPT_FAMILY,
+)
+
 #: ``Instance.metadata`` key recording the answer format a task asked for, read by the scorers.
 ANSWER_FORMAT_KEY = "answer_format"
 
@@ -178,6 +197,19 @@ def qwen_pointing_prompt(label: str) -> str:
         f"Locate every {label} in the image with points, report their point coordinates in "
         f'JSON format like this: {{"point_2d": [x, y], "label": "{label}"}}'
     )
+
+
+def baseline_pointing_prompt(family: str, label: str) -> str:
+    """The pointing prompt for a :data:`BASELINE_PROMPT_FAMILIES` family.
+
+    Gemma 4 documents no pointing prompt, only detection ("detect person and car, output only
+    ```json", gemma.ai image capabilities page), answered as a JSON list of
+    ``{"box_2d": [y_min, x_min, y_max, x_max], "label": ...}`` on a 0-1000 grid; each box is
+    scored by its center. Qwen and Nemotron get :func:`qwen_pointing_prompt`.
+    """
+    if family == GEMMA_PROMPT_FAMILY:
+        return f"detect {label}, output only ```json"
+    return qwen_pointing_prompt(label)
 
 
 def qwen_count_prompt(label: str) -> str:

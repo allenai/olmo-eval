@@ -48,7 +48,9 @@ _FRAME_REGEX = re.compile(r"(?:^|\t|:|,|;)([0-9\.]+) ([0-9\. ]+)")
 _POINTS_REGEX = re.compile(r"([0-9]+) ([0-9]{3,4}) ([0-9]{3,4})")
 
 
-def _extract_points_unified(text: str, image_w: float, image_h: float) -> list[tuple[float, float]]:
+def _extract_points_unified(
+    text: str, image_w: float, image_h: float
+) -> list[tuple[float, float]]:
     all_points: list[tuple[float, float]] = []
     for coord in _COORD_REGEX.finditer(text):
         for point_grp in _FRAME_REGEX.finditer(coord.group(1)):
@@ -60,11 +62,15 @@ def _extract_points_unified(text: str, image_w: float, image_h: float) -> list[t
     return all_points
 
 
-def _extract_points_v1(text: str, image_w: float, image_h: float) -> list[tuple[float, float]]:
+def _extract_points_v1(
+    text: str, image_w: float, image_h: float
+) -> list[tuple[float, float]]:
     """Legacy point-format fallback chain (``PointFormattingV1``)."""
     all_points: list[tuple[float, float]] = []
 
-    def _scaled(x: float, y: float, bound: float, scale: float) -> tuple[float, float] | None:
+    def _scaled(
+        x: float, y: float, bound: float, scale: float
+    ) -> tuple[float, float] | None:
         if max(x, y) > bound:
             return None  # treat as an invalid output
         return x / scale * image_w, y / scale * image_h
@@ -101,7 +107,9 @@ def _extract_points_v1(text: str, image_w: float, image_h: float) -> list[tuple[
         if point is not None:
             all_points.append(point)
     for match in re.finditer(r"(?:\d+|p)\s*=\s*([0-9]{3})\s*,\s*([0-9]{3})", text):
-        point = _scaled(int(match.group(1)) / 10.0, int(match.group(2)) / 10.0, 100, 100.0)
+        point = _scaled(
+            int(match.group(1)) / 10.0, int(match.group(2)) / 10.0, 100, 100.0
+        )
         if point is not None:
             all_points.append(point)
     return all_points
@@ -151,19 +159,28 @@ def parse_count(original_pred: str) -> int:
 # ---------------------------------------------------------------------------
 
 #: One ``"point_2d": [x, y]`` entry of Qwen's JSON grounding output.
-_QWEN_POINT_REGEX = re.compile(r'"point_2d"\s*:\s*\[\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*\]')
+_QWEN_POINT_REGEX = re.compile(
+    r'"point_2d"\s*:\s*\[\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*\]'
+)
 #: One ``"bbox_2d": [x1, y1, x2, y2]`` entry, scored by its center when no point is given.
 _QWEN_BOX_REGEX = re.compile(
     r'"bbox_2d"\s*:\s*\[\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*\]'
+)
+#: One Gemma ``"box_2d": [y_min, x_min, y_max, x_max]`` entry (note the y-first order).
+_GEMMA_BOX_REGEX = re.compile(
+    r'"box_2d"\s*:\s*\[\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*\]'
 )
 #: Qwen3-VL-family grounding coordinates are relative, on a 0-1000 grid.
 QWEN_COORD_SCALE = 1000.0
 
 
-def extract_qwen_points(text: str, image_w: float, image_h: float) -> list[tuple[float, float]]:
+def extract_qwen_points(
+    text: str, image_w: float, image_h: float
+) -> list[tuple[float, float]]:
     """Points in image pixels from Qwen's JSON grounding output.
 
-    Reads every ``"point_2d": [x, y]`` entry (or, if there are none, every ``"bbox_2d"`` center)
+    Reads every ``"point_2d": [x, y]`` entry (or, if there are none, every ``"bbox_2d"`` center,
+    or else every Gemma ``"box_2d": [y_min, x_min, y_max, x_max]`` center)
     with a regex rather than ``json.loads``, so a list cut off by the token budget still yields
     the points before the cut. Coordinates are on Qwen's 0-1000 grid and scale as
     ``x / 1000 * width``, as in Qwen's grounding cookbook.
@@ -174,7 +191,14 @@ def extract_qwen_points(text: str, image_w: float, image_h: float) -> list[tuple
             ((float(x1) + float(x2)) / 2, (float(y1) + float(y2)) / 2)
             for x1, y1, x2, y2 in _QWEN_BOX_REGEX.findall(text)
         ]
-    return [(x / QWEN_COORD_SCALE * image_w, y / QWEN_COORD_SCALE * image_h) for x, y in raw]
+    if not raw:
+        raw = [
+            ((float(x1) + float(x2)) / 2, (float(y1) + float(y2)) / 2)
+            for y1, x1, y2, x2 in _GEMMA_BOX_REGEX.findall(text)
+        ]
+    return [
+        (x / QWEN_COORD_SCALE * image_w, y / QWEN_COORD_SCALE * image_h) for x, y in raw
+    ]
 
 
 def parse_qwen_count(original_pred: str) -> int:

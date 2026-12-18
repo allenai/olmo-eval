@@ -30,9 +30,9 @@ from olmo_eval.evals.vision.data.paths import torch_datasets_dir
 from olmo_eval.evals.vision.scoring.judges import DenseCaptionJudgeScorer
 from olmo_eval.evals.vision.scoring.prompt_templates import dense_caption_question
 from olmo_eval.evals.vision.scoring.prompts import (
+    BASELINE_PROMPT_FAMILIES,
     NO_PREFIX_STYLES,
     QWEN_CAPTION_PROMPT,
-    QWEN_PROMPT_FAMILY,
     STYLE_PREFIX_STYLES,
 )
 from olmo_eval.evals.vision.tasks.base import VisionTask
@@ -76,7 +76,9 @@ class DenseCaptionMetric(Metric):
     scale: float = 100.0
 
     def compute(self, responses: Sequence[Response]) -> float:
-        vals = [v for v in (self.compute_instance(r) for r in responses) if v is not None]
+        vals = [
+            v for v in (self.compute_instance(r) for r in responses) if v is not None
+        ]
         return sum(vals) / len(vals) if vals else 0.0
 
     def compute_instance(self, response: Response) -> float | None:
@@ -106,7 +108,11 @@ class DenseCaptionAvgMetric(Metric):
     scorer: type[Scorer] | Scorer = _JUDGE
 
     def compute(self, responses: Sequence[Response]) -> float:
-        results = [r for r in (_judge_result(response) for response in responses) if r is not None]
+        results = [
+            r
+            for r in (_judge_result(response) for response in responses)
+            if r is not None
+        ]
         recall_vals = [r["recall"] for r in results if r.get("recall_valid")]
         cons_vals = [r["consistency"] for r in results if r.get("consistency_valid")]
         mean_recall = sum(recall_vals) / len(recall_vals) if recall_vals else 0.0
@@ -125,8 +131,12 @@ class DenseCaptionAvgMetric(Metric):
 
 _DEFAULT_METRICS: tuple[Metric, ...] = (
     DenseCaptionMetric(name="recall", field_name="recall", valid_key="recall_valid"),
-    DenseCaptionMetric(name="consistency", field_name="consistency", valid_key="consistency_valid"),
-    DenseCaptionMetric(name="recall_at_10", field_name="recall_at_10", valid_key="recall_valid"),
+    DenseCaptionMetric(
+        name="consistency", field_name="consistency", valid_key="consistency_valid"
+    ),
+    DenseCaptionMetric(
+        name="recall_at_10", field_name="recall_at_10", valid_key="recall_valid"
+    ),
     # mm_olmo's reported num_statements: canonical statements GPT derives from the
     # *model caption* during the consistency judge, not the recall-side mturk count.
     DenseCaptionMetric(
@@ -195,11 +205,11 @@ class DenseCaptionEval(VisionTask):
 
         So `-o system_prompt_style=style_and_length_v2` selects the bare tag here, the same
         override that selects the stage-1 prompt for the pointing and OCR tasks.
-        `-o prompt_templates=qwen` (Qwen baselines) asks "Describe this image in detail."
+        `-o prompt_templates=qwen|gemma|nemotron` (baselines) asks "Describe this image in detail."
         """
         if self.caption_prompt is not None:
             return self.caption_prompt
-        if self.config.prompt_templates == QWEN_PROMPT_FAMILY:
+        if self.config.prompt_templates in BASELINE_PROMPT_FAMILIES:
             return QWEN_CAPTION_PROMPT
         style = self.config.system_prompt_style or self.default_system_prompt_style
         if style in STYLE_PREFIX_STYLES:

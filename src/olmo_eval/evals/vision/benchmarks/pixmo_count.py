@@ -32,8 +32,8 @@ from olmo_eval.evals.vision.scoring.counting import PointCountScorer
 from olmo_eval.evals.vision.scoring.prompt_templates import pixmo_count_question
 from olmo_eval.evals.vision.scoring.prompts import (
     ANSWER_FORMAT_KEY,
+    BASELINE_PROMPT_FAMILIES,
     POINT_COUNT_STYLE,
-    QWEN_PROMPT_FAMILY,
     qwen_count_prompt,
 )
 from olmo_eval.evals.vision.tasks.image_qa import ImageQATask, point_count_metrics
@@ -63,7 +63,7 @@ class PixmoCountTask(StylePrefixMixin, ImageQATask):
         seeded counting templates as the instruction-tuned checkpoints were trained.
         """
         family = self.config.prompt_templates or self.default_prompt_templates
-        if family == QWEN_PROMPT_FAMILY:
+        if family in BASELINE_PROMPT_FAMILIES:
             return qwen_count_prompt(label.lower())
         if family == "none":
             question = label.lower()
@@ -79,11 +79,13 @@ class PixmoCountTask(StylePrefixMixin, ImageQATask):
     def _build_instances(self) -> Iterator[Instance]:
         import datasets
 
-        ds = datasets.load_from_disk(str(torch_datasets_dir() / "pixmo_datasets" / "count"))
+        ds = datasets.load_from_disk(
+            str(torch_datasets_dir() / "pixmo_datasets" / "count")
+        )
         ds = ds[self.config.split.value]
         qwen_format = (
-            {ANSWER_FORMAT_KEY: QWEN_PROMPT_FAMILY}
-            if self.config.prompt_templates == QWEN_PROMPT_FAMILY
+            {ANSWER_FORMAT_KEY: self.config.prompt_templates}
+            if self.config.prompt_templates in BASELINE_PROMPT_FAMILIES
             else {}
         )
         # Arrow order is load-bearing: the per-example question template is

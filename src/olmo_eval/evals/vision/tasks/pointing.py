@@ -28,11 +28,11 @@ from olmo_eval.evals.tasks.common.base import TaskConfig
 from olmo_eval.evals.vision.scoring.pointing import require_scoring_dependencies
 from olmo_eval.evals.vision.scoring.prompts import (
     ANSWER_FORMAT_KEY,
+    BASELINE_PROMPT_FAMILIES,
     POINTING_STYLE,
-    QWEN_PROMPT_FAMILY,
     apply_style_prefix,
+    baseline_pointing_prompt,
     build_pointing_prompt,
-    qwen_pointing_prompt,
 )
 from olmo_eval.evals.vision.tasks.base import VisionTask
 
@@ -106,25 +106,28 @@ class ModelPromptPointingTask(PointingTask):
     @property
     def instances(self) -> Iterator[Instance]:
         # Under the Qwen family the answer is Qwen's JSON points; tell the scorer.
-        qwen = self.config.prompt_templates == QWEN_PROMPT_FAMILY
+        family = self.config.prompt_templates
+        baseline = family in BASELINE_PROMPT_FAMILIES
         for instance in super().instances:
-            if qwen:
-                instance.metadata[ANSWER_FORMAT_KEY] = QWEN_PROMPT_FAMILY
+            if baseline:
+                instance.metadata[ANSWER_FORMAT_KEY] = family
             yield instance
 
     def format_query(self, label: str, index: int) -> str:
         """Render the prompt for ``label`` at build-order position ``index``.
 
-        ``-o prompt_templates=qwen`` sends Qwen's own point-grounding prompt instead
-        (:func:`~olmo_eval.evals.vision.scoring.prompts.qwen_pointing_prompt`).
+        ``-o prompt_templates=qwen|gemma|nemotron`` sends that model family's grounding prompt
+        instead (:func:`~olmo_eval.evals.vision.scoring.prompts.baseline_pointing_prompt`).
         """
-        if self.config.prompt_templates == QWEN_PROMPT_FAMILY:
-            return qwen_pointing_prompt(label)
+        if self.config.prompt_templates in BASELINE_PROMPT_FAMILIES:
+            return baseline_pointing_prompt(self.config.prompt_templates, label)
         return build_pointing_prompt(
             label,
             index,
-            prompt_templates=self.config.prompt_templates or self.default_prompt_templates,
-            system_prompt=self.config.system_prompt_style or self.default_system_prompt_style,
+            prompt_templates=self.config.prompt_templates
+            or self.default_prompt_templates,
+            system_prompt=self.config.system_prompt_style
+            or self.default_system_prompt_style,
         )
 
 
@@ -216,7 +219,9 @@ class PointingErrorCountMetric(Metric):
     scorer: Scorer  # type: ignore[misc]
 
     def compute(self, responses: Sequence[Response]) -> float:
-        return float(sum(1 for result in _pointing_results(responses) if result.get("error")))
+        return float(
+            sum(1 for result in _pointing_results(responses) if result.get("error"))
+        )
 
     def compute_instance(self, response: Response) -> float | None:
         result = _pointing_result(response)
@@ -244,12 +249,16 @@ def pointing_metrics(
     bucket — reproducing the exact key set of the corresponding mm_olmo evaluator.
     """
     metrics: list[Metric] = [
-        PointingMetric(name=kind, scorer=scorer, kind=kind, bucket="all", weighted=weighted_primary)
+        PointingMetric(
+            name=kind, scorer=scorer, kind=kind, bucket="all", weighted=weighted_primary
+        )
         for kind in _KINDS
     ]
     for bucket in buckets:
         metrics.extend(
-            PointingMetric(name=f"{bucket}_{kind}", scorer=scorer, kind=kind, bucket=bucket)
+            PointingMetric(
+                name=f"{bucket}_{kind}", scorer=scorer, kind=kind, bucket=bucket
+            )
             for kind in _KINDS
         )
     metrics.append(PointingErrorCountMetric(name="n_scoring_errors", scorer=scorer))
@@ -289,7 +298,11 @@ class PresenceMetric(Metric):
         result = _pointing_result(response)
         if result is None or not result.get(self.gt_field):
             return None
-        return 1.0 if bool(result.get("made_prediction")) is self.expect_prediction else 0.0
+        return (
+            1.0
+            if bool(result.get("made_prediction")) is self.expect_prediction
+            else 0.0
+        )
 
     def supports_pairwise_scorer_fallback(self) -> bool:
         return False
@@ -299,9 +312,15 @@ def presence_metrics(scorer: Scorer) -> tuple[Metric, ...]:
     """The ``is_absent_acc`` / ``is_present_acc`` pair for one shared scorer."""
     return (
         PresenceMetric(
-            name="is_absent_acc", scorer=scorer, gt_field="no_gt", expect_prediction=False
+            name="is_absent_acc",
+            scorer=scorer,
+            gt_field="no_gt",
+            expect_prediction=False,
         ),
         PresenceMetric(
-            name="is_present_acc", scorer=scorer, gt_field="has_gt", expect_prediction=True
+            name="is_present_acc",
+            scorer=scorer,
+            gt_field="has_gt",
+            expect_prediction=True,
         ),
     )

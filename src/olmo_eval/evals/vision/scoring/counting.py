@@ -8,7 +8,10 @@ from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.types import Instance, LMOutput
 from olmo_eval.evals.vision.scoring.common import response_text
 from olmo_eval.evals.vision.scoring.count_parsing import parse_count, parse_qwen_count
-from olmo_eval.evals.vision.scoring.prompts import ANSWER_FORMAT_KEY, QWEN_PROMPT_FAMILY
+from olmo_eval.evals.vision.scoring.prompts import (
+    ANSWER_FORMAT_KEY,
+    BASELINE_PROMPT_FAMILIES,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,7 +28,7 @@ class PointCountScorer(Scorer):
     def score(self, instance: Instance, output: LMOutput) -> float:
         gt = int(instance.metadata["count"])
         text = response_text(output)
-        if instance.metadata.get(ANSWER_FORMAT_KEY) == QWEN_PROMPT_FAMILY:
+        if instance.metadata.get(ANSWER_FORMAT_KEY) in BASELINE_PROMPT_FAMILIES:
             pred_count = parse_qwen_count(text)
         else:
             pred_count = parse_count(text)

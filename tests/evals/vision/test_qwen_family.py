@@ -147,3 +147,38 @@ def test_qwen_points_land_in_the_mask():
     )
     output = LMOutput(text='[{"point_2d": [600, 300], "label": "x"}]')
     assert PointingScorer().score(instance, output) == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# Gemma / Nemotron baseline families
+# ---------------------------------------------------------------------------
+
+
+def test_gemma_boxes_are_y_first_and_score_by_center():
+    text = 'Here are the cats.\n```json\n[{"box_2d": [100, 200, 300, 600], "label": "cat"}]\n```'
+    # center (y=200, x=400) on the 0-1000 grid -> (x=0.4*W, y=0.2*H)
+    assert extract_qwen_points(text, 1000, 500) == [(400.0, 100.0)]
+
+
+def test_gemma_pointing_prompt_is_its_detection_prompt():
+    task = get_task("pixmo_points_eval_mp", {"prompt_templates": "gemma"})
+    assert task.format_query("red apple", 0) == "detect red apple, output only ```json"
+
+
+@pytest.mark.parametrize("family", ["gemma", "nemotron"])
+def test_baseline_families_share_qwens_caption_and_count_questions(family: str):
+    cfg = {"prompt_templates": family}
+    assert get_task("pixmo_count", cfg)._question_for("Cows", 3) == qwen_count_prompt("cows")
+    assert get_task("dense_caption", cfg)._question(0) == QWEN_CAPTION_PROMPT
+
+
+def test_nemotron_pointing_uses_the_qwen_prompt():
+    task = get_task("sa_co_gold_point_4k_mp", {"prompt_templates": "nemotron"})
+    assert task.format_query("cows", 0) == qwen_pointing_prompt("cows")
+
+
+@pytest.mark.parametrize("family", ["gemma", "nemotron"])
+def test_count_scorer_reads_baseline_answers(family: str):
+    instance = Instance(question="q", metadata={"count": 3, ANSWER_FORMAT_KEY: family})
+    output = LMOutput(text="There are three cows.")
+    assert PointCountScorer().score(instance, output) == 1.0
