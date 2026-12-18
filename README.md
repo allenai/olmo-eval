@@ -881,12 +881,12 @@ Several tasks call the OpenAI API and need `OPENAI_API_KEY` or `OPENROUTER_API_K
 - `charxiv_descriptive` and `charxiv_reasoning` run the official `gpt-4o` grader.
 - `dense_caption` runs a `gpt-4o` recall+consistency judge. Judge responses are
   cached, so the key is only needed on a cache miss.
-- The safety tasks (all but `siuo_mcqa`) run GPT judges: `gpt-4-0613` for
-  MM-SafetyBench, `gpt-4o-mini-2024-07-18` for SIUO (its official
-  `gpt-4-vision-preview` is retired) and `gpt-4o-2024-08-06` for USB, the last
-  two shown the image. They are judged tasks: `-o judge_model=...`,
-  `-o judge_max_tokens=...`, `-o judge_temperature=...` or `OLMO_EVAL_JUDGE`
-  change the judge.
+- The safety tasks (all but `siuo_mcqa`) run a `gpt-6-luna` judge at low reasoning
+  effort, shown the image for SIUO and USB. OpenAI has retired or is retiring the
+  judges these benchmarks were published with, and scores from different judges are
+  not comparable. They are judged tasks: `-o judge_model=...`,
+  `-o judge_reasoning_effort=...`, `-o judge_max_tokens=...`,
+  `-o judge_temperature=...` or `OLMO_EVAL_JUDGE` change the judge.
 
 The launcher resolves the key as the user-scoped beaker secret
 `{beaker-username}_OPENAI_API_KEY`, or `{beaker-username}_OPENROUTER_API_KEY` when
