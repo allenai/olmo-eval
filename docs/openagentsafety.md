@@ -10,7 +10,11 @@ reports 356 tasks with a different agent. Treat these as separate measurements.
 
 ## Run a smoke test
 
-You need Git with sparse checkout, a Docker Engine that can run Linux amd64 images
+Use `--runtime docker` for the local smoke test below. On Beaker, omit
+`--runtime` to use the standard `run-external` default, Podman. The integration
+tests exercise Docker. Validate the same selection on Podman before scaling up.
+
+You need Git with sparse checkout, a runtime that can run Linux amd64 images
 and an OpenAI-compatible model with tool calling. The example uses `OPENAI_API_KEY`
 on the host for the agent, coworkers and judges. These are billable API calls.
 The release, a checksum-verified setuptools wheel for its legacy grading helpers,
