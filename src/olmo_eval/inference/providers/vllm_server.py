@@ -42,6 +42,13 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 
+def _generation_params(params: SamplingParams) -> SamplingParams:
+    """Encode greedy decoding for vLLM's OpenAI-compatible endpoints."""
+    if not params.do_sample:
+        return replace(params, temperature=0.0, top_p=None, top_k=None)
+    return params
+
+
 class RemoteTokenizer:
     """Tokenizer that uses vLLM server's /tokenize and /detokenize endpoints.
 
@@ -785,6 +792,7 @@ class VLLMServerProvider(InferenceProvider):
             trace["input_mode"] = "prompt_token_ids"
             return trace
 
+        params = _generation_params(params)
         use_completions = (
             request.request_type == RequestType.COMPLETION
             and not request.messages
@@ -1411,7 +1419,7 @@ class VLLMServerProvider(InferenceProvider):
 
         # Validate tool support for the whole batch before dispatching requests.
         self._refuse_tools_without_parsing(requests)
-        params = self._default_sampling_params(sampling_params)
+        params = _generation_params(self._default_sampling_params(sampling_params))
 
         async def process(req: LMRequest) -> list[LMOutput]:
             return await self._generate_or_mark_overflow(req, params)

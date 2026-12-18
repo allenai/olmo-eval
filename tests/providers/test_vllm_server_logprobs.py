@@ -229,6 +229,37 @@ class TestVLLMServerProviderLogprobs:
         return resp
 
     @pytest.mark.anyio
+    @pytest.mark.parametrize("do_sample", [False, True])
+    async def test_generation_sampling_matches_trace(self, do_sample):
+        provider = self._make_provider()
+        client = MagicMock()
+        complete = client.completions.create = AsyncMock(
+            return_value=self._make_completion_response()
+        )
+        chat = client.chat.completions.create = AsyncMock(return_value=self._make_chat_response())
+        requests = [
+            LMRequest(RequestType.COMPLETION, prompt="hello"),
+            LMRequest(RequestType.CHAT, messages=({"role": "user", "content": "hello"},)),
+        ]
+        params = SamplingParams(do_sample=do_sample, temperature=0.7, top_p=0.95, top_k=8)
+        with (
+            patch.object(provider, "_get_or_create_client", return_value=client),
+            patch.object(provider, "_get_completion_eos_stop", return_value=None),
+        ):
+            await provider.agenerate(requests, params)
+            for request, send in zip(requests, (complete, chat), strict=True):
+                wire = send.call_args.kwargs
+                trace = provider.describe_request(request, params)["generation_kwargs"]
+                assert trace["do_sample"] is do_sample
+                assert wire["temperature"] == trace["temperature"] == (0.7 if do_sample else 0.0)
+                assert wire.get("top_p") == trace.get("top_p") == (0.95 if do_sample else None)
+                assert (
+                    wire.get("extra_body", {}).get("top_k")
+                    == trace.get("top_k")
+                    == (8 if do_sample else None)
+                )
+
+    @pytest.mark.anyio
     async def test_generate_completion_sets_add_special_tokens_false(self, provider):
         """Completion payloads should disable server-side special token insertion."""
         client = MagicMock()
