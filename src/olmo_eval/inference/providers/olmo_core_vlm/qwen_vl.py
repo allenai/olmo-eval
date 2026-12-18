@@ -139,6 +139,8 @@ class QwenVLProvider(InferenceProvider):
     :param batch_size: Requests decoded together. Each prompt is prefilled alone, then all of
         them decode one token per step (``Qwen3_5VL.generate_batch``); greedy outputs match
         one-at-a-time decoding up to floating-point differences between kernels.
+    :param image_tokens: Gemma 4 only: visual token budget per image (70, 140, 280, 560 or
+        1120; the processor default is 280). ``None`` keeps the checkpoint's default.
     :param device: Torch device, default ``cuda``.
     """
 
@@ -156,6 +158,7 @@ class QwenVLProvider(InferenceProvider):
         thinking_tokens: int = 8192,
         max_model_len: int | None = 32768,
         batch_size: int = 32,
+        image_tokens: int | None = None,
         device: str | None = None,
         revision: str | None = None,
         force_download: bool = False,
@@ -190,6 +193,10 @@ class QwenVLProvider(InferenceProvider):
             self.model, self.processor = load_gemma4_vl_from_hf(
                 model_name, device=self.device, dtype=torch_dtype
             )
+            if image_tokens is not None:
+                # Gemma 4's visual token budget (70/140/280/560/1120; processor default 280).
+                # Google's model card recommends a higher budget for OCR and small text.
+                self.processor.image_processor.max_soft_tokens = int(image_tokens)
         elif self.qwen4:
             from olmo_core.nn.vision.qwen4_vl import load_qwen4_vl_from_hf
 
@@ -202,6 +209,8 @@ class QwenVLProvider(InferenceProvider):
             self.model, self.processor = load_qwen3_5_vl_from_hf(
                 model_name, device=self.device, dtype=torch_dtype
             )
+        if image_tokens is not None and not self.gemma4:
+            raise ValueError("QwenVLProvider image_tokens is only supported for Gemma 4")
         self.tokenizer = self.processor.tokenizer
         self.think_close_id = _single_token_id(
             self.tokenizer, GEMMA_THOUGHT_CLOSE if self.gemma4 else THINK_CLOSE

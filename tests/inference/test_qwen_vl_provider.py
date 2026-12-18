@@ -86,3 +86,44 @@ def test_finalize_strips_thinking_by_token_id():
     assert out.metadata["finished_thinking"]
     unfinished = provider._finalize([1, 2], params)
     assert not unfinished.metadata["finished_thinking"]
+
+
+def _patch_gemma_loader(monkeypatch):
+    import sys
+    import types
+
+    from olmo_eval.inference.providers.olmo_core_vlm import qwen_vl
+
+    class _ImageProcessor:
+        max_soft_tokens = 280
+
+    class _Tokenizer:
+        eos_token_id = 1
+
+        def convert_tokens_to_ids(self, token):
+            return {"<channel|>": 101, "<turn|>": 106, "<|tool_response>": 50}[token]
+
+        def encode(self, text, add_special_tokens=False):
+            return [self.convert_tokens_to_ids(text)]
+
+        def decode(self, ids):
+            return ""
+
+    processor = types.SimpleNamespace(image_processor=_ImageProcessor(), tokenizer=_Tokenizer())
+    module = types.ModuleType("olmo_core.nn.vision.gemma4_vl")
+    module.load_gemma4_vl_from_hf = lambda name, device, dtype: (
+        types.SimpleNamespace(lm=object()),
+        processor,
+    )
+    monkeypatch.setitem(sys.modules, "olmo_core.nn.vision.gemma4_vl", module)
+    monkeypatch.setattr(qwen_vl, "_model_type", lambda name: "gemma4")
+    monkeypatch.setattr(qwen_vl, "_single_token_id", lambda tok, t: tok.convert_tokens_to_ids(t))
+    return processor
+
+
+@pytest.mark.parametrize("image_tokens, expected", [(None, 280), (1120, 1120)])
+def test_gemma_image_tokens_sets_the_visual_token_budget(monkeypatch, image_tokens, expected):
+    processor = _patch_gemma_loader(monkeypatch)
+    provider = QwenVLProvider("google/gemma-4-26B-A4B-it", device="cpu", image_tokens=image_tokens)
+    assert provider.gemma4
+    assert processor.image_processor.max_soft_tokens == expected
