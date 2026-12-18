@@ -15,10 +15,13 @@ from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
 from typing import ClassVar
 
-from olmo_eval.common.types import Instance, SamplingParams, Split
+from olmo_eval.common.metrics.base import Metric
+from olmo_eval.common.scorers.base import Scorer
+from olmo_eval.common.types import Instance, Response, SamplingParams, Split
 from olmo_eval.evals.tasks.common import register
 from olmo_eval.evals.vision.data.images import lazy_hf_image
 from olmo_eval.evals.vision.scoring.image_qa import MmmuScorer
@@ -30,12 +33,77 @@ from olmo_eval.evals.vision.tasks.image_qa import (
     MeanScorerMetric,
 )
 
+_MMMU_SUBJECTS: tuple[str, ...] = (
+    "Accounting",
+    "Agriculture",
+    "Architecture_and_Engineering",
+    "Art",
+    "Art_Theory",
+    "Basic_Medical_Science",
+    "Biology",
+    "Chemistry",
+    "Clinical_Medicine",
+    "Computer_Science",
+    "Design",
+    "Diagnostics_and_Laboratory_Medicine",
+    "Economics",
+    "Electronics",
+    "Energy_and_Power",
+    "Finance",
+    "Geography",
+    "History",
+    "Literature",
+    "Manage",
+    "Marketing",
+    "Materials",
+    "Math",
+    "Mechanical_Engineering",
+    "Music",
+    "Pharmacy",
+    "Physics",
+    "Psychology",
+    "Public_Health",
+    "Sociology",
+)
+
+
+@dataclass(frozen=True)
+class MmmuSubjectMetric(Metric):
+    """MMMU accuracy restricted to a single subject (one of the 30 official subjects)."""
+
+    name: str  # type: ignore[misc]
+    scorer: Scorer  # type: ignore[misc]
+    subject: str = ""
+
+    def compute(self, responses: Sequence[Response]) -> float:
+        scorer_name = self.scorer().name
+        vals = [
+            r.scores.get(scorer_name, 0.0)
+            for r in responses
+            if r.instance.metadata.get("subject") == self.subject
+        ]
+        return sum(vals) / len(vals) if vals else 0.0
+
+    def compute_instance(self, response: Response) -> float | None:
+        if response.instance.metadata.get("subject") != self.subject:
+            return None
+        value = response.scores.get(self.scorer().name)
+        return float(value) if isinstance(value, (int, float)) else None
+
+    def supports_pairwise_scorer_fallback(self) -> bool:
+        return False
+
+
 _SCORER = MmmuScorer()
 _METRIC = MeanScorerMetric(name="mmmu_score", scorer=_SCORER)
-_METRICS = (
+_METRICS: tuple[Metric, ...] = (
     _METRIC,
     AnswerValidityMetric(scorer=_SCORER),
     EmptyOutputRateMetric(scorer=_SCORER),
+    *(
+        MmmuSubjectMetric(name=f"subject_{subject.lower()}", scorer=_SCORER, subject=subject)
+        for subject in _MMMU_SUBJECTS
+    ),
 )
 
 _IMG_OPTION_RE = re.compile(r"<img='(.*?)'>")
@@ -48,46 +116,17 @@ class MmmuTask(ImageQATask):
     primary_metric = _METRIC
     split = Split.VALIDATION
 
-    SUBJECTS: ClassVar[list[str]] = [
-        "Accounting",
-        "Agriculture",
-        "Architecture_and_Engineering",
-        "Art",
-        "Art_Theory",
-        "Basic_Medical_Science",
-        "Biology",
-        "Chemistry",
-        "Clinical_Medicine",
-        "Computer_Science",
-        "Design",
-        "Diagnostics_and_Laboratory_Medicine",
-        "Economics",
-        "Electronics",
-        "Energy_and_Power",
-        "Finance",
-        "Geography",
-        "History",
-        "Literature",
-        "Manage",
-        "Marketing",
-        "Materials",
-        "Math",
-        "Mechanical_Engineering",
-        "Music",
-        "Pharmacy",
-        "Physics",
-        "Psychology",
-        "Public_Health",
-        "Sociology",
-    ]
+    SUBJECTS: ClassVar[list[str]] = list(_MMMU_SUBJECTS)
 
     def _build_instances(self) -> Iterator[Instance]:
         import datasets
 
-        parts = [
-            datasets.load_dataset("MMMU/MMMU", name=name, split=self.config.split.value)
-            for name in self.SUBJECTS
-        ]
+        parts = []
+        subjects_by_idx: list[str] = []
+        for name in self.SUBJECTS:
+            part = datasets.load_dataset("MMMU/MMMU", name=name, split=self.config.split.value)
+            parts.append(part)
+            subjects_by_idx.extend([name] * len(part))
         ds = datasets.concatenate_datasets(parts)
         image_cols = [f"image_{i}" for i in range(1, 8)]
         ds_nodecode = ds
@@ -101,6 +140,7 @@ class MmmuTask(ImageQATask):
                 "answer": ex["answer"],
                 "example_id": ex["id"],
                 "question_type": ex["question_type"],
+                "subject": subjects_by_idx[idx],
             }
             if is_mc:
                 options = ast.literal_eval(ex["options"])
