@@ -226,18 +226,26 @@ def test_nested_podman_isolation(release, monkeypatch):
     import os
     import tomllib
     from pathlib import Path
+    from unittest.mock import MagicMock
 
     monkeypatch.setenv("BEAKER_ALLOW_SUBCONTAINERS", "1")
     before = os.getenv("CONTAINERS_CONF_OVERRIDE")
     workspace = Workspace("podman", release / "a")
     run = Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
     monkeypatch.setattr("subprocess.run", run)
+    process = MagicMock()
+    monkeypatch.setattr("subprocess.Popen", process)
+    monkeypatch.setattr(workspace, "_read_worker", Mock(side_effect=["ready"] + ['[0,"",""]'] * 10))
     with workspace.start(None):
-        first = run.call_args_list[0]
+        first = process.call_args
         override = Path(first.kwargs["env"]["CONTAINERS_CONF_OVERRIDE"])
         config = tomllib.loads(override.read_text())["containers"]
         assert config["volumes"] == [] and config["userns"] == "auto:size=65536"
-        assert config["ipcns"] == config["utsns"] == "private"
+        assert config["pidns"] == config["ipcns"] == config["utsns"] == "private"
         assert "--memory=4g" not in first.args[0]
-        assert "/proc/1/comm" in run.call_args_list[1].args[0][-1]
+        assert any(arg.startswith("/proc:ro,") for arg in first.args[0])
+        workspace.shell("pwd")
+        request = json.loads(workspace.worker.stdin.write.call_args.args[0])
+        assert request["uid"] == 65534 and request["command"][-1] == "pwd"
+        assert all(c.args[0][1] != "exec" for c in run.call_args_list)
     assert os.getenv("CONTAINERS_CONF_OVERRIDE") == before

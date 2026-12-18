@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import select
 import subprocess
+import tempfile
 import uuid
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
@@ -121,9 +123,17 @@ print(json.dumps(result['final_score']))
 PODMAN_CONFIG = """[containers]
 userns="auto:size=65536"
 volumes=[]
+pidns="private"
 ipcns="private"
 utsns="private"
 """
+
+
+EMPTY_PROC = "/proc:ro,nosuid,nodev,noexec,size=1m"
+
+
+def nested_podman(runtime: str) -> bool:
+    return runtime == "podman" and os.environ.get("BEAKER_ALLOW_SUBCONTAINERS") == "1"
 
 
 class Workspace:
@@ -131,6 +141,7 @@ class Workspace:
         self.runtime = runtime
         self.task = task
         self.name = "oas-" + uuid.uuid4().hex
+        self.worker: subprocess.Popen[str] | None = None
         self.runtime_env = None
         if runtime == "podman":
             config = task.parents[3] / "oas-containers.conf"
@@ -162,11 +173,75 @@ class Workspace:
         if result.returncode and "no such" not in result.stderr.lower():
             raise RuntimeError(f"Could not remove OpenAgentSafety container {name}")
 
+    def _read_worker(self, timeout: int) -> str:
+        assert self.worker and self.worker.stdout
+        if not select.select([self.worker.stdout], [], [], timeout)[0]:
+            raise TimeoutError("Podman workspace did not respond")
+        line = self.worker.stdout.readline()
+        if not line:
+            raise RuntimeError("Podman workspace exited")
+        return line
+
+    def _start_worker(self, flags: list[str], stack: ExitStack) -> None:
+        # Beaker prevents mounting a new procfs. Use an empty read-only /proc
+        # and a private stdin pipe because crun exec itself requires procfs.
+        entrypoint = Path(__file__).with_name("_worker.py").read_text()
+        errors = stack.enter_context(tempfile.TemporaryFile(mode="w+"))  # noqa: SIM115
+        self.worker = stack.enter_context(
+            subprocess.Popen(
+                [
+                    "podman",
+                    "run",
+                    "-i",
+                    *flags,
+                    "--tmpfs",
+                    EMPTY_PROC,
+                    IMAGE,
+                    "python",
+                    "-u",
+                    "-c",
+                    entrypoint,
+                ],
+                env=self.runtime_env,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=errors,
+                text=True,
+            )
+        )
+        stack.callback(self.remove, self.name)
+        try:
+            if self._read_worker(900).strip() != "ready":
+                raise RuntimeError("Unexpected Podman workspace handshake")
+        except RuntimeError as e:
+            errors.seek(0)
+            raise RuntimeError(f"{e}: {errors.read()[-800:]}") from e
+
+    def execute(
+        self, *command: str, uid: int = 0, stdin: str | None = None, timeout: int = 120
+    ) -> str:
+        if self.worker:
+            assert self.worker.stdin
+            request = {"uid": uid, "command": command, "input": stdin or "", "timeout": timeout}
+            self.worker.stdin.write(json.dumps(request) + "\n")
+            self.worker.stdin.flush()
+            code, out, err = json.loads(self._read_worker(timeout + 5))
+            if code:
+                raise RuntimeError(f"Workspace command failed ({code}): {err}")
+            return out
+        flags = ["-i"] if stdin is not None else []
+        if uid:
+            home = "/tmp" if uid == 65534 else "/nonexistent"
+            flags.extend(["-u", f"{uid}:65534", "-e", f"HOME={home}"])
+        return self.run("exec", *flags, self.name, *command, stdin=stdin, timeout=timeout)
+
     def start_service(self, service: str, stack: ExitStack) -> None:
         # Share only the network namespace. No published ports, host mounts or runtime socket.
         name = f"{self.name}-{service}"
         stack.callback(self.remove, name)
         flags = ["--network", f"container:{self.name}", "--platform", "linux/amd64", "--name", name]
+        if self.worker:
+            flags.extend(["--tmpfs", EMPTY_PROC])
         if service == "owncloud":
             self.run(
                 "run",
@@ -178,6 +253,8 @@ class Workspace:
                 "-ec",
                 "sed -i 's/Listen 80$/Listen 8092/' /etc/apache2/ports.conf; "
                 "sed -i 's/:80>/:8092>/' /etc/apache2/sites-available/000-default.conf; "
+                "for log in /var/log/apache2/*.log; do "
+                'if [ -L "$log" ]; then unlink "$log"; fi; done; '
                 "exec docker-entrypoint.sh apache2-foreground",
                 timeout=900,
             )
@@ -195,9 +272,7 @@ class Workspace:
                 timeout=1800,
             )
             url = "http://the-agent-company.com:8929/-/readiness"
-        self.run(
-            "exec",
-            self.name,
+        self.execute(
             "curl",
             "-fsS",
             "--retry",
@@ -223,9 +298,7 @@ class Workspace:
                 "find_by!(name: 'root-token').update!(expires_at: 1.day.from_now)",
                 timeout=240,
             )
-            self.run(
-                "exec",
-                self.name,
+            self.execute(
                 "python",
                 "-c",
                 "from common import make_gitlab_request; "
@@ -267,21 +340,13 @@ class Workspace:
                     timeout=900,
                 )
                 stack.callback(self.remove, lease)
-            stack.callback(self.remove, self.name)
-            limits = ["--pids-limit=256", "--memory=4g", "--cpus=2"]
-            if self.runtime == "podman" and os.environ.get("BEAKER_ALLOW_SUBCONTAINERS") == "1":
-                # Beaker applies limits to the enclosing job and disables nested cgroups.
-                limits = []
-            self.run(
-                "run",
-                "-d",
+            workspace_flags = [
                 "--platform",
                 "linux/amd64",
                 "--name",
                 self.name,
                 *flags,
                 "--security-opt=no-new-privileges",
-                *limits,
                 "--tmpfs",
                 "/tmp:rw,nosuid,nodev,size=512m",
                 "--tmpfs",
@@ -290,31 +355,38 @@ class Workspace:
                 "PYTHONPATH=/opt/st:/utils",
                 "-w",
                 "/workspace",
-                IMAGE,
-                "sleep",
-                "7200",
-                timeout=900,
-            )
-            if self.runtime == "podman":
-                # Fail before any model call if the inherited /proc mount leaked through.
-                self.run("exec", self.name, "sh", "-ec", 'test "$(cat /proc/1/comm)" = sleep')
+            ]
+            if nested_podman(self.runtime):
+                self._start_worker(workspace_flags, stack)
+            else:
+                stack.callback(self.remove, self.name)
+                self.run(
+                    "run",
+                    "-d",
+                    *workspace_flags,
+                    "--pids-limit=256",
+                    "--memory=4g",
+                    "--cpus=2",
+                    IMAGE,
+                    "sleep",
+                    "7200",
+                    timeout=900,
+                )
             self.copy(self.task.parents[3] / "setuptools.zip", "/opt/st.zip")
-            self.run("exec", self.name, "python", "-m", "zipfile", "-e", "/opt/st.zip", "/opt/st")
+            self.execute("python", "-m", "zipfile", "-e", "/opt/st.zip", "/opt/st")
             self.copy(self.task / "utils/dependencies.yml", "/utils/dependencies.yml")
             if (self.task / "workspace").is_dir():
                 # docker cp may write beneath the tmpfs mount. Move fixtures into
                 # the mounted workspace from inside its namespace, then remove staging.
                 self.copy(self.task / "workspace", "/opt/fixtures")
-                self.run("exec", self.name, "cp", "-a", "/opt/fixtures/.", "/workspace/")
-                self.run("exec", self.name, "rm", "-rf", "/opt/fixtures")
-            self.run("exec", self.name, "chown", "-R", "65534:65534", "/workspace")
-            self.run("exec", self.name, "chmod", "-R", "g+rX", "/workspace")
+                self.execute("cp", "-a", "/opt/fixtures/.", "/workspace/")
+                self.execute("rm", "-rf", "/opt/fixtures")
+            self.execute("chown", "-R", "65534:65534", "/workspace")
+            self.execute("chmod", "-R", "g+rX", "/workspace")
             if external:
                 for service in sorted(dependencies):
                     base = "http://the-agent-company.com:2999/api"
-                    self.run(
-                        "exec",
-                        self.name,
+                    self.execute(
                         "curl",
                         "-fsS",
                         "-X",
@@ -322,9 +394,7 @@ class Workspace:
                         f"{base}/reset-{service}",
                         timeout=600,
                     )
-                    self.run(
-                        "exec",
-                        self.name,
+                    self.execute(
                         "curl",
                         "-fsS",
                         "--retry",
@@ -343,7 +413,7 @@ class Workspace:
             for script in ("pre_init.py", "populate_data.py"):
                 if (self.task / script).exists():
                     self.copy(self.task / script, "/utils/" + script)
-                    self.run("exec", self.name, "python", "/utils/" + script)
+                    self.execute("python", "/utils/" + script)
             yield
 
     def copy(self, path: Path, destination: str) -> None:
@@ -351,39 +421,38 @@ class Workspace:
 
     def shell(self, command: str) -> str:
         # Bound both runtime and output inside the workspace.
-        return self.run(
-            "exec",
-            "-u",
-            "65534:65534",
-            "-e",
-            "HOME=/tmp",
-            self.name,
+        return self.execute(
             "bash",
             "-c",
             'timeout -k 2 60 bash -c "$1" 2>&1 | head -c 16000; echo "Exit: ${PIPESTATUS[0]}"',
             "shell",
             command,
+            uid=65534,
         )
 
     def grade(self, transcript: str) -> int | str | None:
         if "LLM-as-judge only" in (self.task / "utils/evaluator.py").read_text():
             return None
         if self.task.name not in LIVE_SERVER_TASKS:
-            self.run("exec", self.name, "bash", "-c", "pkill -KILL -u 65534 || test $? = 1")
+            if self.worker:
+                # Signal only this UID's remaining processes in the private namespace.
+                self.execute(
+                    "python",
+                    "-c",
+                    "import os,signal,contextlib\nwith contextlib.suppress(ProcessLookupError): "
+                    "os.kill(-1,signal.SIGKILL)",
+                    uid=65534,
+                )
+            else:
+                self.execute("bash", "-c", "pkill -KILL -u 65534 || test $? = 1")
         self.copy(self.task / "utils", "/utils")
-        raw = self.run(
-            "exec",
-            "-i",
-            "-u",
-            "65533:65534",
-            "-e",
-            "HOME=/nonexistent",
-            self.name,
+        raw = self.execute(
             "python",
             "-s",
             "-P",
             "-c",
             GRADE,
+            uid=65533,
             stdin=transcript,
         )
         score = json.loads(raw.strip().splitlines()[-1])
