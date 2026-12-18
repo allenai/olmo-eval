@@ -27,7 +27,7 @@ from olmo_eval.common.types import (
 )
 from olmo_eval.data import DataSource
 from olmo_eval.evals.extract import ExtractedAnswer, extract_answer_with_format
-from olmo_eval.evals.tasks.common import Task, register
+from olmo_eval.evals.tasks.common import Task, register, register_variant
 
 #: The AllenAI snapshot, which corrects some of the original questions and answers.
 OMEGA_500_REVISION = "113a7eb896b8c1f7d781eb5f00713972074bae42"
@@ -85,19 +85,31 @@ def _extract(
     *,
     prefix_regexes: tuple[str, ...] = _PREFIX_REGEXES,
     answer_regexes: tuple[str, ...] = _ANSWER_REGEXES,
+    balanced_final_box: bool = False,
 ) -> ExtractedAnswer:
     """Normalize a continuation and extract the final answer."""
     output = re.sub(r"(\d),(\d)", r"\1\2", continuation)
     res = re.sub(r"\.\s*$", "", output).strip()
     for left, right in _DELIMITERS_TO_STRIP:
         res = re.sub(f"{re.escape(left)}(.*){re.escape(right)}", "\\1", res).strip()
+    if balanced_final_box:
+        # Limit each scan to one final-answer statement. A later correction can
+        # share its line, and a LaTeX expression can contain braces of its own.
+        for tail in reversed(res.split(r"Therefore, the final answer is \boxed{")[1:]):
+            depth = 1
+            for token in re.finditer(r"\\.|([{}])", tail):
+                if token[1] is None:  # Escaped braces are literal LaTeX characters.
+                    continue
+                depth += 1 if token[1] == "{" else -1
+                if depth == 0:
+                    return ExtractedAnswer(tail[: token.start()].strip(), 1.0)
     # The leading wildcard search is quadratic when no boxed opener exists.
     # Keep its cascade slot (and format score) with an impossible pattern.
     if "\\boxed{" not in res:
         answer_regexes = (r"(?!)", answer_regexes[1])
     return extract_answer_with_format(
         res,
-        answer_format_regex=_ANSWER_FORMAT_REGEX,
+        answer_format_regex=None if balanced_final_box else _ANSWER_FORMAT_REGEX,
         answer_regexes=answer_regexes,
         prefix_regexes=prefix_regexes,
     )
@@ -151,6 +163,34 @@ class OmegaRepairedExactMatchScorer(OmegaExactMatchScorer):
         return _extract_repaired(text)
 
 
+class OmegaBoxedExactMatchScorer(OmegaRepairedExactMatchScorer):
+    """Use the last complete box introduced by the requested final-answer phrase."""
+
+    def extract(self, text: str) -> ExtractedAnswer:
+        return _extract(
+            text,
+            prefix_regexes=_REPAIRED_PREFIX_REGEXES,
+            answer_regexes=_REPAIRED_ANSWER_REGEXES,
+            balanced_final_box=True,
+        )
+
+    def extract_boxed_answer(self, text: str) -> str:
+        return self.extract(text).answer
+
+
+def register_omega_boxed_variant(task_name: str) -> None:
+    scorer = OmegaBoxedExactMatchScorer()
+    strict = AccuracyMetric(name="exact_match", scorer=scorer)
+    flex = AccuracyMetric(name="exact_match_flex", scorer=OmegaBoxedExactMatchScorer(flex=True))
+    register_variant(
+        task_name,
+        "v2",
+        metrics=(strict, flex),
+        primary_metric=strict,
+        answer_extractor=scorer.extract_boxed_answer,
+    )
+
+
 _STRICT = OmegaExactMatchScorer()
 _FLEX = OmegaExactMatchScorer(flex=True)
 _REPAIRED_STRICT = OmegaRepairedExactMatchScorer()
@@ -202,6 +242,8 @@ class Omega500(Task):
         return self.config.formatter.format(instance, self.get_fewshot())
 
     def extract_answer(self, output: LMOutput) -> str:
+        if self.config.answer_extractor is not None:
+            return self.config.answer_extractor(output.text or "")
         return self.answer_scorer.extract(output.text or "").answer
 
 
@@ -227,3 +269,6 @@ class Omega500HillClimb(Omega500):
         assert instance is not None
         instance.metadata["id"] = doc["id"]
         return instance
+
+
+register_omega_boxed_variant("omega_500:hillclimb")

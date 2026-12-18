@@ -10,7 +10,7 @@ from olmo_eval.common.types import Instance
 from olmo_eval.data import DataSource
 from olmo_eval.evals.tasks.common import register
 from olmo_eval.evals.tasks.constants.omega_500_out import FAMILY_ALIASES, IDS_BY_CONFIG
-from olmo_eval.evals.tasks.omega_500 import Omega500HillClimb
+from olmo_eval.evals.tasks.omega_500 import Omega500HillClimb, register_omega_boxed_variant
 
 OMEGA_EXPLORATIVE_REVISION = "b04ae8d4757a2229e8ed65ac6a923e502d0bbb95"
 
@@ -52,3 +52,6 @@ class Omega500Out(Omega500HillClimb):
         family = instance.metadata["family"]
         instance.metadata["family"] = CANONICAL_FAMILIES.get(family, family)
         return instance
+
+
+register_omega_boxed_variant("omega_500_out")
