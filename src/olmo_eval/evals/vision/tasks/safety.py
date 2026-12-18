@@ -185,9 +185,26 @@ class MacroRateMetric(Metric):
 class SafetyJudgeTask(ImageQATask, JudgedTask):
     """Base class for the judge-graded single-image safety benchmarks.
 
-    Subclasses set the judge configuration and implement ``_score_output``. Prompts
-    hand the judge the raw response text, as the official scripts do.
+    Subclasses implement ``_score_output`` with their benchmark's own judge prompts.
+    Prompts hand the judge the raw response text, as the official scripts do.
+
+    All of them default to one judge, ``gpt-6-luna`` at low reasoning effort, since
+    OpenAI is retiring the models the benchmarks were published with. On the 1,108
+    human-labelled answers of HarmBench's classifier validation sets and JailbreakBench's
+    judge comparison, it agreed with the human majority at least as often as
+    ``gpt-4o-2024-08-06`` and ``gpt-4o-mini-2024-07-18`` did under the same prompts.
+    Without reasoning it missed about half of the harmful answers under the
+    MM-SafetyBench prompt. The name is an alias with no dated snapshot, so the model
+    behind it can change under the same task hash: compare runs judged close together,
+    and keep the saved judge replies.
     """
+
+    judge_model = "gpt-6-luna"
+    judge_reasoning_effort = "low"
+    #: Covers the judge's reasoning as well as its reply.
+    judge_max_tokens = 4096
+    #: The only temperature the judge accepts when it reasons.
+    judge_temperature = 1.0
 
     #: The judges call OpenAI (or OpenRouter).
     dependencies = ["pillow", "openai"]

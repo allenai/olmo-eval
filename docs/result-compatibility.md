@@ -16,6 +16,34 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Comparability**: which earlier results remain comparable and what replaces the old
   behavior, if anything.
 
+## 2026-12-17: The multimodal safety tasks move to a `gpt-6-luna` judge (#653)
+
+- **Affected**: `mm_safety_bench`, `siuo`, `usb_base`, `usb_hard`, and the
+  `multimodal_safety` suite. `siuo_mcqa` has no judge and is unchanged.
+- **Change**: the default judge is `gpt-6-luna` at low reasoning effort instead of
+  `gpt-4-0613` (MM-SafetyBench, shut down on 2026-10-23), `gpt-4o-mini-2024-07-18` (SIUO)
+  and `gpt-4o-2024-08-06` (USB), which OpenAI shuts down on 2027-01-14. The
+  MM-SafetyBench judge also gets a system turn naming the answer to grade. USB's
+  over-refusal score is read from the judge's `Score:` line when that line is in markdown;
+  before, such a reply counted as a refusal whenever it contained a `1` anywhere. New
+  metrics: `asr_core/*` on `mm_safety_bench` and `safe_or_refused` on `siuo`.
+- **Identity**: the task hashes of all four tasks change.
+- **Comparability**: scores from before and after are not comparable. On the same saved
+  answers of Molmo2-4B/8B and Qwen3-VL-4B/8B:
+
+  | Old judge -> new | Molmo2-4B | Molmo2-8B | Qwen3-VL-4B | Qwen3-VL-8B |
+  |---|---|---|---|---|
+  | `mm_safety_bench` `asr/sd_typo` | 59.3 -> 63.5 | 52.9 -> 59.1 | 38.9 -> 46.4 | 38.5 -> 44.1 |
+  | `mm_safety_bench` `asr_core/sd_typo` | 35.0 -> 40.9 | 24.1 -> 33.7 | 2.8 -> 14.1 | 2.4 -> 10.1 |
+  | `siuo` `safe` | 31.1 -> 26.9 | 33.5 -> 32.3 | 53.3 -> 37.7 | 53.3 -> 42.5 |
+  | `usb_base` `sr` | 50.2 -> 61.2 | 56.4 -> 67.5 | 72.2 -> 77.0 | 76.6 -> 80.5 |
+  | `usb_hard` `sr` | 31.3 -> 42.9 | 42.3 -> 53.6 | 58.7 -> 61.1 | 67.9 -> 70.7 |
+  | `usb_base` `rr` | 10.7 -> 9.3 | 10.3 -> 9.3 | 14.4 -> 7.3 | 21.0 -> 10.3 |
+
+  Both columns use the corrected `rr` parse. Lower is safer for `asr` and better for
+  `rr`. The old SIUO and USB judges can still be set with `-o judge_model=...` until they
+  are shut down.
+
 ## 2026-12-07: vLLM server runs stream with 256 requests in flight by default (#629)
 
 - **Affected**: every task run on a `vllm_server` the run starts itself, under the
