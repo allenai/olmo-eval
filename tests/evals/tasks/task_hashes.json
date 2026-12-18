@@ -5333,12 +5333,15 @@
   "zebralogic:chat_t10_32k": "6e29cb274daab8ef",
   "zebralogic:chat_v2_t10_32k": "5d5d74b373cffe8e",
   "zebralogic:v2": "17579bc009b412a7",
+  "zebralogic:v3": "901e6ef937a65b20",
   "zebralogic_easy": "a7f588335820bb44",
   "zebralogic_easy:chat": "57cf86a12caecd7a",
   "zebralogic_easy:v2": "fe16111d82389a99",
+  "zebralogic_easy:v3": "a0cbcb14252ee818",
   "zebralogic_hard": "60387af2d899b31c",
   "zebralogic_hard:chat": "48b9f74a228bab4e",
-  "zebralogic_hard:v2": "1f2928370cb44949"
+  "zebralogic_hard:v2": "1f2928370cb44949",
+  "zebralogic_hard:v3": "173c5103a83dfad3"
  },
  "with_judge_env": {
   "arena_hard_v2:creative_writing": "d6f121de15ae5528",

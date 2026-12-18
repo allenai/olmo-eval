@@ -6,6 +6,7 @@ satisfaction benchmark based on grid puzzles. Part of "ZeroEval"
 """
 
 import json
+import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -13,6 +14,7 @@ from typing import Any
 from olmo_eval.common.formatters import ChatFormatter
 from olmo_eval.common.metrics.base import Metric
 from olmo_eval.common.scorers.base import Scorer
+from olmo_eval.common.scorers.execution import ScoringIncompleteError
 from olmo_eval.common.types import (
     Instance,
     LMOutput,
@@ -102,56 +104,91 @@ def extract_last_complete_json(s: str) -> dict | None:
     return None
 
 
+# Consume strings as units. A quote immediately before a word cannot
+# terminate a JSON string. Only json.loads decides whether the object is valid.
+_OBJECT_TOKENS = re.compile(r'"(?:[^"\\]|\\.)*+"(?!\w)|\\"|[{}]')
+
+
+def _extract_last_complete_json_v3(text: str) -> dict | None:
+    """Keep ZeroEval's last complete object, counting only structural braces."""
+    text = text.replace("\n", "")
+    depth = 0
+    start = 0
+    last = None
+    for token in _OBJECT_TOKENS.finditer(text):
+        if token[0] == "{":
+            if depth == 0:
+                start = token.start()
+            depth += 1
+        elif token[0] == "}" and depth:
+            depth -= 1
+            if depth == 0:
+                last = (start, token.end())
+    if last is None:
+        return None
+    try:
+        return json.loads(text[last[0] : last[1]])
+    except json.JSONDecodeError:
+        return None
+
+
 def _evaluate_zebralogic(
     output_text: str, solution_table: dict, total_cells: int
 ) -> dict[str, float]:
     """Parse ZebraLogic output and compute puzzle accuracy, cell accuracy, and parse rate."""
-    prediction_table = extract_last_complete_json(output_text)
+    prediction = extract_last_complete_json(output_text)
+    try:
+        return _score_table(prediction, solution_table, total_cells)
+    except Exception:
+        # Preserve the original fallback only for the reference specs.
+        return {"parsed": 1.0, "puzzle_accuracy": 0.0, "cell_accuracy": 0.0}
+
+
+def _score_table(
+    prediction_table: dict | None, solution_table: dict, total_cells: int
+) -> dict[str, float]:
     if prediction_table is None:
         return {"parsed": 0.0, "puzzle_accuracy": 0.0, "cell_accuracy": 0.0}
-    try:
-        prediction_table = prediction_table.get("solution", {}) or {}
-        if not isinstance(prediction_table, dict) or not all(
-            house in prediction_table for house in solution_table
-        ):
-            return {"parsed": 0.0, "puzzle_accuracy": 0.0, "cell_accuracy": 0.0}
-        this_correct_cells = 0
-        for house in solution_table:
-            for column in solution_table[house]:
-                if (
-                    isinstance(prediction_table, dict)
-                    and house in prediction_table
-                    and isinstance(prediction_table[house], dict)
-                    and column in prediction_table[house]
+    prediction_table = prediction_table.get("solution", {}) or {}
+    if not isinstance(prediction_table, dict) or not all(
+        house in prediction_table for house in solution_table
+    ):
+        return {"parsed": 0.0, "puzzle_accuracy": 0.0, "cell_accuracy": 0.0}
+    this_correct_cells = 0
+    for house in solution_table:
+        for column in solution_table[house]:
+            if (
+                isinstance(prediction_table, dict)
+                and house in prediction_table
+                and isinstance(prediction_table[house], dict)
+                and column in prediction_table[house]
+            ):
+                truth_cell = solution_table[house][column].lower().strip()
+                predicted = prediction_table[house][column]
+                if predicted is None or (
+                    isinstance(predicted, (str, list)) and len(predicted) == 0
                 ):
-                    truth_cell = solution_table[house][column].lower().strip()
-                    predicted = prediction_table[house][column]
-                    if predicted is None or (
-                        isinstance(predicted, (str, list)) and len(predicted) == 0
-                    ):
+                    continue
+                # unwrap nested dicts before checking list or str
+                while isinstance(predicted, dict):
+                    if not predicted:
+                        break
+                    predicted = list(predicted.values())[0]
+                if isinstance(predicted, list):
+                    if not predicted or not isinstance(predicted[0], str):
                         continue
-                    # unwrap nested dicts before checking list or str
-                    while isinstance(predicted, dict):
-                        if not predicted:
-                            break
-                        predicted = list(predicted.values())[0]
-                    if isinstance(predicted, list):
-                        if not predicted or not isinstance(predicted[0], str):
-                            continue
-                        predicted_cell = predicted[0].lower().strip()
-                    elif isinstance(predicted, str):
-                        predicted_cell = predicted.lower().strip()
-                    else:
-                        continue
-                    if truth_cell == predicted_cell:
-                        this_correct_cells += 1
-        return {
-            "parsed": 1.0,
-            "puzzle_accuracy": 1.0 if this_correct_cells == total_cells else 0.0,
-            "cell_accuracy": this_correct_cells / total_cells,
-        }
-    except Exception:
-        return {"parsed": 1.0, "puzzle_accuracy": 0.0, "cell_accuracy": 0.0}
+                    predicted_cell = predicted[0].lower().strip()
+                elif isinstance(predicted, str):
+                    predicted_cell = predicted.lower().strip()
+                else:
+                    continue
+                if truth_cell == predicted_cell:
+                    this_correct_cells += 1
+    return {
+        "parsed": 1.0,
+        "puzzle_accuracy": 1.0 if this_correct_cells == total_cells else 0.0,
+        "cell_accuracy": this_correct_cells / total_cells,
+    }
 
 
 def _get_zebralogic_scores(instance: Instance, output: LMOutput) -> dict[str, float]:
@@ -168,6 +205,57 @@ def _get_zebralogic_scores(instance: Instance, output: LMOutput) -> dict[str, fl
 # ---------------------------------------------------------------------------
 # Scorers
 # ---------------------------------------------------------------------------
+
+
+def _v3_reference(instance: Instance) -> tuple[dict, int]:
+    """Validate the reference before attributing any failure to the model."""
+    solution = instance.metadata.get("solution_table")
+    total = instance.metadata.get("total_cells")
+    if not isinstance(solution, dict) or not solution:
+        raise ScoringIncompleteError("Missing ZebraLogic reference table")
+
+    # JSON object keys are always strings. Coercing a reference key in the
+    # prompt but not in the table would penalize an exact copy of the answer.
+    cells = 0
+    for house, row in solution.items():
+        if not isinstance(house, str) or not isinstance(row, dict) or not row:
+            raise ScoringIncompleteError("Invalid ZebraLogic reference row")
+        for column, value in row.items():
+            if not isinstance(column, str) or not isinstance(value, str) or not value.strip():
+                raise ScoringIncompleteError("Invalid ZebraLogic reference column or value")
+        cells += len(row)
+    if type(total) is not int or total != cells:
+        raise ScoringIncompleteError("Invalid ZebraLogic reference cell count")
+    return solution, total
+
+
+@dataclass(frozen=True, slots=True)
+class _V3Scorer(Scorer):
+    """Compute all three metrics together, without reusing a legacy parser result."""
+
+    def score(self, instance: Instance, output: LMOutput) -> float:
+        key = "_zebralogic_scores_v3"
+        if key not in output.metadata:
+            solution, total = _v3_reference(instance)
+            output.metadata[key] = _score_table(
+                _extract_last_complete_json_v3(output.text), solution, total
+            )
+        return output.metadata[key][self.name]
+
+
+@dataclass(frozen=True, slots=True)
+class PuzzleV3Scorer(_V3Scorer):
+    name: str = "puzzle_accuracy"
+
+
+@dataclass(frozen=True, slots=True)
+class CellV3Scorer(_V3Scorer):
+    name: str = "cell_accuracy"
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedV3Scorer(_V3Scorer):
+    name: str = "parsed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -351,6 +439,17 @@ _CHAT_OVERRIDES: dict[str, Any] = {
     "formatter": ChatFormatter(),
     "sampling_params": SamplingParams(max_tokens=None, temperature=0.6, top_p=0.95),
 }
+_V2_OVERRIDES = dict(
+    **_CHAT_OVERRIDES,
+    strip_thinking=True,
+    strip_unclosed_thinking=True,
+    thinking_prefilled="auto",
+)
+_V3_METRICS = (
+    PuzzleAccuracyMetric(scorer=PuzzleV3Scorer),
+    CellAccuracyMetric(scorer=CellV3Scorer),
+    ParsedMetric(scorer=ParsedV3Scorer),
+)
 for _task_name in ("zebralogic", "zebralogic_easy", "zebralogic_hard"):
     register_variant(_task_name, "chat", **_CHAT_OVERRIDES)
     # Stack on ``chat`` (``zebralogic:chat:v2``). The solution is parsed only from the
@@ -359,11 +458,13 @@ for _task_name in ("zebralogic", "zebralogic_easy", "zebralogic_hard"):
     # keeps it from ever completing the final JSON, and a JSON draft inside an
     # unfinished trace counts as a parsed solution. The variant carries the chat
     # settings itself, so it never applies to the completion task.
+    register_variant(_task_name, "v2", **_V2_OVERRIDES)
+    # zebralogic:chat:v3 keeps v2's trace handling. The scorer classes identify
+    # the new object-boundary rule in the stored config and task hash.
     register_variant(
         _task_name,
-        "v2",
-        **_CHAT_OVERRIDES,
-        strip_thinking=True,
-        strip_unclosed_thinking=True,
-        thinking_prefilled="auto",
+        "v3",
+        **_V2_OVERRIDES,
+        metrics=_V3_METRICS,
+        primary_metric=_V3_METRICS[0],
     )
