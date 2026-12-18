@@ -36,7 +36,7 @@ from olmo_eval.evals.tasks.common import register
 from olmo_eval.evals.vision.scoring.common import response_text
 from olmo_eval.evals.vision.scoring.count_parsing import (
     _COORD_TOKEN_RE,
-    extract_image_points,
+    _extract_points_v1,
 )
 from olmo_eval.evals.vision.tasks.base import VisionTask
 from olmo_eval.evals.vision.tasks.pointing import StylePrefixMixin
@@ -47,18 +47,16 @@ DEFAULT_SCREENSPOT_V2_DIRS = (
 )
 _PLATFORMS = ("mobile", "desktop", "web")
 
-# Matches <boxes coords="1 1 x1 y1 x2 y2"> across html-v2 (3-4 digit ints) and spaced_digits.
-_BOXES_TAG_RE = re.compile(r'<(?:boxes|bboxes)\b[^>]*\bcoords="([0-9\t:;, .]+)"/?>')
-_BOX_QUAD_INT_RE = re.compile(
-    r"\b([0-9]+)\s+([0-9]{3,4})\s+([0-9]{3,4})\s+([0-9]{3,4})\s+([0-9]{3,4})\b"
-)
-_BOX_QUAD_SPACED_RE = re.compile(
-    r"\b([0-9]+)\s+"
-    r"([0-9])\s+([0-9])\s+([0-9])\s+"
-    r"([0-9])\s+([0-9])\s+([0-9])\s+"
-    r"([0-9])\s+([0-9])\s+([0-9])\s+"
-    r"([0-9])\s+([0-9])\s+([0-9])\b"
-)
+# Strict whole-tag and whole-payload coordinate validation for explicit tags.
+_EXPLICIT_TAG_START_RE = re.compile(r"<(points|tracks|boxes|bboxes)(?![A-Za-z0-9_-])")
+_COORDS_ATTR_NAME_RE = re.compile(r"\bcoords\s*=")
+_COORDS_ATTR_VALUE_RE = re.compile(r'\bcoords="([^"]*)"')
+_ALLOWED_PAYLOAD_RE = re.compile(r"^[0-9\t:;, .]+$")
+_GROUP_SPLIT_RE = re.compile(r"[\t;,:]+")
+_FRAME_IDX_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
+_INT_ID_RE = re.compile(r"^[0-9]+$")
+_COORD_INT_RE = re.compile(r"^(?:[0-9]{3}|1000)$")
+_SINGLE_DIGIT_RE = re.compile(r"^[0-9]$")
 
 
 def screenspot_v2_dir() -> Path:
@@ -79,50 +77,186 @@ def screenspot_v2_dir() -> Path:
     )
 
 
+def _valid_box_center(
+    x1: float, y1: float, x2: float, y2: float, image_w: float, image_h: float
+) -> tuple[float, float] | None:
+    if not (0.0 <= x1 <= x2 <= 1000.0 and 0.0 <= y1 <= y2 <= 1000.0):
+        return None
+    cx = 0.5 * (x1 + x2) / 1000.0 * image_w
+    cy = 0.5 * (y1 + y2) / 1000.0 * image_h
+    return (cx, cy)
+
+
+def _split_strict_groups(body: str) -> list[list[str]] | None:
+    stripped = body.strip()
+    if not stripped or not _ALLOWED_PAYLOAD_RE.fullmatch(stripped):
+        return None
+    raw_groups = _GROUP_SPLIT_RE.split(stripped)
+    groups: list[list[str]] = []
+    for raw in raw_groups:
+        toks = raw.strip().split()
+        if not toks or not _FRAME_IDX_RE.fullmatch(toks[0]) or len(toks) < 2:
+            return None
+        groups.append(toks[1:])
+    return groups if groups else None
+
+
+def _parse_strict_points_payload(
+    body: str, image_w: float, image_h: float
+) -> list[tuple[float, float]] | None:
+    """Validate an entire ``<points>``/``<tracks>`` coords payload with zero unconsumed tokens."""
+    groups = _split_strict_groups(body)
+    if groups is None:
+        return None
+    pts: list[tuple[float, float]] = []
+    for rest in groups:
+        if len(rest) % 3 == 0:
+            grp_pts: list[tuple[float, float]] = []
+            ok_int = True
+            for i in range(0, len(rest), 3):
+                pid, xs, ys = rest[i], rest[i + 1], rest[i + 2]
+                if not (
+                    _INT_ID_RE.fullmatch(pid)
+                    and _COORD_INT_RE.fullmatch(xs)
+                    and _COORD_INT_RE.fullmatch(ys)
+                ):
+                    ok_int = False
+                    break
+                x, y = float(xs), float(ys)
+                if not (0.0 <= x <= 1000.0 and 0.0 <= y <= 1000.0):
+                    ok_int = False
+                    break
+                grp_pts.append((x / 1000.0 * image_w, y / 1000.0 * image_h))
+            if ok_int:
+                pts.extend(grp_pts)
+                continue
+        if len(rest) % 7 == 0:
+            grp_pts = []
+            ok_sp = True
+            for i in range(0, len(rest), 7):
+                pid = rest[i]
+                digits = rest[i + 1 : i + 7]
+                if not _INT_ID_RE.fullmatch(pid) or not all(
+                    _SINGLE_DIGIT_RE.fullmatch(d) for d in digits
+                ):
+                    ok_sp = False
+                    break
+                x = float("".join(digits[:3]))
+                y = float("".join(digits[3:6]))
+                grp_pts.append((x / 1000.0 * image_w, y / 1000.0 * image_h))
+            if ok_sp:
+                pts.extend(grp_pts)
+                continue
+        return None
+    return pts if pts else None
+
+
+def _parse_strict_boxes_payload(
+    body: str, image_w: float, image_h: float
+) -> list[tuple[float, float]] | None:
+    """Validate an entire ``<boxes>``/``<bboxes>`` coords payload with zero unconsumed tokens."""
+    groups = _split_strict_groups(body)
+    if groups is None:
+        return None
+    centers: list[tuple[float, float]] = []
+    for rest in groups:
+        if len(rest) % 5 == 0:
+            grp_c: list[tuple[float, float]] = []
+            ok_int = True
+            for i in range(0, len(rest), 5):
+                pid, x1s, y1s, x2s, y2s = rest[i : i + 5]
+                if not (
+                    _INT_ID_RE.fullmatch(pid)
+                    and _COORD_INT_RE.fullmatch(x1s)
+                    and _COORD_INT_RE.fullmatch(y1s)
+                    and _COORD_INT_RE.fullmatch(x2s)
+                    and _COORD_INT_RE.fullmatch(y2s)
+                ):
+                    ok_int = False
+                    break
+                center = _valid_box_center(
+                    float(x1s), float(y1s), float(x2s), float(y2s), image_w, image_h
+                )
+                if center is None:
+                    ok_int = False
+                    break
+                grp_c.append(center)
+            if ok_int:
+                centers.extend(grp_c)
+                continue
+        if len(rest) % 13 == 0:
+            grp_c = []
+            ok_sp = True
+            for i in range(0, len(rest), 13):
+                pid = rest[i]
+                digits = rest[i + 1 : i + 13]
+                if not _INT_ID_RE.fullmatch(pid) or not all(
+                    _SINGLE_DIGIT_RE.fullmatch(d) for d in digits
+                ):
+                    ok_sp = False
+                    break
+                x1 = float("".join(digits[0:3]))
+                y1 = float("".join(digits[3:6]))
+                x2 = float("".join(digits[6:9]))
+                y2 = float("".join(digits[9:12]))
+                center = _valid_box_center(x1, y1, x2, y2, image_w, image_h)
+                if center is None:
+                    ok_sp = False
+                    break
+                grp_c.append(center)
+            if ok_sp:
+                centers.extend(grp_c)
+                continue
+        return None
+    return centers if centers else None
+
+
 def extract_click_point(text: str, image_w: float, image_h: float) -> tuple[float, float] | None:
     """Extract the first predicted click point ``(x, y)`` in image pixel coordinates.
 
-    Checks ``<boxes>`` / ``<bboxes>`` tags (returning the predicted box center) before
-    legacy bare-number point fallbacks so ``<boxes coords="1 1 x1 y1 x2 y2">`` is never
-    mis-parsed as the top-left corner ``(x1, y1)``. Supports ``html-v2``, ``spaced_digits``,
-    and ``coord_tokens`` for both ``<points>`` and ``<boxes>``.
+    Scans all explicit ``<points>``/``<tracks>`` and ``<boxes>``/``<bboxes>`` openers in text
+    order, requiring every opener to be complete with exactly one valid ``coords="..."`` payload
+    (rejecting truncated/overlong digits, trailing tokens, reversed box corners, out-of-range
+    coordinates, incomplete openers, duplicate ``coords`` attributes, or legacy fallback when
+    any explicit opener is present). Saves only the first predicted point or box center while
+    continuing to validate all subsequent explicit tags, and reserves legacy parsing strictly
+    for answers with no explicit openers. Supports ``html-v2``, ``spaced_digits``, and
+    ``coord_tokens`` for both ``<points>`` and ``<boxes>``.
     """
     norm_text = _COORD_TOKEN_RE.sub(r"\1", text) if "<|coord_" in text else text
 
-    # 1. Explicit <points> tag (unified format)
-    if "<points" in norm_text or "<tracks" in norm_text:
-        pts = extract_image_points(text, image_w, image_h)
-        if pts:
-            return pts[0]
+    first_point: tuple[float, float] | None = None
+    found_explicit = False
+    for m in _EXPLICIT_TAG_START_RE.finditer(norm_text):
+        found_explicit = True
+        gt_idx = norm_text.find(">", m.end())
+        if gt_idx == -1:
+            return None
+        attrs = norm_text[m.end() : gt_idx]
+        if not attrs or not attrs[0].isspace() or "<" in attrs:
+            return None
+        if len(_COORDS_ATTR_NAME_RE.findall(attrs)) != 1:
+            return None
+        coord_matches = _COORDS_ATTR_VALUE_RE.findall(attrs)
+        if len(coord_matches) != 1:
+            return None
+        parser = (
+            _parse_strict_points_payload
+            if m.group(1) in ("points", "tracks")
+            else _parse_strict_boxes_payload
+        )
+        parsed = parser(coord_matches[0], image_w, image_h)
+        if not parsed:
+            return None
+        if first_point is None:
+            first_point = parsed[0]
 
-    # 2. Explicit <boxes> / <bboxes> tag -> center point ((x1+x2)/2, (y1+y2)/2)
-    for m in _BOXES_TAG_RE.finditer(norm_text):
-        body = m.group(1)
-        parts = body.strip().split(None, 1)
-        payload = parts[1] if len(parts) == 2 else body
-        qm = _BOX_QUAD_INT_RE.search(payload)
-        if qm:
-            x1, y1, x2, y2 = (float(qm.group(i)) for i in range(2, 6))
-            cx = 0.5 * (x1 + x2) / 1000.0 * image_w
-            cy = 0.5 * (y1 + y2) / 1000.0 * image_h
-            if 0.0 <= cx <= image_w and 0.0 <= cy <= image_h:
-                return (cx, cy)
-        sm = _BOX_QUAD_SPACED_RE.search(payload)
-        if sm:
-            x1 = float("".join(sm.group(2, 3, 4)))
-            y1 = float("".join(sm.group(5, 6, 7)))
-            x2 = float("".join(sm.group(8, 9, 10)))
-            y2 = float("".join(sm.group(11, 12, 13)))
-            cx = 0.5 * (x1 + x2) / 1000.0 * image_w
-            cy = 0.5 * (y1 + y2) / 1000.0 * image_h
-            if 0.0 <= cx <= image_w and 0.0 <= cy <= image_h:
-                return (cx, cy)
+    if found_explicit:
+        return first_point
 
-    # 3. Legacy / bare-coordinate fallback
-    pts = extract_image_points(text, image_w, image_h)
-    if pts:
-        return pts[0]
-    return None
+    # Legacy / bare-coordinate fallback ONLY when there are no explicit openers
+    pts = _extract_points_v1(norm_text, image_w, image_h)
+    return pts[0] if pts else None
 
 
 @dataclass(frozen=True, slots=True)
