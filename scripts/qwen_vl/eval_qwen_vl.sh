@@ -10,7 +10,7 @@
 # THINKING (unset = the chat template's default: on for Qwen3.5 >= 9B and the 3.6/3.8 models,
 # off for the small ones; true|false to force), DTYPE (bfloat16), OLMO_CORE_SHA (default: the
 # head of OLMo-core #1007, cached and batched Qwen VL decoding on top of #1003/#1004),
-# MINRT (0: preemptible filler), WORKSPACE, CLUSTER, PRIORITY, BUDGET,
+# IMAGE_TOKENS (Gemma 4 visual token budget, e.g. 1120 for OCR), MINRT (0: preemptible filler), WORKSPACE, CLUSTER, PRIORITY, BUDGET,
 # TIMEOUT, GROUP, TAG, DRY_RUN=1. This checkout must be pushed and clean: the job runs its HEAD.
 # Captions are judged afterwards with gpt-4o-2024-08-06 from the saved predictions (the stage-1
 # rejudge step); the in-job judge score is not the reported one.
@@ -40,6 +40,7 @@ for t in $TASKS; do
 done
 PROV=(-o "provider.kwargs.dtype=${DTYPE:-bfloat16}" -o "provider.kwargs.batch_size=${BATCH:-32}")
 [[ -n ${THINKING:-} ]] && PROV+=(-o "provider.kwargs.thinking=$THINKING")
+[[ -n ${IMAGE_TOKENS:-} ]] && PROV+=(-o "provider.kwargs.image_tokens=$IMAGE_TOKENS")
 # MINRT=0 runs as unallocated filler (no minimum runtime, preemptible), e.g. in a workspace with
 # no allocation; MINRT=<duration> sets a minimum runtime.
 PREEMPT=(--no-preemptible)
