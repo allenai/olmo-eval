@@ -680,6 +680,57 @@ def prepare_kv_caches(
             kda.init_recurrent_cache(batch_size, leftpad=leftpad if has_leftpad else None)
 
 
+def _select_rows(tensor: Any, keep_idx: torch.Tensor) -> Any:
+    idx = keep_idx if tensor.device == keep_idx.device else keep_idx.to(tensor.device)
+    return tensor.index_select(0, idx)
+
+
+def compact_kv_caches(model: Any, keep_idx: torch.Tensor) -> None:
+    """Retain only ``keep_idx`` batch rows in every LM block's KV cache and KDA state.
+
+    Used during cached batched decode once enough rows have finished so trailing
+    long-decoding rows do not keep paying for finished rows' MoE experts, KDA recurrent
+    states, or attention KV reads. Supports both the restated ``_decode`` cache and
+    OLMo-core's native ``recurrent_cache`` (:class:`KDARecurrentCache`).
+    """
+    new_bs = int(keep_idx.numel())
+    for attention in _lm_attention_modules(model):
+        manager = attention.kv_cache_manager
+        if manager is None:
+            continue
+        k = _select_rows(manager.k_cache, keep_idx)
+        v = _select_rows(manager.v_cache, keep_idx)
+        leftpad = _select_rows(manager.cache_leftpad, keep_idx)
+        manager.register_buffer("k_cache", k, persistent=False)
+        manager.register_buffer("v_cache", v, persistent=False)
+        manager.register_buffer("cache_leftpad", leftpad, persistent=False)
+        manager._batch_size = new_bs
+        manager.kv_cache_shape = tuple(k.shape)
+        manager._has_leftpad = bool((leftpad > 0).any())
+    for kda in _lm_kda_modules(model):
+        decode = getattr(kda, "_decode", None)
+        if decode is not None:
+            if decode.leftpad is not None:
+                decode.leftpad = _select_rows(decode.leftpad, keep_idx)
+            if decode.state is not None:
+                decode.state = _select_rows(decode.state, keep_idx)
+            if decode.conv is not None:
+                decode.conv = [
+                    None if c is None else _select_rows(c, keep_idx) for c in decode.conv
+                ]
+        rc = getattr(kda, "recurrent_cache", None)
+        if rc is not None:
+            rc.batch_size = new_bs
+            if rc.leftpad is not None:
+                rc.leftpad = _select_rows(rc.leftpad, keep_idx)
+            if rc.state is not None:
+                rc.state = _select_rows(rc.state, keep_idx)
+            for attr in ("q_conv_state", "k_conv_state", "v_conv_state"):
+                tensor = getattr(rc, attr, None)
+                if tensor is not None:
+                    setattr(rc, attr, _select_rows(tensor, keep_idx))
+
+
 def free_kv_caches(model: Any) -> None:
     """Drop every LM block's decode state so subsequent forwards run uncached."""
     for attention in _lm_attention_modules(model):

@@ -2100,3 +2100,198 @@ class TestCachedDecodeState:
         assert cache.kda_state_decoding_error(kda) < 1e-3
         # A prefill shorter than the convolution's history, and steps across a kernel chunk.
         assert cache.kda_state_decoding_error(kda, length=70, pad=67, steps=2) < 1e-3
+
+    def test_compact_kv_caches_drops_finished_rows_identically(self) -> None:
+        from types import SimpleNamespace
+
+        torch = self.torch
+        from olmo_core.nn.attention.kv_cache import KVCacheManager
+
+        from olmo_eval.inference.providers.olmo_core_vlm import cache
+
+        # Verify compact_kv_caches slices softmax KVCacheManager, restated KDA _decode,
+        # and OLMo-core native KDARecurrentCache.
+        mgr = KVCacheManager(
+            batch_size=6, max_seq_len=16, num_kv_heads=2, head_dim=4, device=torch.device("cpu")
+        )
+        torch.manual_seed(7)
+        k_orig = torch.randn_like(mgr.k_cache)
+        v_orig = torch.randn_like(mgr.v_cache)
+        lp_orig = torch.tensor([0, 3, 1, 0, 2, 0], dtype=torch.int32)
+        mgr.k_cache.copy_(k_orig)
+        mgr.v_cache.copy_(v_orig)
+        mgr.cache_leftpad.copy_(lp_orig)
+        mgr._has_leftpad = True
+
+        class _FakeAttn:
+            kv_cache_manager = mgr
+
+        class KimiDeltaAttention:
+            def __init__(self, *, native: bool) -> None:
+                if native:
+                    self.recurrent_cache = SimpleNamespace(
+                        batch_size=6,
+                        leftpad=lp_orig.clone(),
+                        state=torch.randn(6, 2, 4, 8),
+                        q_conv_state=torch.randn(6, 3, 8),
+                        k_conv_state=torch.randn(6, 3, 8),
+                        v_conv_state=torch.randn(6, 3, 16),
+                    )
+                else:
+                    self._decode = SimpleNamespace(
+                        leftpad=lp_orig.clone(),
+                        state=torch.randn(6, 2, 4, 8),
+                        conv=[torch.randn(6, 3, 8), None, torch.randn(6, 3, 16)],
+                    )
+
+        kda_restated = KimiDeltaAttention(native=False)
+        state_orig = kda_restated._decode.state.clone()
+        conv0_orig = kda_restated._decode.conv[0].clone()
+        conv2_orig = kda_restated._decode.conv[2].clone()
+
+        kda_native = KimiDeltaAttention(native=True)
+        n_state_orig = kda_native.recurrent_cache.state.clone()
+        n_q_orig = kda_native.recurrent_cache.q_conv_state.clone()
+        n_k_orig = kda_native.recurrent_cache.k_conv_state.clone()
+        n_v_orig = kda_native.recurrent_cache.v_conv_state.clone()
+
+        fake_model = SimpleNamespace(
+            lm=SimpleNamespace(
+                blocks={
+                    "0": SimpleNamespace(attention=_FakeAttn()),
+                    "1": SimpleNamespace(attention=kda_restated),
+                    "2": SimpleNamespace(attention=kda_native),
+                }
+            )
+        )
+        keep = torch.tensor([0, 3, 5], dtype=torch.long)
+        cache.compact_kv_caches(fake_model, keep)
+        assert mgr._batch_size == 3
+        assert mgr.kv_cache_shape == (3, 16, 2, 4)
+        assert mgr._has_leftpad is False  # rows 0, 3, 5 all had leftpad=0
+        assert torch.equal(mgr.k_cache, k_orig[keep])
+        assert torch.equal(mgr.v_cache, v_orig[keep])
+        assert torch.equal(mgr.cache_leftpad, lp_orig[keep])
+        assert torch.equal(kda_restated._decode.state, state_orig[keep])
+        assert torch.equal(kda_restated._decode.conv[0], conv0_orig[keep])
+        assert kda_restated._decode.conv[1] is None
+        assert torch.equal(kda_restated._decode.conv[2], conv2_orig[keep])
+        assert kda_native.recurrent_cache.batch_size == 3
+        assert torch.equal(kda_native.recurrent_cache.leftpad, lp_orig[keep])
+        assert torch.equal(kda_native.recurrent_cache.state, n_state_orig[keep])
+        assert torch.equal(kda_native.recurrent_cache.q_conv_state, n_q_orig[keep])
+        assert torch.equal(kda_native.recurrent_cache.k_conv_state, n_k_orig[keep])
+        assert torch.equal(kda_native.recurrent_cache.v_conv_state, n_v_orig[keep])
+
+    def test_decode_batch_cached_compaction_matches_single_rows(self) -> None:
+        from types import SimpleNamespace
+
+        torch = self.torch
+        from olmo_eval.common.types import SamplingParams
+        from olmo_eval.inference.providers.olmo_core_vlm.provider import (
+            OlmoCoreVLMProvider,
+            _PreparedBatch,
+        )
+
+        # Deterministic per-row counter LM whose next token depends on the row's own
+        # position_ids and native KDA recurrent_cache (so any misaligned compaction breaks).
+        eos_id = 99
+        row_stop_at = [1, 2, 1, 6, 2, 8]
+        seen_batch_sizes: list[int] = []
+
+        class KimiDeltaAttention:
+            recurrent_cache = None
+
+            def init_recurrent_cache(self, batch_size: int, leftpad=None):
+                self.recurrent_cache = SimpleNamespace(
+                    batch_size=batch_size,
+                    leftpad=leftpad,
+                    state=None,
+                    q_conv_state=None,
+                    k_conv_state=None,
+                    v_conv_state=None,
+                )
+                return self.recurrent_cache
+
+            def free_recurrent_cache(self):
+                self.recurrent_cache = None
+
+        kda_mod = KimiDeltaAttention()
+
+        class _ToyLM:
+            blocks = {"0": SimpleNamespace(attention=kda_mod)}
+
+            def __call__(self, ids, *, input_embeddings, position_ids, **kwargs):
+                bs, _ = ids.shape
+                rc = kda_mod.recurrent_cache
+                assert rc is not None and rc.batch_size == bs
+                seen_batch_sizes.append(bs)
+                if rc.state is None:
+                    lp = (
+                        rc.leftpad
+                        if rc.leftpad is not None
+                        else torch.zeros(bs, dtype=torch.int32)
+                    )
+                    tags = torch.tensor(
+                        [int(ids[r, int(lp[r])].item()) for r in range(bs)],
+                        dtype=torch.long,
+                    )
+                    rc.state = tags[:, None]
+                    rc.q_conv_state = tags[:, None].clone()
+                    rc.k_conv_state = tags[:, None].clone()
+                    rc.v_conv_state = tags[:, None].clone()
+                else:
+                    rc.state = rc.state + 1
+                logits = torch.full((bs, 1, 100), -10.0)
+                for r in range(bs):
+                    step_val = int(rc.state[r, 0].item())
+                    orig_row = step_val // 20
+                    prog = step_val % 20
+                    pos = int(position_ids[r, -1].item())
+                    if prog >= row_stop_at[orig_row]:
+                        logits[r, 0, eos_id] = 10.0
+                    else:
+                        tok = (orig_row * 10 + prog + pos) % 90
+                        logits[r, 0, tok] = 10.0
+                return logits
+
+        prov = object.__new__(OlmoCoreVLMProvider)
+        prov.device = torch.device("cpu")
+        prov.model = SimpleNamespace(lm=_ToyLM())
+        prov.stop_token_ids = frozenset({eos_id})
+        prov._first_extra_token_id = 100
+        prov.per_image_layout = False
+        prov._embed = lambda t: t.float().unsqueeze(-1)
+
+        leftpad = torch.tensor([2, 0, 1, 0, 3, 1], dtype=torch.int32)
+        ids = torch.zeros((6, 5), dtype=torch.long)
+        for r in range(6):
+            ids[r, int(leftpad[r]) :] = r * 20
+        pos_ids = (torch.arange(5)[None, :] - leftpad[:, None].long()).clamp_min(0)
+        batch = _PreparedBatch(
+            ids=ids,
+            embeddings=ids.float().unsqueeze(-1),
+            or_mask=None,
+            image_span_ids=None,
+            position_ids=pos_ids,
+            leftpad=leftpad,
+            budgets=[12] * 6,
+        )
+        params = SamplingParams(max_tokens=12, do_sample=False, temperature=0.0)
+        got = prov._decode_batch_cached(batch, params)
+        assert min(seen_batch_sizes) < 6
+        assert any(bs <= 2 for bs in seen_batch_sizes)
+        for r in range(6):
+            lp = int(leftpad[r])
+            single_ids = ids[r : r + 1, lp:]
+            single_batch = _PreparedBatch(
+                ids=single_ids,
+                embeddings=single_ids.float().unsqueeze(-1),
+                or_mask=None,
+                image_span_ids=None,
+                position_ids=torch.arange(single_ids.shape[1])[None, :],
+                leftpad=torch.zeros(1, dtype=torch.int32),
+                budgets=[12],
+            )
+            expected = prov._decode_batch_cached(single_batch, params)[0]
+            assert got[r] == expected, f"row {r}: {got[r]} != {expected}"

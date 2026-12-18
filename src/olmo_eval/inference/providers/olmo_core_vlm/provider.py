@@ -992,6 +992,9 @@ class OlmoCoreVLMProvider(InferenceProvider):
         # Explicit-position RoPE cannot size its sin/cos tables from a decode
         # step's seq_len of 1, so pass tables covering every decode position.
         pos_sin, pos_cos = cache.rope_buffers(self.model, seq_len + max_budget)
+        t_start = time.perf_counter()
+        steps = 0
+        compactions = 0
         try:
             prefill_kwargs: dict[str, Any] = {}
             if batch.image_span_ids is not None and self._lm_accepts_image_span_ids():
@@ -1007,20 +1010,40 @@ class OlmoCoreVLMProvider(InferenceProvider):
                 **prefill_kwargs,
             )
             logits = logits[:, -1, :].float()
+            active_orig = list(range(num_rows))
+            cur_leftpad = batch.leftpad
             for step in range(max_budget):
+                steps = step + 1
                 next_ids = self._select_tokens(logits, params)
-                for row, next_id in enumerate(next_ids):
-                    if finished[row]:
+                for slot, next_id in enumerate(next_ids):
+                    orig = active_orig[slot]
+                    if finished[orig]:
                         continue
-                    generated[row].append(next_id)
-                    if next_id in self.stop_token_ids or len(generated[row]) >= batch.budgets[row]:
-                        finished[row] = True
+                    generated[orig].append(next_id)
+                    if (
+                        next_id in self.stop_token_ids
+                        or len(generated[orig]) >= batch.budgets[orig]
+                    ):
+                        finished[orig] = True
                 if all(finished) or step == max_budget - 1:
                     break
+                # Drop finished rows from KV/KDA caches once enough have stopped so trailing
+                # runaway rows stop activating finished rows' MoE experts and cache reads.
+                keep_slots = [slot for slot, orig in enumerate(active_orig) if not finished[orig]]
+                if len(keep_slots) < len(active_orig) and (
+                    len(keep_slots) <= len(active_orig) // 2
+                    or (len(active_orig) >= 16 and len(keep_slots) <= (len(active_orig) * 3) // 4)
+                ):
+                    keep_idx = torch.tensor(keep_slots, dtype=torch.long, device=self.device)
+                    cache.compact_kv_caches(self.model, keep_idx)
+                    cur_leftpad = cur_leftpad.index_select(0, keep_idx)
+                    active_orig = [active_orig[slot] for slot in keep_slots]
+                    next_ids = [next_ids[slot] for slot in keep_slots]
+                    compactions += 1
                 next_tensor = torch.tensor(
                     next_ids, dtype=torch.long, device=self.device
                 ).unsqueeze(1)
-                step_positions = ((seq_len + step) - batch.leftpad.to(torch.long)).unsqueeze(1)
+                step_positions = ((seq_len + step) - cur_leftpad.to(torch.long)).unsqueeze(1)
                 logits = self.model.lm(
                     next_tensor,
                     input_embeddings=self._embed(next_tensor),
@@ -1032,6 +1055,19 @@ class OlmoCoreVLMProvider(InferenceProvider):
                 logits = logits[:, -1, :].float()
         finally:
             cache.free_kv_caches(self.model)
+        elapsed = time.perf_counter() - t_start
+        logger.info(
+            "Cached decode: %d rows, prompt_max=%d, %d gen_toks in %d steps (%d compactions), "
+            "%.1fs (%.3fs/step, %.2fs/row)",
+            num_rows,
+            seq_len,
+            sum(len(r) for r in generated),
+            steps,
+            compactions,
+            elapsed,
+            elapsed / max(steps, 1),
+            elapsed / max(num_rows, 1),
+        )
         return generated
 
     def _decode_loop_uncached(
