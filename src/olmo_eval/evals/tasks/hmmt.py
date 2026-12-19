@@ -61,7 +61,7 @@ _DELIMITERS = re.compile(
 _CLOSERS = {"{": "}", "(": ")", "[": "]"}
 _BOX_TOKENS = re.compile(r"(?P<box>\\(?:boxed|fbox)\s*\{)|\\[{}]|[{}]")
 _BOX_SEPARATOR = re.compile(
-    rf"(?:[\s$,;]|\\(?:[\[\](),;!]|quad\b|qquad\b)|{_ANSWER_JOIN})*",
+    rf"(?:[\s$,;]|\\(?:[\[\](),;!: ]|quad\b|qquad\b)|{_ANSWER_JOIN})*",
     re.IGNORECASE,
 )
 

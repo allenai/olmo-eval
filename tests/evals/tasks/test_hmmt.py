@@ -226,6 +226,8 @@ async def test_hmmt_v2_scores_and_saves_only_the_final_box_group():
             text=f"{a}, {b}", metadata={PROMPT_OPENS_THINK_KEY: True, THINK_CLOSED_KEY: False}
         ),
         LMOutput(text=f"<think>{a}, {b}</think>\n{a}"),
+        LMOutput(text=rf"{a},\ {b}"),
+        LMOutput(text=rf"{_box('99')},\:{a}, {b}"),
     ]
     response = Response(instance, task.format_request(instance), outputs)
     pool = ProcessPoolManager({"cpu": ProcessScoringPoolConfig(workers=1)})
@@ -242,9 +244,11 @@ async def test_hmmt_v2_scores_and_saves_only_the_final_box_group():
         [],
         [],
         [_ROOT_A],
+        [_ROOT_A, _ROOT_B],
+        ["99", _ROOT_A, _ROOT_B],
     ]
     scorer = task.config.metrics[0].scorer().name
-    assert [output.metadata[f"score:{scorer}"] for output in outputs] == [1, 0, 0, 0, 0, 0]
+    assert [output.metadata[f"score:{scorer}"] for output in outputs] == [1, 0, 0, 0, 0, 0, 1, 0]
 
 
 @pytest.mark.parametrize(
