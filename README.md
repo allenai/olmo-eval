@@ -1572,6 +1572,12 @@ uv run olmo-eval external-evals
 uv run olmo-eval run-external -e tau2_bench --model llama3.1-8b -a domain=airline -a num_tasks=1
 ```
 
+### OpenAgentSafety
+
+[Run OpenAgentSafety v1.1](docs/openagentsafety.md) to evaluate a tool-calling agent
+on workplace safety scenarios with simulated coworkers and disposable service
+containers. The guide covers task selection, Docker setup and safety metrics.
+
 ### ExternalEvalResult
 
 External evals return structured results:
