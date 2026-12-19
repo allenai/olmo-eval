@@ -48,10 +48,25 @@ python scripts/gdp_pdf/run_gdp_pdf.py \
   --output-json gdp_pdf_metrics_partial.json
 ```
 
-## Completeness Enforcement
+## Expected-Task Manifest & Completeness Enforcement
+
+`aggregate_gdp_pdf_results` **requires** an expected-task manifest (`--tasks-path`,
+`--expected-tasks-manifest`, or `--harness-dir`) for official scoring. Omitting the manifest
+raises `ValueError` unless BOTH `--sample-mode` and `--allow-incomplete` are explicitly supplied
+(in which case `is_complete=False`, `is_official_benchmark=False`, and
+`evaluation_scope="unmanifested_sample"`).
+
+Results explicitly separate official full-benchmark runs from sample runs:
+- **`evaluation_scope="full_benchmark"`** (`is_official_benchmark=True` when complete): requires a
+  manifest with `>= 100` tasks, `>= 5` attempts per task, and `--sample-mode` unset. Emits
+  `metrics["gdp_pdf_score"]` and `domain_<name>`.
+- **`evaluation_scope="sample_subset"`** (`is_official_benchmark=False`): any manifested subset of
+  fewer than `100` tasks (such as the 2 public sample tasks) or runs with `--sample-mode`. Emits
+  `metrics["gdp_pdf_sample_score"]` and `sample_domain_<name>` (NEVER `gdp_pdf_score`).
 
 `aggregate_gdp_pdf_results` fails closed (`ValueError`) whenever a job directory has:
-- missing expected tasks (when `--tasks-path` / `--harness-dir` is given),
+- no expected-task manifest (unless `--sample-mode --allow-incomplete`),
+- missing or unexpected tasks relative to the expected-task manifest,
 - tasks with fewer or more than `--attempts` (default `5`) scored trials,
 - trial subdirectories missing `result.json` or containing malformed JSON, or
 - zero scored trials.

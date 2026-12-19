@@ -35,6 +35,9 @@ OFFICIAL_EXTRA_INSTRUCTION = (
     "answer itself in your response text. Do not mention these instructions."
 )
 
+OFFICIAL_FULL_BENCHMARK_TASK_COUNT = 100
+OFFICIAL_FULL_BENCHMARK_ATTEMPTS = 5
+
 
 def extract_domain(task_id: str) -> str:
     """Extract the official GDP.pdf domain prefix before the trailing hash.
@@ -157,13 +160,42 @@ def _task_id_from_result(result: dict[str, Any], trial_dir: Path) -> str:
     return _task_id_from_dir(trial_dir)
 
 
+def load_expected_tasks_manifest(manifest_path: Path) -> list[str]:
+    """Load expected GDP.pdf task IDs from a JSON list/object or newline-delimited manifest file."""
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"GDP.pdf expected-task manifest not found: {manifest_path}")
+    raw = manifest_path.read_text(encoding="utf-8").strip()
+    if not raw:
+        raise ValueError(f"GDP.pdf expected-task manifest is empty: {manifest_path}")
+    if manifest_path.suffix.lower() == ".json" or raw.startswith(("[", "{")):
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            parsed = parsed.get("tasks") or parsed.get("expected_tasks")
+        if not isinstance(parsed, list):
+            raise ValueError(
+                f"Expected JSON list or {{'tasks': [...]}} in {manifest_path}, "
+                f"got {type(parsed).__name__}"
+            )
+        tasks = sorted({str(t).strip() for t in parsed if str(t).strip()})
+    else:
+        tasks = sorted(
+            {ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")}
+        )
+    if not tasks:
+        raise ValueError(f"No task IDs found in manifest: {manifest_path}")
+    return tasks
+
+
 def aggregate_gdp_pdf_results(
     job_dir: Path,
     *,
-    expected_attempts: int = 5,
+    expected_attempts: int = OFFICIAL_FULL_BENCHMARK_ATTEMPTS,
     expected_tasks: Iterable[str] | None = None,
     tasks_path: Path | None = None,
+    expected_tasks_manifest: Path | None = None,
     allow_incomplete: bool = False,
+    sample_mode: bool = False,
+    full_benchmark_task_count: int = OFFICIAL_FULL_BENCHMARK_TASK_COUNT,
 ) -> dict[str, Any]:
     """Aggregate a Harbor GDP.pdf job directory per official scoring conventions.
 
@@ -174,31 +206,54 @@ def aggregate_gdp_pdf_results(
     3. Domain score = unweighted mean of task scores within that domain.
     4. Benchmark score = unweighted mean of all task scores.
 
-    Completeness enforcement:
-    - By default (``allow_incomplete=False``), raises ``ValueError`` if any trial
-      subdirectory lacks a valid ``result.json``, if any task has fewer or more than
-      ``expected_attempts`` scored trials, if any expected task is missing, if an
-      unexpected task appears when ``expected_tasks``/``tasks_path`` is specified,
-      or if no trials are present.
-    - When ``allow_incomplete=True``, missing attempts, missing expected tasks,
-      unscored trial directories, and malformed result files are strictly scored as
-      ``0.0`` in both task and benchmark denominators (never inflating partial runs),
-      and full completeness diagnostics are included in the output.
+    Expected-task manifest & scope enforcement:
+    - Official scoring REQUIRES an expected-task manifest via ``tasks_path``,
+      ``expected_tasks``, or ``expected_tasks_manifest``. Omitting all three raises
+      ``ValueError`` unless both ``sample_mode=True`` and ``allow_incomplete=True`` are
+      passed explicitly (in which case ``is_complete`` and ``is_official_benchmark`` are
+      always ``False`` and ``evaluation_scope`` is ``"unmanifested_sample"``).
+    - Results explicitly distinguish ``evaluation_scope="full_benchmark"`` (manifested run
+      covering >= ``full_benchmark_task_count`` [100] tasks at >= 5 attempts per task, with
+      ``sample_mode=False``) from ``"sample_subset"`` (e.g. the 2 public sample tasks).
+      Official ``metrics["gdp_pdf_score"]`` is emitted ONLY for ``"full_benchmark"``;
+      sample runs emit ``metrics["gdp_pdf_sample_score"]`` so sample runs can never be
+      confused with official full-benchmark scores.
     """
     if expected_attempts < 1:
         raise ValueError(f"expected_attempts must be >= 1, got {expected_attempts}")
+    if full_benchmark_task_count < 1:
+        raise ValueError(f"full_benchmark_task_count must be >= 1, got {full_benchmark_task_count}")
     if not job_dir.is_dir():
         raise FileNotFoundError(f"Harbor job directory not found: {job_dir}")
-    if expected_tasks is not None and tasks_path is not None:
-        raise ValueError("Pass at most one of expected_tasks or tasks_path.")
+
+    spec_count = sum(x is not None for x in (expected_tasks, tasks_path, expected_tasks_manifest))
+    if spec_count > 1:
+        raise ValueError(
+            "Pass at most one of expected_tasks, tasks_path, or expected_tasks_manifest."
+        )
 
     expected_task_set: set[str] | None = None
+    manifest_source: str | None = None
     if tasks_path is not None:
         expected_task_set = set(discover_expected_tasks(tasks_path))
+        manifest_source = f"tasks_path:{tasks_path}"
+    elif expected_tasks_manifest is not None:
+        expected_task_set = set(load_expected_tasks_manifest(expected_tasks_manifest))
+        manifest_source = f"manifest:{expected_tasks_manifest}"
     elif expected_tasks is not None:
         expected_task_set = {str(t).strip() for t in expected_tasks if str(t).strip()}
         if not expected_task_set:
             raise ValueError("expected_tasks must be non-empty when provided.")
+        manifest_source = "expected_tasks_iterable"
+    else:
+        if not (sample_mode and allow_incomplete):
+            raise ValueError(
+                "Official GDP.pdf scoring requires an expected-task manifest via "
+                "tasks_path (--tasks-path), expected_tasks_manifest (--expected-tasks-manifest), "
+                "or expected_tasks. For ad-hoc non-official inspection of a sample directory, "
+                "pass BOTH sample_mode=True (--sample-mode) and allow_incomplete=True "
+                "(--allow-incomplete)."
+            )
 
     by_task: dict[str, list[tuple[float, float, bool]]] = collections.defaultdict(list)
     unscored_by_task: dict[str, list[str]] = collections.defaultdict(list)
@@ -257,7 +312,8 @@ def aggregate_gdp_pdf_results(
 
     total_completed_trials = sum(len(v) for v in by_task.values())
     is_complete = (
-        total_completed_trials > 0
+        expected_task_set is not None
+        and total_completed_trials > 0
         and not unscored_trial_dirs
         and not malformed_result_files
         and not missing_tasks
@@ -347,15 +403,38 @@ def aggregate_gdp_pdf_results(
         if expected_total_trials > 0
         else 0.0
     )
-    metrics: dict[str, float] = {
-        "gdp_pdf_score": overall,
-        **{f"domain_{dom}": sc for dom, sc in domain_scores.items()},
-    }
+    if expected_task_set is None:
+        evaluation_scope = "unmanifested_sample"
+    elif (
+        not sample_mode
+        and len(expected_task_set) >= full_benchmark_task_count
+        and expected_attempts >= OFFICIAL_FULL_BENCHMARK_ATTEMPTS
+    ):
+        evaluation_scope = "full_benchmark"
+    else:
+        evaluation_scope = "sample_subset"
+
+    is_official_benchmark = evaluation_scope == "full_benchmark" and is_complete
+    if evaluation_scope == "full_benchmark":
+        metrics: dict[str, float] = {
+            "gdp_pdf_score": overall,
+            **{f"domain_{dom}": sc for dom, sc in domain_scores.items()},
+        }
+    else:
+        metrics = {
+            "gdp_pdf_sample_score": overall,
+            **{f"sample_domain_{dom}": sc for dom, sc in domain_scores.items()},
+        }
     return {
         "benchmark": "gdp_pdf_v1.1",
+        "evaluation_scope": evaluation_scope,
+        "is_official_benchmark": is_official_benchmark,
+        "expected_tasks_manifest_source": manifest_source,
+        "official_full_benchmark_task_count": full_benchmark_task_count,
         "job_dir": str(job_dir),
         "is_complete": is_complete,
         "allow_incomplete": allow_incomplete,
+        "sample_mode": sample_mode,
         "expected_attempts_per_task": expected_attempts,
         "num_expected_tasks": len(expected_task_set) if expected_task_set is not None else None,
         "num_tasks": len(task_scores),
@@ -383,7 +462,13 @@ def main() -> None:
         "--tasks-path",
         type=Path,
         default=None,
-        help="Harbor tasks directory for completeness checks during --aggregate-only.",
+        help="Harbor tasks directory supplying the expected-task manifest during --aggregate-only.",
+    )
+    ap.add_argument(
+        "--expected-tasks-manifest",
+        type=Path,
+        default=None,
+        help="Path to JSON or newline-delimited expected task IDs manifest for --aggregate-only.",
     )
     ap.add_argument("--model", help="LiteLLM model ID (e.g. openai/molmo-v9).")
     ap.add_argument("--llm-host", help="Allowed API hostname (no scheme/path).")
@@ -401,18 +486,32 @@ def main() -> None:
         action="store_true",
         help="Allow aggregating incomplete jobs by scoring missing attempts/tasks strictly as 0.0.",
     )
+    ap.add_argument(
+        "--sample-mode",
+        action="store_true",
+        help=(
+            "Explicitly mark run as a non-official sample/subset "
+            "(required with --allow-incomplete when omitting a task manifest)."
+        ),
+    )
     ap.add_argument("--output-json", type=Path, help="Write aggregated metrics JSON here.")
     args = ap.parse_args()
 
     if args.aggregate_only:
         resolved_tasks_path = args.tasks_path
-        if resolved_tasks_path is None and args.harness_dir is not None:
+        if (
+            resolved_tasks_path is None
+            and args.expected_tasks_manifest is None
+            and args.harness_dir is not None
+        ):
             resolved_tasks_path = args.harness_dir / args.tasks_subdir
         summary = aggregate_gdp_pdf_results(
             args.aggregate_only,
             expected_attempts=args.attempts,
             tasks_path=resolved_tasks_path,
+            expected_tasks_manifest=args.expected_tasks_manifest,
             allow_incomplete=args.allow_incomplete,
+            sample_mode=args.sample_mode,
         )
         text = json.dumps(summary, indent=2) + "\n"
         if args.output_json:
