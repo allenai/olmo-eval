@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import json
+import math
 import os
 import subprocess
 from collections.abc import Iterable
@@ -37,6 +39,22 @@ OFFICIAL_EXTRA_INSTRUCTION = (
 
 OFFICIAL_FULL_BENCHMARK_TASK_COUNT = 100
 OFFICIAL_FULL_BENCHMARK_ATTEMPTS = 5
+# Public sample task IDs released in surge-ai/gdp-pdf v1.1 (the remaining 98 task IDs are
+# private/unreleased; any official v1.1 full-benchmark set MUST include these canonical IDs
+# AND match an independently pinned canonical v1.1 task-ID set or SHA-256 digest).
+OFFICIAL_V1_1_PUBLIC_SAMPLE_TASKS: frozenset[str] = frozenset(
+    {"engineering_62d86273", "finance_investing_14482bbd"}
+)
+# Pinned SHA-256 digest of the sorted newline-delimited canonical 100-task GDP.pdf v1.1 ID set
+# (unset until populated from Surge AI's canonical v1.1 release; pass --official-v1-1-manifest
+# or --official-v1-1-manifest-sha256 for official full-benchmark verification).
+OFFICIAL_V1_1_MANIFEST_SHA256: str | None = None
+
+
+def compute_task_manifest_sha256(task_ids: Iterable[str]) -> str:
+    """Compute canonical SHA-256 digest over sorted unique non-empty task IDs."""
+    canon = sorted({str(t).strip() for t in task_ids if str(t).strip()})
+    return hashlib.sha256("\n".join(canon).encode("utf-8")).hexdigest()
 
 
 def extract_domain(task_id: str) -> str:
@@ -113,17 +131,61 @@ def build_harbor_command(
     return cmd
 
 
-def _trial_passed_and_reward(result: dict[str, Any]) -> tuple[float, float, bool]:
-    """Return ``(passed_0_or_1, criteria_reward, errored)`` per official GDP.pdf rules."""
-    if result.get("exception_info"):
-        return 0.0, 0.0, True
-    rewards = (result.get("verifier_result") or {}).get("rewards") or {}
+def _has_genuine_exception_info(result: dict[str, Any]) -> bool:
+    """Return True iff ``result`` records a genuine Harbor trial exception."""
+    exc = result.get("exception_info")
+    if isinstance(exc, dict):
+        return len(exc) > 0
+    if isinstance(exc, str):
+        return bool(exc.strip())
+    return False
+
+
+def _parse_trial_result(
+    result: dict[str, Any],
+) -> tuple[tuple[float, float, bool] | None, str | None]:
+    """Validate and score a single Harbor ``result.json`` payload per official GDP.pdf rules.
+
+    Returns ``((passed_0_or_1, criteria_reward, errored), error_reason)``.
+    - Genuine Harbor exceptions (non-empty ``exception_info``) are preserved as valid failed
+      attempts ``(0.0, 0.0, True)``.
+    - Empty result objects, missing rewards without an explicit ``exception_info``, boolean
+      rewards (``True``/``False``), non-numeric or non-finite values (``NaN``/``Inf``), and
+      rewards outside ``[0.0, 1.0]`` are rejected as malformed (returns ``(None, reason)``).
+    """
+    if not result:
+        return None, "empty_result_object"
+    if _has_genuine_exception_info(result):
+        return (0.0, 0.0, True), None
+    verifier_result = result.get("verifier_result")
+    if not isinstance(verifier_result, dict):
+        return None, "missing_verifier_result_without_exception"
+    rewards = verifier_result.get("rewards")
+    if not isinstance(rewards, dict) or "reward" not in rewards:
+        return None, "missing_reward_without_exception"
     raw_reward = rewards.get("reward")
-    if not isinstance(raw_reward, (int, float)):
-        return 0.0, 0.0, True
+    if isinstance(raw_reward, bool) or not isinstance(raw_reward, (int, float)):
+        return None, f"invalid_reward_type:{type(raw_reward).__name__}"
     reward = float(raw_reward)
+    if not math.isfinite(reward) or reward < 0.0 or reward > 1.0:
+        return None, f"reward_out_of_bounds:{raw_reward!r}"
     passed = 1.0 if reward >= 1.0 - 1e-9 else 0.0
-    return passed, reward, False
+    return (passed, reward, False), None
+
+
+def _attempt_id_from_result(result: dict[str, Any], trial_dir: Path) -> str:
+    """Extract a canonical attempt identifier to detect duplicated attempts for a task."""
+    for key in ("trial_id", "trial_name", "attempt_id"):
+        val = result.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        if isinstance(val, int) and not isinstance(val, bool):
+            return str(val)
+    if "__" in trial_dir.name:
+        suffix = trial_dir.name.split("__", 1)[1].strip()
+        if suffix:
+            return suffix
+    return trial_dir.name
 
 
 def discover_expected_tasks(tasks_path: Path) -> list[str]:
@@ -193,6 +255,9 @@ def aggregate_gdp_pdf_results(
     expected_tasks: Iterable[str] | None = None,
     tasks_path: Path | None = None,
     expected_tasks_manifest: Path | None = None,
+    official_v1_1_tasks: Iterable[str] | None = None,
+    official_v1_1_manifest: Path | None = None,
+    official_v1_1_manifest_sha256: str | None = OFFICIAL_V1_1_MANIFEST_SHA256,
     allow_incomplete: bool = False,
     sample_mode: bool = False,
     full_benchmark_task_count: int = OFFICIAL_FULL_BENCHMARK_TASK_COUNT,
@@ -201,23 +266,24 @@ def aggregate_gdp_pdf_results(
 
     Scoring conventions (``surge-ai/gdp-pdf`` README):
     1. A trial passes iff ``exception_info`` is unset and
-       ``verifier_result.rewards.reward == 1``.
-    2. Task score = pass rate over ``expected_attempts`` (official: 5).
-    3. Domain score = unweighted mean of task scores within that domain.
-    4. Benchmark score = unweighted mean of all task scores.
+       ``verifier_result.rewards.reward == 1`` (with ``reward`` strictly finite in ``[0, 1]``
+       and not a boolean).
+    2. Task score = pass rate over ``expected_attempts`` distinct attempts (official: 5).
+    3. Genuine Harbor exceptions (non-empty ``exception_info``) count as failed attempts;
+       empty or malformed ``result.json`` payloads without an explicit exception are rejected.
+    4. Domain score = unweighted mean of task scores within that domain.
+    5. Benchmark score = unweighted mean of all task scores.
 
-    Expected-task manifest & scope enforcement:
-    - Official scoring REQUIRES an expected-task manifest via ``tasks_path``,
-      ``expected_tasks``, or ``expected_tasks_manifest``. Omitting all three raises
-      ``ValueError`` unless both ``sample_mode=True`` and ``allow_incomplete=True`` are
-      passed explicitly (in which case ``is_complete`` and ``is_official_benchmark`` are
-      always ``False`` and ``evaluation_scope`` is ``"unmanifested_sample"``).
-    - Results explicitly distinguish ``evaluation_scope="full_benchmark"`` (manifested run
-      covering >= ``full_benchmark_task_count`` [100] tasks at >= 5 attempts per task, with
-      ``sample_mode=False``) from ``"sample_subset"`` (e.g. the 2 public sample tasks).
-      Official ``metrics["gdp_pdf_score"]`` is emitted ONLY for ``"full_benchmark"``;
-      sample runs emit ``metrics["gdp_pdf_sample_score"]`` so sample runs can never be
-      confused with official full-benchmark scores.
+    Official v1.1 manifest verification:
+    - Arbitrary manifests (even with 100 invented task IDs) NEVER qualify as official.
+    - Official ``gdp_pdf_score`` / ``domain_*`` metrics are emitted ONLY when:
+      (a) an independent canonical GDP.pdf v1.1 task-ID set (``official_v1_1_tasks`` /
+          ``official_v1_1_manifest``) or pinned digest (``official_v1_1_manifest_sha256``) is
+          verified,
+      (b) ``expected_task_set`` has exact size 100, contains the canonical public v1.1 task IDs,
+          and has exact set/digest equality against the pinned canonical v1.1 identity,
+      (c) ``expected_attempts == 5`` with 5 distinct valid attempts per task, zero missing,
+          unexpected, unscored, malformed, or duplicate-attempt trials, and ``sample_mode=False``.
     """
     if expected_attempts < 1:
         raise ValueError(f"expected_attempts must be >= 1, got {expected_attempts}")
@@ -230,6 +296,26 @@ def aggregate_gdp_pdf_results(
     if spec_count > 1:
         raise ValueError(
             "Pass at most one of expected_tasks, tasks_path, or expected_tasks_manifest."
+        )
+    if official_v1_1_tasks is not None and official_v1_1_manifest is not None:
+        raise ValueError("Pass at most one of official_v1_1_tasks or official_v1_1_manifest.")
+
+    canonical_v1_1_set: set[str] | None = None
+    canonical_source: str | None = None
+    if official_v1_1_manifest is not None:
+        canonical_v1_1_set = set(load_expected_tasks_manifest(official_v1_1_manifest))
+        canonical_source = f"official_manifest:{official_v1_1_manifest}"
+    elif official_v1_1_tasks is not None:
+        canonical_v1_1_set = {str(t).strip() for t in official_v1_1_tasks if str(t).strip()}
+        canonical_source = "official_v1_1_tasks"
+    pinned_sha = (official_v1_1_manifest_sha256 or "").strip().lower() or None
+    if (
+        canonical_v1_1_set is not None
+        and pinned_sha is not None
+        and compute_task_manifest_sha256(canonical_v1_1_set) != pinned_sha
+    ):
+        raise ValueError(
+            "official_v1_1_tasks/manifest does not match official_v1_1_manifest_sha256."
         )
 
     expected_task_set: set[str] | None = None
@@ -256,9 +342,12 @@ def aggregate_gdp_pdf_results(
             )
 
     by_task: dict[str, list[tuple[float, float, bool]]] = collections.defaultdict(list)
+    seen_attempt_ids: dict[str, set[str]] = collections.defaultdict(set)
     unscored_by_task: dict[str, list[str]] = collections.defaultdict(list)
     unscored_trial_dirs: list[str] = []
     malformed_result_files: list[str] = []
+    malformed_result_reasons: dict[str, str] = {}
+    duplicate_attempt_trials: list[str] = []
 
     trial_dirs = sorted(p for p in job_dir.iterdir() if p.is_dir() and not p.name.startswith("."))
     for trial_dir in trial_dirs:
@@ -271,14 +360,28 @@ def aggregate_gdp_pdf_results(
             data = json.loads(res_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             malformed_result_files.append(trial_dir.name)
+            malformed_result_reasons[trial_dir.name] = "json_decode_error"
             unscored_by_task[_task_id_from_dir(trial_dir)].append(trial_dir.name)
             continue
         if not isinstance(data, dict):
             malformed_result_files.append(trial_dir.name)
+            malformed_result_reasons[trial_dir.name] = f"not_dict:{type(data).__name__}"
             unscored_by_task[_task_id_from_dir(trial_dir)].append(trial_dir.name)
             continue
         task_id = _task_id_from_result(data, trial_dir)
-        by_task[task_id].append(_trial_passed_and_reward(data))
+        parsed_trial, err_reason = _parse_trial_result(data)
+        if parsed_trial is None:
+            malformed_result_files.append(trial_dir.name)
+            malformed_result_reasons[trial_dir.name] = err_reason or "malformed_result"
+            unscored_by_task[task_id].append(trial_dir.name)
+            continue
+        att_id = _attempt_id_from_result(data, trial_dir)
+        if att_id in seen_attempt_ids[task_id]:
+            duplicate_attempt_trials.append(f"{trial_dir.name} (attempt={att_id})")
+            unscored_by_task[task_id].append(trial_dir.name)
+            continue
+        seen_attempt_ids[task_id].add(att_id)
+        by_task[task_id].append(parsed_trial)
 
     observed_tasks = set(by_task) | set(unscored_by_task)
     all_tasks = sorted(
@@ -316,6 +419,7 @@ def aggregate_gdp_pdf_results(
         and total_completed_trials > 0
         and not unscored_trial_dirs
         and not malformed_result_files
+        and not duplicate_attempt_trials
         and not missing_tasks
         and not unexpected_tasks
         and not under_attempted_tasks
@@ -355,6 +459,11 @@ def aggregate_gdp_pdf_results(
                 f"malformed_result_files={len(malformed_result_files)} "
                 f"({malformed_result_files[:5]})"
             )
+        if duplicate_attempt_trials:
+            problems.append(
+                f"duplicate_attempt_trials={len(duplicate_attempt_trials)} "
+                f"({duplicate_attempt_trials[:5]})"
+            )
         raise ValueError(
             "Incomplete or invalid GDP.pdf Harbor job directory "
             f"({job_dir}): {'; '.join(problems)}. "
@@ -378,6 +487,7 @@ def aggregate_gdp_pdf_results(
         task_scores[task_id] = {
             "domain": domain,
             "attempts": completed_cnt,
+            "distinct_attempts": len(seen_attempt_ids.get(task_id, set())),
             "expected_attempts": expected_attempts,
             "missing_attempts": missing_attempts,
             "unscored_trial_dirs": unscored_cnt,
@@ -403,14 +513,31 @@ def aggregate_gdp_pdf_results(
         if expected_total_trials > 0
         else 0.0
     )
+
+    manifest_sha256 = (
+        compute_task_manifest_sha256(expected_task_set) if expected_task_set is not None else None
+    )
+    official_manifest_verified = False
+    if (
+        expected_task_set is not None
+        and len(expected_task_set) == full_benchmark_task_count
+        and expected_attempts == OFFICIAL_FULL_BENCHMARK_ATTEMPTS
+        and OFFICIAL_V1_1_PUBLIC_SAMPLE_TASKS.issubset(expected_task_set)
+    ):
+        if canonical_v1_1_set is not None:
+            official_manifest_verified = (
+                len(canonical_v1_1_set) == full_benchmark_task_count
+                and OFFICIAL_V1_1_PUBLIC_SAMPLE_TASKS.issubset(canonical_v1_1_set)
+                and expected_task_set == canonical_v1_1_set
+            )
+        elif pinned_sha is not None:
+            official_manifest_verified = manifest_sha256 == pinned_sha
+
     if expected_task_set is None:
         evaluation_scope = "unmanifested_sample"
     elif sample_mode:
         evaluation_scope = "sample_subset"
-    elif (
-        len(expected_task_set) == full_benchmark_task_count
-        and expected_attempts == OFFICIAL_FULL_BENCHMARK_ATTEMPTS
-    ):
+    elif official_manifest_verified:
         evaluation_scope = "full_benchmark"
     elif len(expected_task_set) < full_benchmark_task_count:
         evaluation_scope = "sample_subset"
@@ -419,6 +546,7 @@ def aggregate_gdp_pdf_results(
 
     is_official_benchmark = (
         evaluation_scope == "full_benchmark"
+        and official_manifest_verified
         and is_complete
         and total_completed_trials == full_benchmark_task_count * OFFICIAL_FULL_BENCHMARK_ATTEMPTS
     )
@@ -441,7 +569,10 @@ def aggregate_gdp_pdf_results(
         "benchmark": "gdp_pdf_v1.1",
         "evaluation_scope": evaluation_scope,
         "is_official_benchmark": is_official_benchmark,
+        "official_manifest_verified": official_manifest_verified,
+        "official_canonical_source": canonical_source or ("pinned_sha256" if pinned_sha else None),
         "expected_tasks_manifest_source": manifest_source,
+        "expected_tasks_manifest_sha256": manifest_sha256,
         "official_full_benchmark_task_count": full_benchmark_task_count,
         "job_dir": str(job_dir),
         "is_complete": is_complete,
@@ -460,6 +591,8 @@ def aggregate_gdp_pdf_results(
         "over_attempted_tasks": over_attempted_tasks,
         "unscored_trial_dirs": unscored_trial_dirs,
         "malformed_result_files": malformed_result_files,
+        "malformed_result_reasons": malformed_result_reasons,
+        "duplicate_attempt_trials": duplicate_attempt_trials,
         "metrics": metrics,
         "domain_scores": domain_scores,
         "task_scores": task_scores,
@@ -481,6 +614,20 @@ def main() -> None:
         type=Path,
         default=None,
         help="Path to JSON or newline-delimited expected task IDs manifest for --aggregate-only.",
+    )
+    ap.add_argument(
+        "--official-v1-1-manifest",
+        type=Path,
+        default=None,
+        help=(
+            "Path to independent canonical 100-task GDP.pdf v1.1 manifest "
+            "required to verify official runs."
+        ),
+    )
+    ap.add_argument(
+        "--official-v1-1-manifest-sha256",
+        default=OFFICIAL_V1_1_MANIFEST_SHA256,
+        help="Pinned SHA-256 digest of sorted canonical 100-task GDP.pdf v1.1 IDs.",
     )
     ap.add_argument("--model", help="LiteLLM model ID (e.g. openai/molmo-v9).")
     ap.add_argument("--llm-host", help="Allowed API hostname (no scheme/path).")
@@ -522,6 +669,8 @@ def main() -> None:
             expected_attempts=args.attempts,
             tasks_path=resolved_tasks_path,
             expected_tasks_manifest=args.expected_tasks_manifest,
+            official_v1_1_manifest=args.official_v1_1_manifest,
+            official_v1_1_manifest_sha256=args.official_v1_1_manifest_sha256,
             allow_incomplete=args.allow_incomplete,
             sample_mode=args.sample_mode,
         )

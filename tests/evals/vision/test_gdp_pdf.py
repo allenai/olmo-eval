@@ -15,13 +15,22 @@ _MOD = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(_MOD)
 
 
+def _canonical_v1_1_fixture_ids() -> list[str]:
+    """Build a 100-task canonical fixture set with both public v1.1 tasks plus 98 domain IDs."""
+    return sorted(
+        ["engineering_62d86273", "finance_investing_14482bbd"]
+        + [f"domain{i % 10}_{i:08x}" for i in range(98)]
+    )
+
+
 def _write_trial(
     job_dir: Path,
     dir_name: str,
     task_name: str,
     *,
-    reward: float | None = 1.0,
-    exception_info: dict | None = None,
+    reward: float | bool | str | None = 1.0,
+    exception_info: dict | str | None = None,
+    trial_id: str | None = None,
 ) -> None:
     d = job_dir / dir_name
     d.mkdir(parents=True, exist_ok=True)
@@ -30,6 +39,8 @@ def _write_trial(
         "exception_info": exception_info,
         "verifier_result": {"rewards": {} if reward is None else {"reward": reward}},
     }
+    if trial_id is not None:
+        payload["trial_id"] = trial_id
     (d / "result.json").write_text(json.dumps(payload), encoding="utf-8")
 
 
@@ -168,8 +179,8 @@ def test_aggregate_distinguishes_sample_subset_vs_full_benchmark(tmp_path: Path)
     assert sample_summary["domain_scores"]["engineering"] == pytest.approx(0.4)
     assert sample_summary["domain_scores"]["finance_investing"] == pytest.approx(1.0)
 
-    # Full 100-task manifested run -> official full_benchmark!
-    full_ids = [f"domain{i % 10}_{i:04d}" for i in range(100)]
+    # Full 100-task run verified against pinned canonical v1.1 manifest -> official full_benchmark!
+    full_ids = _canonical_v1_1_fixture_ids()
     full_manifest = tmp_path / "official_100.json"
     full_manifest.write_text(json.dumps(full_ids), encoding="utf-8")
     full_job = tmp_path / "full_job"
@@ -178,10 +189,25 @@ def test_aggregate_distinguishes_sample_subset_vs_full_benchmark(tmp_path: Path)
         for k in range(1, 6):
             _write_trial(full_job, f"{tid}__t{k}", tid, reward=1.0 if k <= 3 else 0.0)
 
-    full_summary = _MOD.aggregate_gdp_pdf_results(
+    # Without pinning canonical v1.1 identity, even 100 tasks stays non_official_manifest!
+    unpinned_summary = _MOD.aggregate_gdp_pdf_results(
         full_job, expected_attempts=5, expected_tasks_manifest=full_manifest
     )
+    assert unpinned_summary["is_complete"] is True
+    assert unpinned_summary["official_manifest_verified"] is False
+    assert unpinned_summary["is_official_benchmark"] is False
+    assert unpinned_summary["evaluation_scope"] == "non_official_manifest"
+    assert "gdp_pdf_score" not in unpinned_summary["metrics"]
+
+    # With pinned canonical v1.1 manifest (or matching SHA-256) -> official full_benchmark!
+    full_summary = _MOD.aggregate_gdp_pdf_results(
+        full_job,
+        expected_attempts=5,
+        expected_tasks_manifest=full_manifest,
+        official_v1_1_manifest=full_manifest,
+    )
     assert full_summary["is_complete"] is True
+    assert full_summary["official_manifest_verified"] is True
     assert full_summary["evaluation_scope"] == "full_benchmark"
     assert full_summary["is_official_benchmark"] is True
     assert full_summary["num_expected_tasks"] == 100
@@ -344,17 +370,27 @@ def test_aggregate_never_emits_official_metric_on_incomplete_empty_oversized_or_
     tmp_path: Path,
 ) -> None:
     """Official `gdp_pdf_score` / `domain_*` keys MUST ONLY be emitted for complete runs
-    matching exact official manifest size (100 tasks) and exact official attempts (5)."""
-    tasks_100 = [f"engineering_{i:08x}" for i in range(100)]
+    verified against a pinned canonical v1.1 100-task identity and 5 distinct attempts."""
+    tasks_100 = _canonical_v1_1_fixture_ids()
+    pinned_sha = _MOD.compute_task_manifest_sha256(tasks_100)
 
-    # 1. Empty job dir with official 100-task manifest under allow_incomplete=True
+    # 1. Empty job dir with pinned canonical 100-task manifest under allow_incomplete=True
     empty_dir = tmp_path / "empty_official"
     empty_dir.mkdir()
     with pytest.raises(ValueError, match="no scored trials found"):
-        _MOD.aggregate_gdp_pdf_results(empty_dir, expected_attempts=5, expected_tasks=tasks_100)
+        _MOD.aggregate_gdp_pdf_results(
+            empty_dir,
+            expected_attempts=5,
+            expected_tasks=tasks_100,
+            official_v1_1_manifest_sha256=pinned_sha,
+        )
 
     s_empty = _MOD.aggregate_gdp_pdf_results(
-        empty_dir, expected_attempts=5, expected_tasks=tasks_100, allow_incomplete=True
+        empty_dir,
+        expected_attempts=5,
+        expected_tasks=tasks_100,
+        official_v1_1_manifest_sha256=pinned_sha,
+        allow_incomplete=True,
     )
     assert s_empty["is_complete"] is False
     assert s_empty["is_official_benchmark"] is False
@@ -371,7 +407,11 @@ def test_aggregate_never_emits_official_metric_on_incomplete_empty_oversized_or_
     for a in range(1, 6):
         _write_trial(partial_dir, f"{tasks_100[0]}__t{a}", tasks_100[0], reward=1.0)
     s_part = _MOD.aggregate_gdp_pdf_results(
-        partial_dir, expected_attempts=5, expected_tasks=tasks_100, allow_incomplete=True
+        partial_dir,
+        expected_attempts=5,
+        expected_tasks=tasks_100,
+        official_v1_1_manifest_sha256=pinned_sha,
+        allow_incomplete=True,
     )
     assert s_part["is_complete"] is False
     assert s_part["is_official_benchmark"] is False
@@ -379,14 +419,17 @@ def test_aggregate_never_emits_official_metric_on_incomplete_empty_oversized_or_
     assert s_part["metrics"]["gdp_pdf_incomplete_score"] == pytest.approx(0.01)
 
     # 3. Oversized manifest (101 tasks, all 5 attempts complete) -> NOT official full_benchmark!
-    tasks_101 = [f"engineering_{i:08x}" for i in range(101)]
+    tasks_101 = tasks_100 + ["engineering_deadbeef"]
     over_man_dir = tmp_path / "oversized_manifest"
     over_man_dir.mkdir()
     for tid in tasks_101:
         for a in range(1, 6):
             _write_trial(over_man_dir, f"{tid}__t{a}", tid, reward=1.0)
     s_over_man = _MOD.aggregate_gdp_pdf_results(
-        over_man_dir, expected_attempts=5, expected_tasks=tasks_101
+        over_man_dir,
+        expected_attempts=5,
+        expected_tasks=tasks_101,
+        official_v1_1_manifest_sha256=pinned_sha,
     )
     assert s_over_man["is_complete"] is True
     assert s_over_man["is_official_benchmark"] is False
@@ -401,7 +444,10 @@ def test_aggregate_never_emits_official_metric_on_incomplete_empty_oversized_or_
         for a in range(1, 7):
             _write_trial(over_att_dir, f"{tid}__t{a}", tid, reward=1.0)
     s_over_att = _MOD.aggregate_gdp_pdf_results(
-        over_att_dir, expected_attempts=6, expected_tasks=tasks_100
+        over_att_dir,
+        expected_attempts=6,
+        expected_tasks=tasks_100,
+        official_v1_1_manifest_sha256=pinned_sha,
     )
     assert s_over_att["is_complete"] is True
     assert s_over_att["is_official_benchmark"] is False
@@ -409,14 +455,20 @@ def test_aggregate_never_emits_official_metric_on_incomplete_empty_oversized_or_
     assert "gdp_pdf_score" not in s_over_att["metrics"]
     assert s_over_att["metrics"]["gdp_pdf_sample_score"] == pytest.approx(1.0)
 
-    # 5. Exact official 100 tasks x 5 attempts complete -> ONLY case emitting gdp_pdf_score!
+    # 5. Exact pinned canonical 100 tasks x 5 distinct attempts -> ONLY case emitting gdp_pdf_score!
     ok_dir = tmp_path / "complete_official"
     ok_dir.mkdir()
     for tid in tasks_100:
         for a in range(1, 6):
             _write_trial(ok_dir, f"{tid}__t{a}", tid, reward=1.0)
-    s_ok = _MOD.aggregate_gdp_pdf_results(ok_dir, expected_attempts=5, expected_tasks=tasks_100)
+    s_ok = _MOD.aggregate_gdp_pdf_results(
+        ok_dir,
+        expected_attempts=5,
+        expected_tasks=tasks_100,
+        official_v1_1_manifest_sha256=pinned_sha,
+    )
     assert s_ok["is_complete"] is True
+    assert s_ok["official_manifest_verified"] is True
     assert s_ok["is_official_benchmark"] is True
     assert s_ok["evaluation_scope"] == "full_benchmark"
     assert s_ok["metrics"]["gdp_pdf_score"] == pytest.approx(1.0)
@@ -424,9 +476,168 @@ def test_aggregate_never_emits_official_metric_on_incomplete_empty_oversized_or_
 
     # 6. Same 100x5 dir with sample_mode=True -> NEVER emits gdp_pdf_score!
     s_samp = _MOD.aggregate_gdp_pdf_results(
-        ok_dir, expected_attempts=5, expected_tasks=tasks_100, sample_mode=True
+        ok_dir,
+        expected_attempts=5,
+        expected_tasks=tasks_100,
+        official_v1_1_manifest_sha256=pinned_sha,
+        sample_mode=True,
     )
     assert s_samp["is_official_benchmark"] is False
     assert s_samp["evaluation_scope"] == "sample_subset"
     assert "gdp_pdf_score" not in s_samp["metrics"]
-    assert s_samp["metrics"]["gdp_pdf_sample_score"] == pytest.approx(1.0)
+
+
+def test_adversarial_invented_ids_same_size_substitution_and_empty_results(
+    tmp_path: Path,
+) -> None:
+    """Adversarial controls: 100 invented IDs, same-size 1-task swap, missing canonical public
+    IDs, and 500 empty `{}` result objects MUST ALL be rejected from official scoring."""
+    canon_ids = _canonical_v1_1_fixture_ids()
+    canon_sha = _MOD.compute_task_manifest_sha256(canon_ids)
+
+    # A. 100 invented task IDs x 5 synthetic trials (no pinned official v1.1 identity)
+    invented_ids = [f"fake_domain_{i:04d}" for i in range(100)]
+    inv_dir = tmp_path / "invented_100"
+    inv_dir.mkdir()
+    for tid in invented_ids:
+        for k in range(1, 6):
+            _write_trial(inv_dir, f"{tid}__t{k}", tid, reward=1.0)
+    s_inv = _MOD.aggregate_gdp_pdf_results(
+        inv_dir, expected_attempts=5, expected_tasks=invented_ids
+    )
+    assert s_inv["is_official_benchmark"] is False
+    assert s_inv["official_manifest_verified"] is False
+    assert s_inv["evaluation_scope"] == "non_official_manifest"
+    assert "gdp_pdf_score" not in s_inv["metrics"]
+
+    # Even if someone pins a fake digest for 100 invented IDs lacking the 2 real public v1.1 tasks!
+    fake_sha = _MOD.compute_task_manifest_sha256(invented_ids)
+    s_inv_pinned = _MOD.aggregate_gdp_pdf_results(
+        inv_dir,
+        expected_attempts=5,
+        expected_tasks=invented_ids,
+        official_v1_1_manifest_sha256=fake_sha,
+    )
+    assert s_inv_pinned["is_official_benchmark"] is False
+    assert s_inv_pinned["official_manifest_verified"] is False
+    assert "gdp_pdf_score" not in s_inv_pinned["metrics"]
+
+    # B. Same-size (100-task) substitution: swap 1 of 100 tasks against pinned canonical v1.1 set
+    swapped_ids = sorted(canon_ids[:-1] + ["domain0_ffffffff"])
+    swap_dir = tmp_path / "swapped_100"
+    swap_dir.mkdir()
+    for tid in swapped_ids:
+        for k in range(1, 6):
+            _write_trial(swap_dir, f"{tid}__t{k}", tid, reward=1.0)
+    s_swap = _MOD.aggregate_gdp_pdf_results(
+        swap_dir,
+        expected_attempts=5,
+        expected_tasks=swapped_ids,
+        official_v1_1_tasks=canon_ids,
+        official_v1_1_manifest_sha256=canon_sha,
+    )
+    assert s_swap["is_official_benchmark"] is False
+    assert s_swap["official_manifest_verified"] is False
+    assert s_swap["evaluation_scope"] == "non_official_manifest"
+    assert "gdp_pdf_score" not in s_swap["metrics"]
+
+    # C. 500 empty `{}` result objects MUST NOT qualify as official or complete!
+    empty_obj_dir = tmp_path / "empty_result_objs"
+    empty_obj_dir.mkdir()
+    for tid in canon_ids:
+        for k in range(1, 6):
+            td = empty_obj_dir / f"{tid}__t{k}"
+            td.mkdir()
+            (td / "result.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="malformed_result_files=500"):
+        _MOD.aggregate_gdp_pdf_results(
+            empty_obj_dir,
+            expected_attempts=5,
+            expected_tasks=canon_ids,
+            official_v1_1_manifest_sha256=canon_sha,
+        )
+    s_eobj = _MOD.aggregate_gdp_pdf_results(
+        empty_obj_dir,
+        expected_attempts=5,
+        expected_tasks=canon_ids,
+        official_v1_1_manifest_sha256=canon_sha,
+        allow_incomplete=True,
+    )
+    assert s_eobj["is_complete"] is False
+    assert s_eobj["is_official_benchmark"] is False
+    assert s_eobj["num_trials"] == 0
+    assert len(s_eobj["malformed_result_files"]) == 500
+    assert "gdp_pdf_score" not in s_eobj["metrics"]
+
+
+def test_adversarial_invalid_rewards_missing_reward_and_duplicate_attempts(tmp_path: Path) -> None:
+    """Reject bool rewards, out-of-[0,1] rewards, NaN/Inf, missing rewards without exception,
+    and duplicated attempt IDs; preserve genuine Harbor exceptions as failed attempts."""
+    tid = "engineering_62d86273"
+
+    # Invalid rewards: bool, >1, <0, NaN, Inf, string, missing reward without exception
+    bad_cases: list[tuple[str, dict]] = [
+        ("bool_true", {"task_name": tid, "verifier_result": {"rewards": {"reward": True}}}),
+        ("bool_false", {"task_name": tid, "verifier_result": {"rewards": {"reward": False}}}),
+        ("gt_one", {"task_name": tid, "verifier_result": {"rewards": {"reward": 1.2}}}),
+        ("negative", {"task_name": tid, "verifier_result": {"rewards": {"reward": -0.1}}}),
+        ("string_num", {"task_name": tid, "verifier_result": {"rewards": {"reward": "1.0"}}}),
+        ("missing_reward_no_exc", {"task_name": tid, "verifier_result": {"rewards": {}}}),
+        ("empty_exc_no_reward", {"task_name": tid, "exception_info": {}, "verifier_result": {}}),
+    ]
+    for label, payload in bad_cases:
+        jdir = tmp_path / f"bad_{label}"
+        jdir.mkdir()
+        for k in range(1, 5):
+            _write_trial(jdir, f"{tid}__t{k}", tid, reward=1.0)
+        d5 = jdir / f"{tid}__t5"
+        d5.mkdir()
+        (d5 / "result.json").write_text(json.dumps(payload), encoding="utf-8")
+        with pytest.raises(ValueError, match="malformed_result_files"):
+            _MOD.aggregate_gdp_pdf_results(jdir, expected_attempts=5, expected_tasks=[tid])
+        s = _MOD.aggregate_gdp_pdf_results(
+            jdir, expected_attempts=5, expected_tasks=[tid], allow_incomplete=True
+        )
+        assert s["is_complete"] is False, f"{label} unexpectedly marked complete!"
+        assert len(s["malformed_result_files"]) == 1, f"{label} not flagged malformed!"
+
+    # Non-finite rewards (NaN / Inf) checked directly via _parse_trial_result
+    for non_fin in (float("nan"), float("inf"), float("-inf")):
+        parsed, reason = _MOD._parse_trial_result(
+            {"task_name": tid, "verifier_result": {"rewards": {"reward": non_fin}}}
+        )
+        assert parsed is None and reason is not None and "reward_out_of_bounds" in reason
+
+    # Genuine Harbor exception (non-empty exception_info) IS preserved as valid failed attempt!
+    exc_dir = tmp_path / "genuine_exception"
+    exc_dir.mkdir()
+    for k in range(1, 5):
+        _write_trial(exc_dir, f"{tid}__t{k}", tid, reward=1.0)
+    _write_trial(
+        exc_dir,
+        f"{tid}__t5",
+        tid,
+        reward=None,
+        exception_info={"type": "AgentTimeoutError", "message": "60m timeout"},
+    )
+    s_exc = _MOD.aggregate_gdp_pdf_results(exc_dir, expected_attempts=5, expected_tasks=[tid])
+    assert s_exc["is_complete"] is True
+    assert s_exc["num_errored_trials"] == 1
+    assert s_exc["task_scores"][tid]["pass_rate"] == pytest.approx(0.8)
+
+    # Repeated attempt IDs across distinct trial dirs MUST be rejected!
+    dup_dir = tmp_path / "dup_attempts"
+    dup_dir.mkdir()
+    for k in range(1, 5):
+        _write_trial(dup_dir, f"{tid}__t{k}", tid, reward=1.0, trial_id=f"attempt_{k}")
+    # 5th dir reuses attempt_1!
+    _write_trial(dup_dir, f"{tid}__t5", tid, reward=1.0, trial_id="attempt_1")
+    with pytest.raises(ValueError, match="duplicate_attempt_trials"):
+        _MOD.aggregate_gdp_pdf_results(dup_dir, expected_attempts=5, expected_tasks=[tid])
+    s_dup = _MOD.aggregate_gdp_pdf_results(
+        dup_dir, expected_attempts=5, expected_tasks=[tid], allow_incomplete=True
+    )
+    assert s_dup["is_complete"] is False
+    assert len(s_dup["duplicate_attempt_trials"]) == 1
+    assert s_dup["task_scores"][tid]["distinct_attempts"] == 4
+    assert s_dup["task_scores"][tid]["pass_rate"] == pytest.approx(0.8)
