@@ -56,12 +56,17 @@ raises `ValueError` unless BOTH `--sample-mode` and `--allow-incomplete` are exp
 (in which case `is_complete=False`, `is_official_benchmark=False`, and
 `evaluation_scope="unmanifested_sample"`).
 
-Results explicitly separate official full-benchmark runs from sample runs:
-- **`evaluation_scope="full_benchmark"`** (`is_official_benchmark=True` when complete): requires a
-  manifest with `>= 100` tasks, `>= 5` attempts per task, and `--sample-mode` unset. Emits
-  `metrics["gdp_pdf_score"]` and `domain_<name>`.
-- **`evaluation_scope="sample_subset"`** (`is_official_benchmark=False`): any manifested subset of
-  fewer than `100` tasks (such as the 2 public sample tasks) or runs with `--sample-mode`. Emits
+Results explicitly separate official full-benchmark runs from incomplete or sample runs:
+- **`is_official_benchmark=True`** (`evaluation_scope="full_benchmark"` AND `is_complete=True`):
+  requires a manifest with **exact** `100` tasks, **exact** `5` scored attempts per task (`500`
+  total scored trials), zero missing/unexpected/unscored/malformed trials, and `--sample-mode`
+  unset. ONLY complete official-manifest runs emit `metrics["gdp_pdf_score"]` and `domain_<name>`.
+- **Incomplete official-manifest runs** (`--allow-incomplete` on a `100`-task manifest, including
+  zero scored trials): set `is_official_benchmark=False`, `is_complete=False`, and emit
+  `metrics["gdp_pdf_incomplete_score"]` and `incomplete_domain_<name>` (NEVER `gdp_pdf_score`).
+- **Sample / non-official runs** (`evaluation_scope` in `{"sample_subset", "unmanifested_sample",
+  "non_official_manifest"}` — fewer than `100` tasks, oversized `>100`-task manifests, non-standard
+  `attempts != 5`, or `--sample-mode`): set `is_official_benchmark=False` and emit
   `metrics["gdp_pdf_sample_score"]` and `sample_domain_<name>` (NEVER `gdp_pdf_score`).
 
 `aggregate_gdp_pdf_results` fails closed (`ValueError`) whenever a job directory has:

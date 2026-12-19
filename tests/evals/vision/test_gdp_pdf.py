@@ -338,3 +338,95 @@ def test_aggregate_rejects_unexpected_task_even_with_allow_incomplete(tmp_path: 
         _MOD.aggregate_gdp_pdf_results(
             job_dir, expected_attempts=5, tasks_path=tasks_dir, allow_incomplete=True
         )
+
+
+def test_aggregate_never_emits_official_metric_on_incomplete_empty_oversized_or_sample(
+    tmp_path: Path,
+) -> None:
+    """Official `gdp_pdf_score` / `domain_*` keys MUST ONLY be emitted for complete runs
+    matching exact official manifest size (100 tasks) and exact official attempts (5)."""
+    tasks_100 = [f"engineering_{i:08x}" for i in range(100)]
+
+    # 1. Empty job dir with official 100-task manifest under allow_incomplete=True
+    empty_dir = tmp_path / "empty_official"
+    empty_dir.mkdir()
+    with pytest.raises(ValueError, match="no scored trials found"):
+        _MOD.aggregate_gdp_pdf_results(empty_dir, expected_attempts=5, expected_tasks=tasks_100)
+
+    s_empty = _MOD.aggregate_gdp_pdf_results(
+        empty_dir, expected_attempts=5, expected_tasks=tasks_100, allow_incomplete=True
+    )
+    assert s_empty["is_complete"] is False
+    assert s_empty["is_official_benchmark"] is False
+    assert s_empty["evaluation_scope"] == "full_benchmark"
+    assert s_empty["num_trials"] == 0
+    assert "gdp_pdf_score" not in s_empty["metrics"]
+    assert not any(k.startswith("domain_") for k in s_empty["metrics"])
+    assert s_empty["metrics"]["gdp_pdf_incomplete_score"] == 0.0
+    assert s_empty["metrics"]["incomplete_domain_engineering"] == 0.0
+
+    # 2. Partial official 100-task run (1 task scored, 99 missing) under allow_incomplete=True
+    partial_dir = tmp_path / "partial_official"
+    partial_dir.mkdir()
+    for a in range(1, 6):
+        _write_trial(partial_dir, f"{tasks_100[0]}__t{a}", tasks_100[0], reward=1.0)
+    s_part = _MOD.aggregate_gdp_pdf_results(
+        partial_dir, expected_attempts=5, expected_tasks=tasks_100, allow_incomplete=True
+    )
+    assert s_part["is_complete"] is False
+    assert s_part["is_official_benchmark"] is False
+    assert "gdp_pdf_score" not in s_part["metrics"]
+    assert s_part["metrics"]["gdp_pdf_incomplete_score"] == pytest.approx(0.01)
+
+    # 3. Oversized manifest (101 tasks, all 5 attempts complete) -> NOT official full_benchmark!
+    tasks_101 = [f"engineering_{i:08x}" for i in range(101)]
+    over_man_dir = tmp_path / "oversized_manifest"
+    over_man_dir.mkdir()
+    for tid in tasks_101:
+        for a in range(1, 6):
+            _write_trial(over_man_dir, f"{tid}__t{a}", tid, reward=1.0)
+    s_over_man = _MOD.aggregate_gdp_pdf_results(
+        over_man_dir, expected_attempts=5, expected_tasks=tasks_101
+    )
+    assert s_over_man["is_complete"] is True
+    assert s_over_man["is_official_benchmark"] is False
+    assert s_over_man["evaluation_scope"] == "non_official_manifest"
+    assert "gdp_pdf_score" not in s_over_man["metrics"]
+    assert s_over_man["metrics"]["gdp_pdf_sample_score"] == pytest.approx(1.0)
+
+    # 4. Non-standard oversized attempts (100 tasks x 6 attempts) -> NOT official full_benchmark!
+    over_att_dir = tmp_path / "oversized_attempts"
+    over_att_dir.mkdir()
+    for tid in tasks_100:
+        for a in range(1, 7):
+            _write_trial(over_att_dir, f"{tid}__t{a}", tid, reward=1.0)
+    s_over_att = _MOD.aggregate_gdp_pdf_results(
+        over_att_dir, expected_attempts=6, expected_tasks=tasks_100
+    )
+    assert s_over_att["is_complete"] is True
+    assert s_over_att["is_official_benchmark"] is False
+    assert s_over_att["evaluation_scope"] == "non_official_manifest"
+    assert "gdp_pdf_score" not in s_over_att["metrics"]
+    assert s_over_att["metrics"]["gdp_pdf_sample_score"] == pytest.approx(1.0)
+
+    # 5. Exact official 100 tasks x 5 attempts complete -> ONLY case emitting gdp_pdf_score!
+    ok_dir = tmp_path / "complete_official"
+    ok_dir.mkdir()
+    for tid in tasks_100:
+        for a in range(1, 6):
+            _write_trial(ok_dir, f"{tid}__t{a}", tid, reward=1.0)
+    s_ok = _MOD.aggregate_gdp_pdf_results(ok_dir, expected_attempts=5, expected_tasks=tasks_100)
+    assert s_ok["is_complete"] is True
+    assert s_ok["is_official_benchmark"] is True
+    assert s_ok["evaluation_scope"] == "full_benchmark"
+    assert s_ok["metrics"]["gdp_pdf_score"] == pytest.approx(1.0)
+    assert s_ok["metrics"]["domain_engineering"] == pytest.approx(1.0)
+
+    # 6. Same 100x5 dir with sample_mode=True -> NEVER emits gdp_pdf_score!
+    s_samp = _MOD.aggregate_gdp_pdf_results(
+        ok_dir, expected_attempts=5, expected_tasks=tasks_100, sample_mode=True
+    )
+    assert s_samp["is_official_benchmark"] is False
+    assert s_samp["evaluation_scope"] == "sample_subset"
+    assert "gdp_pdf_score" not in s_samp["metrics"]
+    assert s_samp["metrics"]["gdp_pdf_sample_score"] == pytest.approx(1.0)

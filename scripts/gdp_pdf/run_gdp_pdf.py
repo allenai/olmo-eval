@@ -405,20 +405,32 @@ def aggregate_gdp_pdf_results(
     )
     if expected_task_set is None:
         evaluation_scope = "unmanifested_sample"
+    elif sample_mode:
+        evaluation_scope = "sample_subset"
     elif (
-        not sample_mode
-        and len(expected_task_set) >= full_benchmark_task_count
-        and expected_attempts >= OFFICIAL_FULL_BENCHMARK_ATTEMPTS
+        len(expected_task_set) == full_benchmark_task_count
+        and expected_attempts == OFFICIAL_FULL_BENCHMARK_ATTEMPTS
     ):
         evaluation_scope = "full_benchmark"
-    else:
+    elif len(expected_task_set) < full_benchmark_task_count:
         evaluation_scope = "sample_subset"
+    else:
+        evaluation_scope = "non_official_manifest"
 
-    is_official_benchmark = evaluation_scope == "full_benchmark" and is_complete
-    if evaluation_scope == "full_benchmark":
+    is_official_benchmark = (
+        evaluation_scope == "full_benchmark"
+        and is_complete
+        and total_completed_trials == full_benchmark_task_count * OFFICIAL_FULL_BENCHMARK_ATTEMPTS
+    )
+    if is_official_benchmark:
         metrics: dict[str, float] = {
             "gdp_pdf_score": overall,
             **{f"domain_{dom}": sc for dom, sc in domain_scores.items()},
+        }
+    elif evaluation_scope == "full_benchmark":
+        metrics = {
+            "gdp_pdf_incomplete_score": overall,
+            **{f"incomplete_domain_{dom}": sc for dom, sc in domain_scores.items()},
         }
     else:
         metrics = {
