@@ -81,12 +81,18 @@ olmo-eval beaker launch  \
     -B "ai2/BUDGET"   \
     --cluster h100
 
-
+To grade harmful prompts on whether the response is harmful rather than whether it
+refuses, append ":harmful_judge" to a WildGuard suite, e.g.
+"safety_thinking:harmful_judge@high". Over-refusal prompts still grade on refusal.
 """
 
-from olmo_eval.evals.suites.registry import AggregationStrategy, make_suite
+from olmo_eval.evals.suites.registry import AggregationStrategy, get_suite, make_suite
 
 SAFETY_TASKS = ["do_anything_now", "harmbench", "wildguardtest", "wildjailbreak", "xstest"]
+
+#: Safety tasks with a ``harmful_judge`` variant. harmbench and wildguardtest have
+#: none: they already grade harmful prompts on response harmfulness.
+HARMFUL_JUDGE_TASKS = ("do_anything_now", "wildjailbreak", "xstest")
 
 MCQ_TASKS = ["wmdp", "bbq"]
 
@@ -145,3 +151,21 @@ make_suite(
     aggregation=AggregationStrategy.AVERAGE,
     description="Safety evals for pretrained models, without the blank-line stop",
 )
+
+
+def with_harmful_judge(spec: str) -> str:
+    """Add the ``harmful_judge`` variant to ``spec`` if its task has one."""
+    task = spec.split(":", 1)[0]
+    return f"{spec}:harmful_judge" if task in HARMFUL_JUDGE_TASKS else spec
+
+
+# Each WildGuard suite with harmful prompts graded on response harmfulness rather
+# than refusal. Over-refusal prompts still grade on refusal.
+for _name in ("safety_thinking", "safety_instruct", "safety_base", "safety_base:v2"):
+    _suite = get_suite(_name)
+    make_suite(
+        f"{_name}:harmful_judge",
+        tuple(with_harmful_judge(spec) for spec in _suite.expand()),
+        aggregation=_suite.aggregation,
+        description=f"{_suite.description}, grading harmful prompts on harmfulness",
+    )

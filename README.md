@@ -322,11 +322,12 @@ config = HarnessConfig(
 | `scaffold` | `str \| None` | `None` | Execution scaffold (e.g., `openai_agents`) |
 | `max_turns` | `int \| None` | `None` | Max turns for multi-turn execution |
 | `max_concurrency` | `int \| None` | `None` | Concurrent executions |
+| `loglikelihood_concurrency` | `int \| None` | `None` (`64` in the `default` preset) | Most loglikelihood requests a worker keeps in flight, below the overall limit. Applies to providers that send requests one at a time (`vllm_server`, `litellm`); in-process engines ignore it |
 | `scoring_concurrency` | `int \| None` | `None` | Max concurrent scoring operations |
 | `sandboxes` | `tuple[SandboxConfig, ...]` | `()` | Sandbox configurations for isolated tool execution |
 | `scaffold_kwargs` | `dict[str, Any]` | `{}` | Scaffold-specific options (e.g., `enable_compaction`) |
 | `metrics` | `MetricsConfig \| None` | `None` | Inference metrics collection config |
-| `batching` | `BatchConfig \| None` | `None` | Batching strategy configuration |
+| `batching` | `BatchConfig \| None` | `None` (`auto` in the `default` preset) | Batching strategy: `batched`, `streaming`, or `auto`, which streams with 256 requests in flight on a `vllm_server` the run starts (unless `provider.max_concurrency` sets a limit) and is batched on an external server (`provider.base_url`) and on every other provider |
 | `max_hard_failure_rate` | `float \| None` | `None` | The failure budget: fraction of a task's instances allowed to produce no output or have no scored output before the task is marked failed, its metrics are withheld and the run exits non-zero (default `0.05`). `1.0` never fails a run on partial failures; a task with nothing scored still fails |
 | `required_secrets` | `tuple[str, ...]` | `()` | Required environment variables |
 
@@ -1133,6 +1134,18 @@ read calibration only from stated confidences. Prefer the `:v2` suites for new r
 under those names. A `:v2` suite needs a provider that records whether each trace closed
 (SGLang, inline vLLM, or a vLLM server that returns token ids or logprobs): an output
 with no such evidence is left unscored.
+
+Small dev has a `:v2` version too: `posttrain:small:dev:v2`, `posttrain:small:dev:multi_turn:v2`
+and `posttrain:small:dev:chat_ruler:v2`. Its rows are the same as v1's. The budgets are longer
+because v1's reads were cut short at 32,768 tokens. Sampled rows run at 65,536 tokens
+(`:..._t10_64k`), and HMMT, OMEGA, IFEval OOD and Multi-IF at 131,072 (`:..._t10_128k`),
+which keeps every Small checkpoint and size peer read so far within 2% cap-hit where a
+budget can. Chat RULER+ runs at 1,024. HMMT and LiveCodeBench lite are read through their
+`v2` variants, which do not score an unfinished trace, so they need the same provider evidence
+as the `:v2` test suites. Serve each v2 suite with a context of at least its longest prompt
+plus its largest budget (`-o provider.max_model_len=N`); 262,272, which RULER+ at 256K
+already needs, covers both. In the multi-turn suite a turn's prompt includes the earlier
+turns and their replies. The agentic jobs beside it serve `-K max_model_len=131072`.
 
 The suites name no provider, but the engine is part of what a score measures: compare
 scores only between runs on the same provider, and record it with each run. When the rest

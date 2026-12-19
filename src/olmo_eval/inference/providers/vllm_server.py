@@ -382,8 +382,11 @@ class VLLMServerProvider(InferenceProvider):
             add_bos_token: Optional provider-level BOS override for local tokenization paths.
                 This matches the old oe-eval-internal runtime behavior and is not forwarded
                 as a vLLM server CLI argument.
-            prompt_logprobs: Number of prompt logprobs to request for loglikelihood scoring.
-                Defaults to 5 in the current runtime.
+            prompt_logprobs: Number of top prompt logprobs to request for loglikelihood
+                scoring. Defaults to 1, as the inline vLLM provider uses. vLLM always
+                returns the prompt token's own logprob alongside the top ones, so 1 is
+                enough for the summed logprob and for is_greedy; a larger value only
+                adds response payload for the server to detokenize and serialize.
             completion_use_prompt_token_ids: If True, locally tokenize completion prompts
                 and send token IDs to /completions instead of raw prompt strings.
             completion_client_side_stop_trim: If True, trim completion text at the first
@@ -403,7 +406,7 @@ class VLLMServerProvider(InferenceProvider):
         self.max_retries = max_retries
         self.chat_template_kwargs = chat_template_kwargs
         self._add_bos_token = add_bos_token
-        self._prompt_logprobs = prompt_logprobs if prompt_logprobs is not None else 5
+        self._prompt_logprobs = prompt_logprobs if prompt_logprobs is not None else 1
         self._completion_use_prompt_token_ids = bool(completion_use_prompt_token_ids)
         self._completion_client_side_stop_trim = bool(completion_client_side_stop_trim)
         self._completion_sentencepiece_cleanup = bool(completion_sentencepiece_cleanup)

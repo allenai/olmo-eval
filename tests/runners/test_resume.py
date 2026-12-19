@@ -954,6 +954,7 @@ class TestHeaders:
         base = progress_module.harness_hash(config())
         scheduling = config(
             max_concurrency=7,
+            loglikelihood_concurrency=5,
             scoring_concurrency=3,
             sandbox_pool_instances=4,
             sandbox_pool_min_instances=2,

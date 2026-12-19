@@ -97,6 +97,7 @@ HARNESS_CONFIG_FIELDS = frozenset(
         "required_secrets",
         "max_turns",
         "max_concurrency",
+        "loglikelihood_concurrency",
         "scoring_concurrency",
         "scoring_process_pools",
         "sandboxes",

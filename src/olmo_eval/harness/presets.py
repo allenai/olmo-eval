@@ -34,6 +34,11 @@ serper_fetch_webpage_content before answering. Quote only text copied from
 fetched page content, and do not invent citations."""
 
 
+# Loglikelihood requests in flight per worker. On H100 and B300, MMLU RC ran 1.1-1.4x faster
+# at 64 than at 32, and HellaSwag RC ran about 2x slower at 256 than at 64.
+DEFAULT_LOGLIKELIHOOD_CONCURRENCY = 64
+
+
 # TODO(undfined): Remove reference to beaker
 def _get_logs_dir() -> str:
     """Get the logs directory based on environment."""
@@ -78,13 +83,19 @@ class HarnessPresets:
 
     @lazy
     def default(name: str) -> HarnessConfig:
-        """Default preset with vllm_server and batched processing."""
+        """Default preset with vllm_server and at most 64 loglikelihood requests in flight.
+
+        Batching is ``auto``: streaming with 256 requests in flight on a vllm_server the run
+        starts, and batched on an external server (``base_url``), on in-process engines such
+        as SGLang and on API providers.
+        """
 
         return HarnessConfig(
             name=name,
             provider=ProviderConfig(kind=ProviderKind.VLLM_SERVER),
             metrics=MetricsConfig(),
-            batching=BatchConfig.batched(),
+            batching=BatchConfig.auto(),
+            loglikelihood_concurrency=DEFAULT_LOGLIKELIHOOD_CONCURRENCY,
         )
 
     @lazy
@@ -104,7 +115,8 @@ class HarnessPresets:
             name=name,
             provider=ProviderConfig(kind=ProviderKind.VLLM_SERVER),
             metrics=MetricsConfig(),
-            batching=BatchConfig.batched(),
+            batching=BatchConfig.auto(),
+            loglikelihood_concurrency=DEFAULT_LOGLIKELIHOOD_CONCURRENCY,
             auxiliary_providers={
                 AUTOAIS_PROVIDER: ProviderConfig(
                     kind=ProviderKind.HF,

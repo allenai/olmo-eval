@@ -321,6 +321,25 @@ class TestEndToEndOrdering:
 
         assert config.harness_config.provider.force_download is True
 
+    def test_a_run_without_harness_runs_as_the_default_preset(self):
+        """Its request limits and metrics come from the default preset."""
+        from olmo_eval.cli.run.config import RunConfigBuilder
+        from olmo_eval.harness.presets import get_harness_preset
+
+        def build(preset: str | None):
+            return RunConfigBuilder(
+                model="allenai/Olmo-3-1025-7B",
+                task=("hellaswag",),
+                output_dir="/tmp/results",
+                harness_preset=preset,
+            ).build()
+
+        config = build(None).harness_config
+        assert config == build("default").harness_config
+        assert config.loglikelihood_concurrency == 64
+        assert config.batching == get_harness_preset("default").batching
+        assert config.metrics is not None
+
     def test_max_tokens_null_override_reaches_sampling_params_as_none(self):
         """``-o max_tokens=null`` should clear the cap and not send the string "null"."""
         from olmo_eval.cli.run.config import RunConfigBuilder

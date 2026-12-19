@@ -4,8 +4,9 @@ This module provides configurable batching strategies that control how
 items are grouped and sent to the inference provider.
 
 Strategies:
-    - batched: Process items in chunks with continuous dispatch (default)
+    - batched: Process items in chunks with continuous dispatch
     - streaming: No batching, stream directly to provider (all-at-once)
+    - auto: streaming on vllm_server, batched elsewhere (the default preset's)
 
 Example:
     >>> from olmo_eval.runners.asynq.batching import BatchConfig, get_strategy
@@ -16,6 +17,7 @@ Example:
 from .base import BatchingStrategy
 from .batched import BatchedStrategy
 from .config import (
+    AUTO_STREAMING_MAX_IN_FLIGHT,
     DEFAULT_CHUNK_SIZE,
     DEFAULT_CHUNK_TIMEOUT,
     BatchConfig,
@@ -50,6 +52,8 @@ def get_strategy(
     }
 
     strategy_cls = strategies.get(config.strategy)
+    if config.strategy == BatchStrategy.AUTO:
+        raise ValueError("Resolve an auto batch config for its provider before running it")
     if strategy_cls is None:
         raise ValueError(
             f"Unknown batch strategy: {config.strategy}. Available: {list(strategies.keys())}"
@@ -62,6 +66,7 @@ __all__ = [
     # Config
     "BatchConfig",
     "BatchStrategy",
+    "AUTO_STREAMING_MAX_IN_FLIGHT",
     "DEFAULT_CHUNK_SIZE",
     "DEFAULT_CHUNK_TIMEOUT",
     # Strategies

@@ -35,6 +35,28 @@ def main() -> None:
     take_upload_credentials_from_env()
 
 
+def entrypoint() -> None:
+    """The `olmo-eval` console script: `main`, with a forced exit for a process that fails.
+
+    A failed run that started in-process vLLM workers can be kept alive by a thread or child
+    process that never ends, and on Beaker the job then holds its GPUs until stopped by hand
+    and `--retries` never fires. The exit watchdog is armed here, where the process exits,
+    with the code it exits with; callers that run `main` in-process (tests) never arm it.
+    """
+    from olmo_eval.common.shutdown import force_exit_after
+
+    try:
+        main()
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else (0 if e.code is None else 1)
+        if code:
+            force_exit_after(code)
+        raise
+    except BaseException:
+        force_exit_after(1)
+        raise
+
+
 # Register command groups
 main.add_command(run)
 main.add_command(beaker)

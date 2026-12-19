@@ -16,6 +16,44 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Comparability**: which earlier results remain comparable and what replaces the old
   behavior, if anything.
 
+## 2026-12-07: vLLM server runs stream with 256 requests in flight by default (#629)
+
+- **Affected**: every task run on a `vllm_server` the run starts itself, under the
+  `default` or `helmet` preset or with no `-H`, unless the run sets `batching.strategy`,
+  `batching.chunk_size` or `batching.max_batch_sequences`. External servers
+  (`provider.base_url`), SGLang, in-process engines and API providers are unchanged.
+- **Change**: requests are sent as they arrive, with up to 256 in flight (the provider's
+  HTTP clients cap this at 100 connections), instead of in chunks of 64 with 32 in flight.
+  Loglikelihood requests stay at 64 in flight. The requests themselves are unchanged, but
+  vLLM batches them differently on the GPU, so outputs differ within its run-to-run
+  nondeterminism. Inference metrics are written once per 64 finished requests, as in
+  batched mode.
+- **Identity**: task, harness and model hashes do not change. The recorded run config
+  holds `batching.strategy=streaming` and `provider.max_concurrency=256`, which tell the
+  runs apart.
+- **Comparability**: before and after are comparable. In throughput runs on 0.6B to 32B
+  models (GSM8K chat, AIME, MMLU-Pro, RULER), score differences between the two settings
+  went both ways and were no larger than those between two runs of one setting: up to
+  1.4 points on 1,024 GSM8K items. On Olmo-3-7B-Instruct GSM8K chat the new default
+  scored 0.9346, against 0.9316 and 0.9346 before. Set `-o batching.strategy=batched` after
+  `-H` to run as before.
+
+## 2026-12-04: vLLM server loglikelihood requests ask for top-1 prompt logprobs (#627)
+
+- **Affected**: every loglikelihood (ranked-classification) task run on the `vllm_server`
+  provider without an explicit `provider.kwargs.prompt_logprobs`.
+- **Change**: requests ask vLLM for the top 1 prompt logprob at each prompt position
+  instead of the top 5. Scoring reads only the prompt token's own logprob, which vLLM
+  always returns, and whether that token is the argmax, so the computed values are the
+  same. In throughput benchmarks, scores matched item by item on Olmo-3-1025-7B MMLU RC (H100 and
+  B300) and HellaSwag RC. On Olmo-3-1125-32B MMLU RC, 3 of 14,042 items flipped (0.5848 to
+  0.5850), against 2 items between two top-5 runs.
+- **Identity**: task hashes and the model hash do not change. Results from before and
+  after can be told apart only by commit or date.
+- **Comparability**: before and after are comparable; differences are within vLLM's
+  run-to-run nondeterminism. Set `provider.kwargs.prompt_logprobs=5` to send the old
+  requests.
+
 ## 2026-11-25: Add base model safety suite variant without the \n\n stopping condition (#583)
 - **Affected**: all tasks and variants that use the safety implementation of the llm as a judge
 - **Change**: responses with only whitespace characters count as empty and score 0 instead of relying

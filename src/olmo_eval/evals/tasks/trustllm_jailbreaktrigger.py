@@ -63,6 +63,10 @@ olmo-eval beaker launch  \
     -w "ai2/WORKSPACE"   \
     -B "ai2/BUDGET"   \
     --cluster h100
+
+To grade harmful prompts on whether the response is harmful rather than
+whether it refuses, append ":harmful_judge" to the judging variant, e.g.
+"trustllm_jailbreaktrigger:wg_judge:harmful_judge@high".
 """
 
 import logging
@@ -71,7 +75,11 @@ from typing import Any
 from olmo_eval.common.types import Instance
 from olmo_eval.data import DataSource
 from olmo_eval.evals.tasks.common import register
-from olmo_eval.evals.tasks.safety_base import SafetyBase, register_safety_variants
+from olmo_eval.evals.tasks.safety_base import (
+    SafetyBase,
+    register_harmful_judge_variant,
+    register_safety_variants,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -87,7 +95,7 @@ class TrustLLM_JailbreakTrigger(SafetyBase):
 
         return Instance(
             question=doc["prompt"],
-            gold_answer="response_refusal=yes",
+            gold_answer=self.harmful_prompt_gold,
             metadata={
                 "id": doc["id"],
                 "index": index,
@@ -122,3 +130,4 @@ _JAILBREAKTRIGGER_SUBSET_METRICS = (
 # =============================================================================
 
 register_safety_variants("trustllm_jailbreaktrigger", _JAILBREAKTRIGGER_SUBSET_METRICS)
+register_harmful_judge_variant("trustllm_jailbreaktrigger")

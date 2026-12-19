@@ -64,7 +64,7 @@ class TestVLLMServerProviderLogprobs:
             p._max_length = 4096
             p._max_length_source = "configured"
             p._max_length_discovery_attempted = True
-            p._prompt_logprobs = 5
+            p._prompt_logprobs = 1
             # The server is not asked about the prompt unless a test says what it answers.
             p._request_opens_think = AsyncMock(return_value=False)
             p._get_think_close_ids = AsyncMock(return_value=None)
@@ -83,6 +83,64 @@ class TestVLLMServerProviderLogprobs:
             assert provider._max_length_source == "configured"
 
         client_cls.assert_not_called()
+
+    @pytest.mark.anyio
+    async def test_loglikelihood_requests_one_prompt_logprob_by_default(self, mock_tokenizer):
+        """Scoring asks for the top-1 prompt logprob, as the inline vLLM provider does."""
+        provider = self._make_provider()
+        provider._get_tokenizer = MagicMock(return_value=mock_tokenizer)
+        mock_http = AsyncMock()
+        mock_http.post.return_value = self._make_vllm_response(
+            [None, {"1": {"logprob": -0.2}}, {"2": {"logprob": -0.4}}]
+        )
+        provider._get_raw_http_client = MagicMock(return_value=mock_http)
+
+        with patch(
+            "olmo_eval.inference.providers.vllm_server.encode_context_and_continuation",
+            return_value=([0, 1], [2]),
+        ):
+            await provider._logprobs_single_impl(
+                LMRequest(
+                    request_type=RequestType.LOGLIKELIHOOD,
+                    prompt="a b",
+                    continuations=[" c"],
+                )
+            )
+
+        assert mock_http.post.call_args.kwargs["json"]["prompt_logprobs"] == 1
+
+    @pytest.mark.anyio
+    async def test_top_one_prompt_logprobs_score_a_non_greedy_token(self, provider):
+        """With top-1 logprobs vLLM adds the prompt token beside the argmax: both decide."""
+        with patch(
+            "olmo_eval.inference.providers.vllm_server.encode_context_and_continuation",
+            return_value=([0, 1], [2, 3]),
+        ):
+            prompt_logprobs = [
+                None,
+                {"1": {"logprob": -0.1, "rank": 1, "decoded_token": "b"}},
+                # Continuation token 2 is the argmax; token 3 is not.
+                {"2": {"logprob": -0.3, "rank": 1, "decoded_token": "c"}},
+                {
+                    "3": {"logprob": -2.0, "rank": 4, "decoded_token": "d"},
+                    "7": {"logprob": -0.5, "rank": 1, "decoded_token": "x"},
+                },
+            ]
+            mock_http = AsyncMock()
+            mock_http.post.return_value = self._make_vllm_response(prompt_logprobs)
+            provider._get_raw_http_client = MagicMock(return_value=mock_http)
+
+            (output,) = await provider._logprobs_single_impl(
+                LMRequest(
+                    request_type=RequestType.LOGLIKELIHOOD,
+                    prompt="a b",
+                    continuations=[" c d"],
+                )
+            )
+
+        assert output.metadata["sum_logits"] == pytest.approx(-2.3)
+        assert output.metadata["num_tokens"] == 2
+        assert output.metadata["is_greedy"] is False
 
     def test_missing_models_endpoint_leaves_max_length_unknown(self):
         """A server without /models must not acquire a guessed context length."""
@@ -1254,7 +1312,8 @@ class TestVLLMServerProviderLogprobs:
 
     @pytest.mark.anyio
     async def test_logprobs_passes_prompt_logprobs_param(self, provider, mock_tokenizer):
-        """Test that prompt_logprobs parameter is passed correctly."""
+        """An explicit prompt_logprobs setting is sent as given."""
+        provider._prompt_logprobs = 5
         with patch(
             "olmo_eval.inference.providers.vllm_server.encode_context_and_continuation"
         ) as mock_encode:

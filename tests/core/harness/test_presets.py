@@ -42,6 +42,7 @@ class TestHarnessPresets:
         assert config.name == "default"
         assert config.tool_names == ()
         assert config.max_turns is None
+        assert config.loglikelihood_concurrency == 64
 
     def test_get_dr_tulu_preset(self):
         """Test getting the dr_tulu preset."""

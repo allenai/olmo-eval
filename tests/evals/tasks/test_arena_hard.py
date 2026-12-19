@@ -87,6 +87,15 @@ class TestRegistration:
             assert source.data_files == "data/arena-hard-v2.0/question.jsonl"
         assert get_suite("arena_hard_v2").expand() == TASKS
 
+    def test_emoji_incidence_suite_adds_only_a_secondary_metric(self):
+        specs = tuple(f"{name}:v2:emoji_incidence" for name in TASKS)
+        assert get_suite("arena_hard_v2:v2:emoji_incidence").expand() == specs
+        for name, spec in zip(TASKS, specs, strict=True):
+            base = get_task(f"{name}:v2").config
+            config = get_task(spec).config
+            assert config.metrics[-1].name == "emoji_incidence"
+            assert replace(config, metrics=config.metrics[:-1]) == base
+
     def test_judge_defaults_and_secrets(self, task):
         assert task.config.judge_model == ARENA_HARD_DEFAULT_JUDGE_MODEL
         assert task.config.judge_max_tokens == ARENA_HARD_JUDGE_MAX_TOKENS
@@ -354,6 +363,70 @@ class TestScoring:
 
 
 class TestMetrics:
+    @pytest.mark.parametrize("name", TASKS)
+    @pytest.mark.anyio
+    async def test_emoji_incidence_pools_completed_final_answers(self, name, monkeypatch):
+        spec = f"{name}:v2:emoji_incidence"
+        task = _task(spec)
+        mixed = _response(
+            task,
+            "<think>✅</think>Plain text with ©, ™, 1 and ⚠\ufe0e.",
+            "Flags 🇺🇸 and a keycap 1️⃣.",
+            "A joined emoji 👩🏽‍💻.",
+            "Truncated with emoji ✅",
+        )
+        mixed.outputs[-1].metadata["finish_reason"] = "length"
+        plain = _response(task, "Plain text.", uid="q2")
+        unfinished = _response(task, "<think>✅")
+        judge, calls = _scripted_judge(*(["[[A=B]]"] * 10))
+        use_judge(monkeypatch, judge)
+
+        responses = [mixed, plain, unfinished]
+        await task.score_responses(responses)
+        result = compute_task_metrics(spec, task, responses, {}, len(responses), 0.0)
+
+        assert len(calls) == 10
+        assert result.error is None
+        assert result.metrics["emoji_incidence"] == {"emoji_incidence": 0.5}
+        assert result.metrics["truncation_rate"] == {"arena_hard_judge": pytest.approx(1 / 12)}
+        predictions = build_predictions(responses, metrics=task.config.metrics)
+        assert predictions[0]["instance_metrics"]["emoji_incidence"] == {
+            "emoji_incidence": pytest.approx(2 / 3)
+        }
+        assert predictions[1]["instance_metrics"]["emoji_incidence"] == {"emoji_incidence": 0.0}
+        assert "emoji_incidence" not in predictions[2]["instance_metrics"]
+        assert "emoji_incidence" not in task.compute_metrics([unfinished])
+
+    @pytest.mark.anyio
+    async def test_emoji_incidence_includes_completed_answers_when_judge_fails(self, monkeypatch):
+        spec = "arena_hard_v2:hard_prompt:v2:emoji_incidence"
+        task = _task(spec)
+        task.baseline_answers = {f"q{i}": BASELINE for i in range(100)}
+        responses = [
+            _response(task, "Answer with emoji ✅", uid="q0"),
+            *(_response(task, f"Plain answer {i}.", uid=f"q{i}") for i in range(1, 100)),
+        ]
+
+        # q0 fails judge parsing on all retries; q1..q99 are judged as ties.
+        async def judge(prompt: str, **kwargs) -> str:
+            if "Answer with emoji ✅" in prompt:
+                return "no verdict here"
+            return "[[A=B]]"
+
+        use_judge(monkeypatch, judge)
+
+        await task.score_responses(responses)
+        result = compute_task_metrics(spec, task, responses, {}, len(responses), 0.0)
+
+        assert result.error is None
+        assert result.instances_unscored == 1
+        assert result.metrics["win_rate"] == {"arena_hard_judge": pytest.approx(0.5)}
+        assert result.metrics["emoji_incidence"] == {"emoji_incidence": pytest.approx(0.01)}
+        assert result.predictions is not None
+        assert result.predictions[0]["instance_metrics"]["emoji_incidence"] == {
+            "emoji_incidence": 1.0
+        }
+
     @pytest.mark.anyio
     async def test_win_rate_pools_weighted_battles_and_slices_subcategories(
         self, task, monkeypatch

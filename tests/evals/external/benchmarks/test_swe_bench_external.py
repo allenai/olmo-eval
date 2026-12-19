@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
+import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -12,6 +15,7 @@ from unittest import mock
 
 from parameterized import parameterized
 
+from olmo_eval.common.types.trajectory import AgentTrajectory
 from olmo_eval.evals.external.benchmarks.swe_bench import eval as swe_eval
 from olmo_eval.evals.external.benchmarks.swe_bench import grader as swe_grader
 from olmo_eval.evals.external.benchmarks.swe_bench.loader import select_instances
@@ -575,7 +579,7 @@ class TestExecuteOracle(unittest.TestCase):
         grade = swe_grader.GradeResult(resolved=True, patch_applied=True, tests_ran=True)
 
         async def fake_agent(
-            _self: Any, _manager: Any, instance: SWEBenchInstance, *_: Any
+            _self: Any, _manager: Any, instance: SWEBenchInstance, *_: Any, **__: Any
         ) -> None:
             if instance.instance_id == "owner__repo-3":
                 raise RuntimeError("connection refused")
@@ -644,9 +648,11 @@ class TestExecuteOracle(unittest.TestCase):
 
 
 class TestRunInstanceAgent(unittest.TestCase):
-    def _run(self, agent_error: Exception) -> swe_eval.InstanceResult:
+    def _run(
+        self, agent_error: Any, start_error: Exception | None = None
+    ) -> swe_eval.InstanceResult:
         manager = mock.MagicMock()
-        manager.start = mock.AsyncMock()
+        manager.start = mock.AsyncMock(side_effect=start_error)
         manager.stop = mock.AsyncMock()
         grade = swe_grader.GradeResult(resolved=False, patch_applied=True)
         with (
@@ -679,6 +685,65 @@ class TestRunInstanceAgent(unittest.TestCase):
         self.assertIsNone(result.error)
         self.assertEqual(result.patch, GOLD_PATCH)
 
+    def test_a_cut_off_agent_still_logs_the_replies_it_got(self) -> None:
+        async def cut_off(*_: Any, progress: Any) -> None:
+            progress.steps = 1
+            progress.timing.append({"step": 1, "completion_tokens": 9, "finish_reason": "length"})
+            progress.in_flight = True
+            raise TimeoutError
+
+        result = self._run(cut_off)
+        self.assertEqual(result.completion_reason, "agent_timeout")
+        self.assertEqual(result.patch, GOLD_PATCH)
+        meta = result.trajectory.metadata
+        self.assertTrue(meta["partial"])
+        self.assertTrue(meta["in_flight_request"])
+        self.assertEqual(meta["steps"], 1)
+        self.assertEqual(meta["timing"][0]["completion_tokens"], 9)
+
+    def test_a_failed_agent_run_still_logs_the_replies_it_got(self) -> None:
+        async def failing(*_: Any, progress: Any) -> None:
+            progress.steps = 2
+            progress.timing.extend({"step": i, "completion_tokens": 4} for i in (1, 2))
+            raise RuntimeError("boom")
+
+        result = self._run(failing)
+        self.assertEqual(result.error, "agent_error: boom")
+        meta = result.trajectory.metadata
+        self.assertTrue(meta["partial"])
+        self.assertFalse(meta["in_flight_request"])
+        self.assertEqual(meta["steps"], 2)
+
+    def test_an_agent_cut_off_on_its_first_request_still_logs_it(self) -> None:
+        async def stuck(*_: Any, progress: Any) -> None:
+            progress.in_flight = True
+            raise TimeoutError
+
+        result = self._run(stuck)
+        self.assertEqual(result.completion_reason, "agent_timeout")
+        meta = result.trajectory.metadata
+        self.assertTrue(meta["partial"])
+        self.assertTrue(meta["in_flight_request"])
+        self.assertEqual(meta["steps"], 0)
+
+    def test_an_agent_that_fails_on_its_first_request_still_logs_it(self) -> None:
+        async def failing(*_: Any, progress: Any) -> None:
+            progress.in_flight = True
+            raise RuntimeError("server gone")
+
+        result = self._run(failing)
+        self.assertEqual(result.error, "agent_error: server gone")
+        meta = result.trajectory.metadata
+        self.assertTrue(meta["partial"])
+        self.assertTrue(meta["in_flight_request"])
+
+    def test_a_sandbox_that_fails_to_start_logs_no_partial_trajectory(self) -> None:
+        run_agent = mock.AsyncMock()
+        result = self._run(run_agent, start_error=RuntimeError("no container"))
+        run_agent.assert_not_awaited()
+        self.assertEqual(result.error, "sandbox_error: no container")
+        self.assertEqual(result.trajectory, AgentTrajectory(turns=()))
+
     def test_context_overflow_still_grades_partial_patch(self) -> None:
         result = self._run(RuntimeError("maximum context length is 40960 tokens"))
         self.assertEqual(result.completion_reason, "context_exceeded")
@@ -687,7 +752,7 @@ class TestRunInstanceAgent(unittest.TestCase):
         self.assertTrue(result.grade.patch_applied)
 
     def test_grading_failure_overrides_an_earlier_model_error(self) -> None:
-        async def model_error(*args: Any) -> None:
+        async def model_error(*args: Any, **_: Any) -> None:
             args[-1].error = "model_error: refusal"
 
         manager = mock.MagicMock()
@@ -861,6 +926,8 @@ class TestImageTimeout(unittest.TestCase):
         self.assertFalse(result.resolved)
         run_agent.assert_not_awaited()
         self.assertEqual(get_image.call_args.kwargs["timeout"], 900.0)
+        # The agent never started, so the instance logs no partial trajectory.
+        self.assertEqual(result.trajectory, AgentTrajectory(turns=()))
         remove.assert_called_once()
 
 
@@ -1006,7 +1073,7 @@ class TestVanilluxAgent(unittest.TestCase):
     def test_vanillux_gets_a_grace_period_past_the_agent_timeout(
         self, scaffold: str, expected: str
     ) -> None:
-        async def slow_agent(*_args: Any) -> None:
+        async def slow_agent(*_args: Any, **_: Any) -> None:
             await asyncio.sleep(0.3)
             _args[-1].completion_reason = "submitted"
 
@@ -1033,6 +1100,74 @@ class TestVanilluxAgent(unittest.TestCase):
                 )
             )
         self.assertEqual(result.completion_reason, expected)
+
+
+_NEVER_READY_RUNTIME = """#!/bin/sh
+# A container runtime whose containers never answer: "run" keeps the attached
+# stdout open without serving anything, like a container whose server is up but
+# unreachable. Every other subcommand succeeds.
+if [ "$1" = run ]; then
+    echo $$ > "$(dirname "$0")/run.pid"
+    exec sleep 300
+fi
+exit 0
+"""
+
+
+@unittest.skipIf(os.name != "posix", "needs a POSIX shell for the fake runtime")
+class TestRuntimeNeverReady(unittest.TestCase):
+    """A sandbox that never becomes ready fails its instance instead of hanging the run.
+
+    On 2026-12-04 SWE-bench and TB Lite jobs on one node stopped for five hours
+    once max_concurrency runtime starts had timed out. SWE-ReX logged the
+    container's output with a blocking read of the still-attached pipe, so each
+    timed-out start held its concurrency slot forever (fixed by
+    OwnedDockerDeployment, which drains the pipe).
+    """
+
+    def test_instance_fails_with_sandbox_error_and_the_container_is_stopped(self) -> None:
+        try:
+            import swerex  # noqa: F401
+        except ImportError:
+            self.skipTest("swe-rex is not installed")
+
+        real_config = swe_eval.SWEBenchVerifiedExternalEval._sandbox_config
+
+        def quick_start_config(self: Any, *args: Any) -> Any:
+            return dataclasses.replace(real_config(self, *args), startup_timeout=1.0)
+
+        with tempfile.TemporaryDirectory() as bin_dir:
+            runtime = Path(bin_dir) / "podman"
+            runtime.write_text(_NEVER_READY_RUNTIME)
+            runtime.chmod(0o755)
+            with (
+                mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}),
+                mock.patch(
+                    "olmo_eval.harness.sandbox.image.get_swerex_image", return_value="never-ready"
+                ),
+                mock.patch("olmo_eval.harness.sandbox.image.remove_swerex_image"),
+                mock.patch.object(
+                    swe_eval.SWEBenchVerifiedExternalEval, "_sandbox_config", quick_start_config
+                ),
+            ):
+                start = time.monotonic()
+                result = asyncio.run(
+                    asyncio.wait_for(
+                        swe_eval.SWEBenchVerifiedExternalEval()._run_instance(
+                            _instance(), mock.MagicMock(), swe_eval.SWEBenchArgs(), "podman"
+                        ),
+                        timeout=60,
+                    )
+                )
+                elapsed = time.monotonic() - start
+            pid = int((Path(bin_dir) / "run.pid").read_text())
+
+        self.assertLess(elapsed, 30)
+        self.assertTrue((result.error or "").startswith("sandbox_error"), result.error)
+        self.assertTrue(result.harness_failed)
+        self.assertFalse(result.resolved)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
 
 
 class TestRegistration(unittest.TestCase):

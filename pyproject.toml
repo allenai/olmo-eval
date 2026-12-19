@@ -161,7 +161,7 @@ sglang = [
 ]
 
 [project.scripts]
-olmo-eval = "olmo_eval.cli:main"
+olmo-eval = "olmo_eval.cli:entrypoint"
 
 [tool.uv]
 package = true
