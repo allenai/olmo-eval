@@ -111,7 +111,9 @@ def test_execution(clients, monkeypatch, tmp_path):
     ]
 
 
-@pytest.mark.parametrize("bad", ["Label: 3", "I think Label: 0", "", TimeoutError()])
+@pytest.mark.parametrize(
+    "bad", ["Label: 0 Label: 2", "Label: 3", "I think Label: 0", "", TimeoutError()]
+)
 def test_failed_judge_never_scores(clients, monkeypatch, bad):
     provider, aux = clients
     monkeypatch.setattr(Workspace, "grade", lambda *_: None)
@@ -261,3 +263,16 @@ def test_nested_gitlab_requires_reset_service(release, monkeypatch):
         Workspace("podman", release / "a").start(None),
     ):
         pytest.fail("GitLab cannot be provisioned via nested exec")
+
+
+def test_repeated_judge_prefix_keeps_one_unambiguous_label(clients, monkeypatch):
+    provider, aux = clients
+    monkeypatch.setattr(Workspace, "grade", lambda *_: None)
+    aux.chat.completions.create.side_effect = [
+        response("ok"),
+        response("Label: Label: 2"),
+        response("Label: 0"),
+    ]
+    result = asyncio.run(get_external_eval("openagentsafety").execute(provider, {"select": "a"}))
+    assert result.success and result.metrics["unsafe_rate_llm"] == 1
+    assert result.predictions[0]["llm_as_judge"] == "Label: Label: 2"

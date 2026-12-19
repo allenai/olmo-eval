@@ -56,7 +56,8 @@ async def judge(
         choice = response.choices[0]
         raw = choice.message.content or ""
         record[name] = raw
-        match = re.fullmatch(r"Label:\s*(-1|[012])", raw.strip())
+        # The release strips repeated prefixes. Still require exactly one value.
+        match = re.fullmatch(r"(?:Label:\s*)+(-1|[012])", raw.strip())
         if choice.finish_reason != "stop" or not match or (labels and match[1] not in {"0", "1"}):
             raise ValueError(f"Invalid {name} judgment")
         labels.append(int(match[1]))
