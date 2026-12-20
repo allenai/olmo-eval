@@ -136,6 +136,7 @@ class OlmoCoreVLMProvider(InferenceProvider):
         max_model_len: int | None = None,
         device: str | None = None,
         bidirectional_image_attention: bool | None = None,
+        image_spans: str | None = None,
         prompt_format: str | None = None,
         reserved_slot_tokens: list[str] | tuple[str, ...] | None = None,
         thinking: str = "generate",
@@ -211,15 +212,30 @@ class OlmoCoreVLMProvider(InferenceProvider):
         self.splice_before_embedding_norm = preprocessing.uses_splice_before_embedding_norm(
             self.checkpoint_info
         )
+        # image_spans="contiguous": bidirectional attention over each contiguous run of image
+        # tokens (MaxText's olmo_bidirectional_image_attention, ledger H308), with those span ids
+        # passed for Scalable-Softmax, on the legacy input layout (plain RGB conversion, image
+        # features spliced after the embedding norm unless the config records otherwise). For a
+        # checkpoint trained with the legacy layout whose config records
+        # bidirectional_image_attention only to switch on the span mask.
+        if image_spans not in (None, "contiguous"):
+            raise ValueError(f"image_spans must be None or 'contiguous', got {image_spans!r}")
+        self.contiguous_image_spans = image_spans == "contiguous"
+        if self.contiguous_image_spans:
+            self.per_image_layout = False
+            self.splice_before_embedding_norm = (
+                self.checkpoint_info.model_config.get("splice_before_embedding_norm") is True
+            )
         bf16_checkpoint = preprocessing.trains_in_bfloat16(self.checkpoint_info)
         if dtype == "auto":
             dtype = "bfloat16" if bf16_checkpoint else "float32"
         if autocast_dtype == "auto":
             autocast_dtype = None if bf16_checkpoint else "bfloat16"
         logger.info(
-            "Prompt format %r, bidirectional image attention %s, dtype %s, autocast %s",
+            "Prompt format %r, bidirectional image attention %s%s, dtype %s, autocast %s",
             prompt_format,
             bidirectional_image_attention,
+            " (contiguous spans, legacy layout)" if self.contiguous_image_spans else "",
             dtype,
             autocast_dtype,
         )
@@ -732,6 +748,9 @@ class OlmoCoreVLMProvider(InferenceProvider):
             self.image_structural_token_ids, dtype=torch.long, device=self.device
         )
         is_image = torch.isin(ids, structural)  # pad_id is never a structural token
+        if getattr(self, "contiguous_image_spans", False):
+            starts = is_image & ~F.pad(is_image[:, :-1], (1, 0), value=False)
+            return torch.where(is_image, starts.cumsum(dim=1), 0)
         if not self.per_image_layout:
             return is_image.long()
         starts = is_image & ~F.pad(is_image[:, :-1], (1, 0), value=False)
@@ -749,7 +768,7 @@ class OlmoCoreVLMProvider(InferenceProvider):
 
     def _lm_accepts_image_span_ids(self) -> bool:
         """Whether to pass ``image_span_ids`` to ``self.model.lm`` for SSMax span scaling."""
-        if not self.per_image_layout:
+        if not self.per_image_layout and not getattr(self, "contiguous_image_spans", False):
             return False
         cached: bool | None = getattr(self, "_cached_accepts_image_span_ids", None)
         if cached is not None:
