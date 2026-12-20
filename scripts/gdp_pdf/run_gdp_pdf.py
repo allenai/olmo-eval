@@ -169,23 +169,48 @@ def _parse_trial_result(
     reward = float(raw_reward)
     if not math.isfinite(reward) or reward < 0.0 or reward > 1.0:
         return None, f"reward_out_of_bounds:{raw_reward!r}"
-    passed = 1.0 if reward >= 1.0 - 1e-9 else 0.0
+    passed = 1.0 if reward == 1.0 else 0.0
     return (passed, reward, False), None
 
 
-def _attempt_id_from_result(result: dict[str, Any], trial_dir: Path) -> str:
-    """Extract a canonical attempt identifier to detect duplicated attempts for a task."""
-    for key in ("trial_id", "trial_name", "attempt_id"):
+_PER_TASK_ATTEMPT_KEYS = ("id", "trial_id", "trial_name", "attempt_id", "run_id", "uuid")
+_GLOBAL_TRIAL_IDENTITY_KEYS = ("id", "trial_id", "run_id", "uuid")
+
+
+def _attempt_identities_from_result(
+    result: dict[str, Any], trial_dir: Path
+) -> tuple[str, list[tuple[str, str]], list[tuple[str, str]]]:
+    """Extract canonical attempt identifier plus ALL per-task and global trial identities.
+
+    Prevents duplicate-trial spoofing where two directories reuse ``trial_name``, ``attempt_id``,
+    ``id``/``uuid``, or share a ``trial_id`` across distinct directories or tasks.
+    """
+    per_task: list[tuple[str, str]] = []
+    global_ids: list[tuple[str, str]] = []
+    primary: str | None = None
+    for key in _PER_TASK_ATTEMPT_KEYS:
         val = result.get(key)
+        norm: str | None = None
         if isinstance(val, str) and val.strip():
-            return val.strip()
-        if isinstance(val, int) and not isinstance(val, bool):
-            return str(val)
-    if "__" in trial_dir.name:
-        suffix = trial_dir.name.split("__", 1)[1].strip()
-        if suffix:
-            return suffix
-    return trial_dir.name
+            norm = val.strip()
+        elif isinstance(val, int) and not isinstance(val, bool):
+            norm = str(val)
+        if norm is not None:
+            per_task.append((key, norm))
+            if key in _GLOBAL_TRIAL_IDENTITY_KEYS:
+                global_ids.append((key, norm))
+            if primary is None:
+                primary = f"{key}={norm}"
+    dir_suffix = (
+        trial_dir.name.split("__", 1)[1].strip()
+        if "__" in trial_dir.name and trial_dir.name.split("__", 1)[1].strip()
+        else trial_dir.name
+    )
+    if not per_task:
+        per_task.append(("dir_suffix", dir_suffix))
+    if primary is None:
+        primary = dir_suffix
+    return primary, per_task, global_ids
 
 
 def discover_expected_tasks(tasks_path: Path) -> list[str]:
@@ -287,8 +312,12 @@ def aggregate_gdp_pdf_results(
     """
     if expected_attempts < 1:
         raise ValueError(f"expected_attempts must be >= 1, got {expected_attempts}")
-    if full_benchmark_task_count < 1:
-        raise ValueError(f"full_benchmark_task_count must be >= 1, got {full_benchmark_task_count}")
+    if full_benchmark_task_count != OFFICIAL_FULL_BENCHMARK_TASK_COUNT:
+        raise ValueError(
+            f"Official GDP.pdf v1.1 requires exactly {OFFICIAL_FULL_BENCHMARK_TASK_COUNT} tasks; "
+            f"overriding full_benchmark_task_count={full_benchmark_task_count} is not permitted "
+            "(use sample_mode=True for non-official subsets)."
+        )
     if not job_dir.is_dir():
         raise FileNotFoundError(f"Harbor job directory not found: {job_dir}")
 
@@ -343,6 +372,8 @@ def aggregate_gdp_pdf_results(
 
     by_task: dict[str, list[tuple[float, float, bool]]] = collections.defaultdict(list)
     seen_attempt_ids: dict[str, set[str]] = collections.defaultdict(set)
+    seen_task_identity_pairs: dict[str, set[tuple[str, str]]] = collections.defaultdict(set)
+    seen_global_trial_identities: dict[tuple[str, str], str] = {}
     unscored_by_task: dict[str, list[str]] = collections.defaultdict(list)
     unscored_trial_dirs: list[str] = []
     malformed_result_files: list[str] = []
@@ -375,12 +406,26 @@ def aggregate_gdp_pdf_results(
             malformed_result_reasons[trial_dir.name] = err_reason or "malformed_result"
             unscored_by_task[task_id].append(trial_dir.name)
             continue
-        att_id = _attempt_id_from_result(data, trial_dir)
-        if att_id in seen_attempt_ids[task_id]:
-            duplicate_attempt_trials.append(f"{trial_dir.name} (attempt={att_id})")
+        att_id, task_identities, global_identities = _attempt_identities_from_result(
+            data, trial_dir
+        )
+        dup_reasons: list[str] = []
+        for ident_pair in task_identities:
+            if ident_pair in seen_task_identity_pairs[task_id]:
+                dup_reasons.append(f"task_{ident_pair[0]}={ident_pair[1]}")
+        for g_pair in global_identities:
+            if g_pair in seen_global_trial_identities:
+                prev_dir = seen_global_trial_identities[g_pair]
+                dup_reasons.append(f"global_{g_pair[0]}={g_pair[1]} (conflicts with {prev_dir})")
+        if dup_reasons:
+            duplicate_attempt_trials.append(f"{trial_dir.name} ({', '.join(dup_reasons)})")
             unscored_by_task[task_id].append(trial_dir.name)
             continue
         seen_attempt_ids[task_id].add(att_id)
+        for ident_pair in task_identities:
+            seen_task_identity_pairs[task_id].add(ident_pair)
+        for g_pair in global_identities:
+            seen_global_trial_identities[g_pair] = trial_dir.name
         by_task[task_id].append(parsed_trial)
 
     observed_tasks = set(by_task) | set(unscored_by_task)
@@ -520,13 +565,13 @@ def aggregate_gdp_pdf_results(
     official_manifest_verified = False
     if (
         expected_task_set is not None
-        and len(expected_task_set) == full_benchmark_task_count
+        and len(expected_task_set) == OFFICIAL_FULL_BENCHMARK_TASK_COUNT
         and expected_attempts == OFFICIAL_FULL_BENCHMARK_ATTEMPTS
         and OFFICIAL_V1_1_PUBLIC_SAMPLE_TASKS.issubset(expected_task_set)
     ):
         if canonical_v1_1_set is not None:
             official_manifest_verified = (
-                len(canonical_v1_1_set) == full_benchmark_task_count
+                len(canonical_v1_1_set) == OFFICIAL_FULL_BENCHMARK_TASK_COUNT
                 and OFFICIAL_V1_1_PUBLIC_SAMPLE_TASKS.issubset(canonical_v1_1_set)
                 and expected_task_set == canonical_v1_1_set
             )
@@ -539,7 +584,7 @@ def aggregate_gdp_pdf_results(
         evaluation_scope = "sample_subset"
     elif official_manifest_verified:
         evaluation_scope = "full_benchmark"
-    elif len(expected_task_set) < full_benchmark_task_count:
+    elif len(expected_task_set) < OFFICIAL_FULL_BENCHMARK_TASK_COUNT:
         evaluation_scope = "sample_subset"
     else:
         evaluation_scope = "non_official_manifest"
@@ -548,7 +593,8 @@ def aggregate_gdp_pdf_results(
         evaluation_scope == "full_benchmark"
         and official_manifest_verified
         and is_complete
-        and total_completed_trials == full_benchmark_task_count * OFFICIAL_FULL_BENCHMARK_ATTEMPTS
+        and total_completed_trials
+        == OFFICIAL_FULL_BENCHMARK_TASK_COUNT * OFFICIAL_FULL_BENCHMARK_ATTEMPTS
     )
     if is_official_benchmark:
         metrics: dict[str, float] = {

@@ -641,3 +641,81 @@ def test_adversarial_invalid_rewards_missing_reward_and_duplicate_attempts(tmp_p
     assert len(s_dup["duplicate_attempt_trials"]) == 1
     assert s_dup["task_scores"][tid]["distinct_attempts"] == 4
     assert s_dup["task_scores"][tid]["pass_rate"] == pytest.approx(0.8)
+
+
+def test_aggregate_blocks_task_count_override_near_one_rewards_and_cross_key_duplicate_ids(
+    tmp_path: Path,
+) -> None:
+    """Negative controls for the three remaining GDP.pdf audit findings:
+    1. Overriding `full_benchmark_task_count` (e.g. to 2) MUST raise ValueError
+       and never qualify as official.
+    2. Near-one rewards (`0.9999999999`, `0.9999999995`) MUST NOT score as passed
+       (`== 1.0` strictly).
+    3. Duplicate trial identities across secondary keys (`trial_name`, `attempt_id`, `id`)
+       OR across distinct tasks (`trial_id` reused on task B) MUST be rejected.
+    """
+    sample_2 = sorted(_MOD.OFFICIAL_V1_1_PUBLIC_SAMPLE_TASKS)
+    sha_2 = _MOD.compute_task_manifest_sha256(sample_2)
+    j_ov = tmp_path / "override_2"
+    j_ov.mkdir()
+    for tid in sample_2:
+        for k in range(1, 6):
+            _write_trial(j_ov, f"{tid}__t{k}", tid, reward=1.0, trial_id=f"{tid}_id_{k}")
+    with pytest.raises(ValueError, match="overriding full_benchmark_task_count"):
+        _MOD.aggregate_gdp_pdf_results(
+            j_ov,
+            expected_attempts=5,
+            expected_tasks=sample_2,
+            official_v1_1_manifest_sha256=sha_2,
+            full_benchmark_task_count=2,
+        )
+
+    # 2. Near-one rewards MUST score 0.0 (only exact 1 / 1.0 passes!)
+    tid = "engineering_62d86273"
+    j_near = tmp_path / "near_one"
+    j_near.mkdir()
+    for k, rw in enumerate([1, 1.0, 0.9999999999, 0.9999999995, 0.999999], start=1):
+        _write_trial(j_near, f"{tid}__t{k}", tid, reward=rw, trial_id=f"near_{k}")
+    s_near = _MOD.aggregate_gdp_pdf_results(j_near, expected_attempts=5, expected_tasks=[tid])
+    assert s_near["is_complete"] is True
+    assert s_near["task_scores"][tid]["pass_rate"] == pytest.approx(0.4)
+    assert s_near["task_scores"][tid]["mean_criteria_reward"] > 0.999
+
+    # 3a. Secondary identity key collision within same task (distinct trial_id, SAME attempt_id!)
+    j_sec = tmp_path / "dup_secondary_key"
+    j_sec.mkdir()
+    for k in range(1, 6):
+        d = j_sec / f"{tid}__t{k}"
+        d.mkdir()
+        payload = {
+            "task_name": tid,
+            "trial_id": f"unique_tid_{k}",
+            "attempt_id": 1 if k in (1, 5) else k,
+            "verifier_result": {"rewards": {"reward": 1.0}},
+        }
+        (d / "result.json").write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate_attempt_trials"):
+        _MOD.aggregate_gdp_pdf_results(j_sec, expected_attempts=5, expected_tasks=[tid])
+
+    # 3b. Cross-task global trial_id / UUID reuse MUST also be rejected!
+    tid2 = "finance_investing_14482bbd"
+    j_glob = tmp_path / "dup_global_trial_id"
+    j_glob.mkdir()
+    for k in range(1, 6):
+        _write_trial(j_glob, f"{tid}__t{k}", tid, reward=1.0, trial_id=f"shared_uuid_{k}")
+        # Reuse shared_uuid_1 on tid2!
+        _write_trial(
+            j_glob,
+            f"{tid2}__t{k}",
+            tid2,
+            reward=1.0,
+            trial_id="shared_uuid_1" if k == 1 else f"tid2_uuid_{k}",
+        )
+    with pytest.raises(ValueError, match="duplicate_attempt_trials"):
+        _MOD.aggregate_gdp_pdf_results(j_glob, expected_attempts=5, expected_tasks=[tid, tid2])
+    s_glob = _MOD.aggregate_gdp_pdf_results(
+        j_glob, expected_attempts=5, expected_tasks=[tid, tid2], allow_incomplete=True
+    )
+    assert s_glob["is_complete"] is False
+    assert len(s_glob["duplicate_attempt_trials"]) == 1
+    assert "global_trial_id=shared_uuid_1" in s_glob["duplicate_attempt_trials"][0]
