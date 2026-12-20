@@ -140,7 +140,9 @@ def test_aggregate_requires_manifest_for_single_task_5_attempt_run(tmp_path: Pat
     assert summary["metrics"]["gdp_pdf_sample_score"] == pytest.approx(1.0)
 
 
-def test_aggregate_distinguishes_sample_subset_vs_full_benchmark(tmp_path: Path) -> None:
+def test_aggregate_distinguishes_sample_subset_vs_full_benchmark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # 2-task manifested run -> complete sample_subset, NOT official full_benchmark!
     tasks_dir = _make_tasks_dir(tmp_path, ["engineering_62d86273", "finance_investing_14482bbd"])
     job_dir = tmp_path / "job"
@@ -199,7 +201,18 @@ def test_aggregate_distinguishes_sample_subset_vs_full_benchmark(tmp_path: Path)
     assert unpinned_summary["evaluation_scope"] == "non_official_manifest"
     assert "gdp_pdf_score" not in unpinned_summary["metrics"]
 
-    # With pinned canonical v1.1 manifest (or matching SHA-256) -> official full_benchmark!
+    # Without repository-pinned OFFICIAL_V1_1_MANIFEST_SHA256, caller self-certification MUST fail!
+    with pytest.raises(ValueError, match="independently pinned"):
+        _MOD.aggregate_gdp_pdf_results(
+            full_job,
+            expected_attempts=5,
+            expected_tasks_manifest=full_manifest,
+            official_v1_1_manifest=full_manifest,
+        )
+
+    # With repository-pinned OFFICIAL_V1_1_MANIFEST_SHA256 -> official full_benchmark!
+    full_sha = _MOD.compute_task_manifest_sha256(full_ids)
+    monkeypatch.setattr(_MOD, "OFFICIAL_V1_1_MANIFEST_SHA256", full_sha)
     full_summary = _MOD.aggregate_gdp_pdf_results(
         full_job,
         expected_attempts=5,
@@ -367,12 +380,13 @@ def test_aggregate_rejects_unexpected_task_even_with_allow_incomplete(tmp_path: 
 
 
 def test_aggregate_never_emits_official_metric_on_incomplete_empty_oversized_or_sample(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Official `gdp_pdf_score` / `domain_*` keys MUST ONLY be emitted for complete runs
-    verified against a pinned canonical v1.1 100-task identity and 5 distinct attempts."""
+    verified against repository-pinned canonical v1.1 100-task identity & 5 distinct attempts."""
     tasks_100 = _canonical_v1_1_fixture_ids()
     pinned_sha = _MOD.compute_task_manifest_sha256(tasks_100)
+    monkeypatch.setattr(_MOD, "OFFICIAL_V1_1_MANIFEST_SHA256", pinned_sha)
 
     # 1. Empty job dir with pinned canonical 100-task manifest under allow_incomplete=True
     empty_dir = tmp_path / "empty_official"
@@ -488,10 +502,10 @@ def test_aggregate_never_emits_official_metric_on_incomplete_empty_oversized_or_
 
 
 def test_adversarial_invented_ids_same_size_substitution_and_empty_results(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Adversarial controls: 100 invented IDs, same-size 1-task swap, missing canonical public
-    IDs, and 500 empty `{}` result objects MUST ALL be rejected from official scoring."""
+    """Adversarial controls: 100 invented IDs, caller self-certification, same-size 1-task swap,
+    missing canonical public IDs, and 500 empty `{}` result objects MUST ALL be rejected."""
     canon_ids = _canonical_v1_1_fixture_ids()
     canon_sha = _MOD.compute_task_manifest_sha256(canon_ids)
 
@@ -510,17 +524,38 @@ def test_adversarial_invented_ids_same_size_substitution_and_empty_results(
     assert s_inv["evaluation_scope"] == "non_official_manifest"
     assert "gdp_pdf_score" not in s_inv["metrics"]
 
-    # Even if someone pins a fake digest for 100 invented IDs lacking the 2 real public v1.1 tasks!
+    # Caller trying to self-certify via official_v1_1_manifest_sha256 while unpinned MUST raise!
     fake_sha = _MOD.compute_task_manifest_sha256(invented_ids)
+    with pytest.raises(ValueError, match="not independently trusted"):
+        _MOD.aggregate_gdp_pdf_results(
+            inv_dir,
+            expected_attempts=5,
+            expected_tasks=invented_ids,
+            official_v1_1_manifest_sha256=fake_sha,
+        )
+
+    # Even if OFFICIAL_V1_1_MANIFEST_SHA256 were pinned to invented IDs lacking the 2 public tasks:
+    monkeypatch.setattr(_MOD, "OFFICIAL_V1_1_MANIFEST_SHA256", fake_sha)
     s_inv_pinned = _MOD.aggregate_gdp_pdf_results(
         inv_dir,
         expected_attempts=5,
         expected_tasks=invented_ids,
-        official_v1_1_manifest_sha256=fake_sha,
     )
     assert s_inv_pinned["is_official_benchmark"] is False
     assert s_inv_pinned["official_manifest_verified"] is False
     assert "gdp_pdf_score" not in s_inv_pinned["metrics"]
+
+    # Pin the canonical v1.1 digest in the module for the remaining substitution/empty-obj checks.
+    monkeypatch.setattr(_MOD, "OFFICIAL_V1_1_MANIFEST_SHA256", canon_sha)
+
+    # Caller passing a mismatched digest against the repository-pinned digest MUST raise!
+    with pytest.raises(ValueError, match="does not match repository-pinned"):
+        _MOD.aggregate_gdp_pdf_results(
+            inv_dir,
+            expected_attempts=5,
+            expected_tasks=invented_ids,
+            official_v1_1_manifest_sha256=fake_sha,
+        )
 
     # B. Same-size (100-task) substitution: swap 1 of 100 tasks against pinned canonical v1.1 set
     swapped_ids = sorted(canon_ids[:-1] + ["domain0_ffffffff"])
@@ -719,3 +754,128 @@ def test_aggregate_blocks_task_count_override_near_one_rewards_and_cross_key_dup
     assert s_glob["is_complete"] is False
     assert len(s_glob["duplicate_attempt_trials"]) == 1
     assert "global_trial_id=shared_uuid_1" in s_glob["duplicate_attempt_trials"][0]
+
+
+def test_aggregate_blocks_cross_alias_duplicate_ids_null_exceptions_and_self_certified_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression tests for the three final GDP.pdf audit findings:
+    1. Duplicate identity appearing under `trial_id` in one record and `id` in another (on a
+       full 500-trial run!) MUST be caught and blocked from official scoring.
+    2. A single trial legitimately echoing its own UUID under both `id` and `trial_id` MUST pass.
+    3. Null-only / metadata-only exception payloads (`{"exception": null}`, `{"type": null}`,
+       `{"occurred_at": "..."}`, `"null"`) MUST NOT count as completed failed attempts.
+    4. Caller-supplied `official_v1_1_tasks` / `official_v1_1_manifest` / digest CANNOT
+       self-certify official `gdp_pdf_score` when `OFFICIAL_V1_1_MANIFEST_SHA256` is unset.
+    """
+    canon_ids = _canonical_v1_1_fixture_ids()
+    canon_sha = _MOD.compute_task_manifest_sha256(canon_ids)
+
+    # 4. Self-certified manifest MUST raise when OFFICIAL_V1_1_MANIFEST_SHA256 is None!
+    assert _MOD.OFFICIAL_V1_1_MANIFEST_SHA256 is None
+    j_self = tmp_path / "self_cert_500"
+    j_self.mkdir()
+    for tid in canon_ids:
+        for k in range(1, 6):
+            _write_trial(j_self, f"{tid}__t{k}", tid, reward=1.0, trial_id=f"{tid}_uid_{k}")
+    with pytest.raises(ValueError, match="independently pinned"):
+        _MOD.aggregate_gdp_pdf_results(
+            j_self,
+            expected_attempts=5,
+            expected_tasks=canon_ids,
+            official_v1_1_tasks=canon_ids,
+        )
+
+    # Now pin OFFICIAL_V1_1_MANIFEST_SHA256 in module code to test 500-trial official path.
+    monkeypatch.setattr(_MOD, "OFFICIAL_V1_1_MANIFEST_SHA256", canon_sha)
+
+    # 1. Cross-alias duplicate on a 500-trial fixture: record 0 uses `trial_id`, another uses `id`!
+    j_alias = tmp_path / "cross_alias_500"
+    j_alias.mkdir()
+    for ti, tid in enumerate(canon_ids):
+        for k in range(1, 6):
+            d = j_alias / f"{tid}__t{k}"
+            d.mkdir()
+            payload: dict = {
+                "task_name": tid,
+                "exception_info": None,
+                "verifier_result": {"rewards": {"reward": 1.0}},
+            }
+            if ti == 0 and k == 1:
+                payload["trial_id"] = "CROSS-ALIAS-DUP-001"
+            elif ti == 1 and k == 1:
+                # Same identity under `id` with different case -> MUST be caught!
+                payload["id"] = "cross-alias-dup-001"
+            else:
+                payload["trial_id"] = f"unique_{ti}_{k}"
+            (d / "result.json").write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate_attempt_trials"):
+        _MOD.aggregate_gdp_pdf_results(j_alias, expected_attempts=5, expected_tasks=canon_ids)
+    s_alias = _MOD.aggregate_gdp_pdf_results(
+        j_alias, expected_attempts=5, expected_tasks=canon_ids, allow_incomplete=True
+    )
+    assert s_alias["is_complete"] is False
+    assert s_alias["is_official_benchmark"] is False
+    assert "gdp_pdf_score" not in s_alias["metrics"]
+    assert len(s_alias["duplicate_attempt_trials"]) == 1
+    assert "global_id=cross-alias-dup-001" in s_alias["duplicate_attempt_trials"][0]
+
+    # 2. Same-record self-echoing (`id == trial_id` on one record) MUST pass cleanly!
+    tid0 = canon_ids[0]
+    j_echo = tmp_path / "same_record_echo"
+    j_echo.mkdir()
+    for k in range(1, 6):
+        d = j_echo / f"{tid0}__t{k}"
+        d.mkdir()
+        uid = f"trial-uuid-{k}"
+        payload = {
+            "task_name": tid0,
+            "id": uid,
+            "trial_id": uid,
+            "exception_info": None,
+            "verifier_result": {"rewards": {"reward": 1.0}},
+        }
+        (d / "result.json").write_text(json.dumps(payload), encoding="utf-8")
+    s_echo = _MOD.aggregate_gdp_pdf_results(j_echo, expected_attempts=5, expected_tasks=[tid0])
+    assert s_echo["is_complete"] is True
+    assert s_echo["duplicate_attempt_trials"] == []
+
+    # 3. Null-only / meaningless exception payloads MUST NEVER count as completed failed attempts!
+    bad_exc_payloads: list[tuple[str, object]] = [
+        ("null_exception_key", {"exception": None}),
+        ("null_type_empty_msg", {"type": None, "message": ""}),
+        ("whitespace_traceback", {"traceback": "   ", "exception_type": None}),
+        ("timestamp_only", {"occurred_at": "2026-12-20T06:00:00Z", "exception_type": None}),
+        ("unrelated_key", {"unrelated": "something"}),
+        ("nested_null_dict", {"exception": {"type": None, "message": "   "}}),
+        ("literal_null_str", "null"),
+        ("whitespace_str", "   "),
+    ]
+    for label, bad_exc in bad_exc_payloads:
+        j_exc = tmp_path / f"null_exc_{label}"
+        j_exc.mkdir()
+        for k in range(1, 5):
+            _write_trial(j_exc, f"{tid0}__t{k}", tid0, reward=1.0, trial_id=f"{label}_{k}")
+        d5 = j_exc / f"{tid0}__t5"
+        d5.mkdir()
+        (d5 / "result.json").write_text(
+            json.dumps(
+                {
+                    "task_name": tid0,
+                    "trial_id": f"{label}_5",
+                    "exception_info": bad_exc,
+                    "verifier_result": None,
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="malformed_result_files"):
+            _MOD.aggregate_gdp_pdf_results(j_exc, expected_attempts=5, expected_tasks=[tid0])
+        s_bad = _MOD.aggregate_gdp_pdf_results(
+            j_exc, expected_attempts=5, expected_tasks=[tid0], allow_incomplete=True
+        )
+        assert s_bad["is_complete"] is False, f"{label} should not be complete"
+        assert s_bad["num_errored_trials"] == 0, f"{label} should not count as errored trial"
+        assert s_bad["malformed_result_reasons"][f"{tid0}__t5"] == (
+            "invalid_exception_info_without_evidence"
+        )

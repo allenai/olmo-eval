@@ -131,13 +131,63 @@ def build_harbor_command(
     return cmd
 
 
+_EXCEPTION_EVIDENCE_KEYS: frozenset[str] = frozenset(
+    {
+        "type",
+        "exception_type",
+        "exc_type",
+        "error_type",
+        "class",
+        "name",
+        "exception",
+        "error",
+        "message",
+        "exception_message",
+        "exc_message",
+        "error_message",
+        "traceback",
+        "exception_traceback",
+        "stacktrace",
+        "stack_trace",
+        "detail",
+        "reason",
+        "cause",
+    }
+)
+_NULL_LIKE_STRINGS: frozenset[str] = frozenset({"none", "null", "n/a", "false"})
+
+
+def _has_meaningful_exception_value(val: Any) -> bool:
+    """Return True iff ``val`` contains meaningful non-null, non-empty exception text."""
+    if isinstance(val, str):
+        s = val.strip()
+        return bool(s) and s.lower() not in _NULL_LIKE_STRINGS
+    if isinstance(val, list):
+        return any(_has_meaningful_exception_value(item) for item in val)
+    if isinstance(val, dict):
+        return any(_has_meaningful_exception_value(sub_v) for sub_v in val.values())
+    return False
+
+
 def _has_genuine_exception_info(result: dict[str, Any]) -> bool:
-    """Return True iff ``result`` records a genuine Harbor trial exception."""
+    """Return True iff ``result`` records meaningful Harbor trial exception evidence.
+
+    Null-only payloads (e.g. ``{"exception": null}``), empty dicts/strings, placeholder
+    ``"null"``/``"none"`` strings, and metadata-only dicts without an exception type,
+    message, or traceback return ``False``.
+    """
     exc = result.get("exception_info")
-    if isinstance(exc, dict):
-        return len(exc) > 0
     if isinstance(exc, str):
-        return bool(exc.strip())
+        return _has_meaningful_exception_value(exc)
+    if isinstance(exc, dict):
+        if not exc:
+            return False
+        return any(
+            isinstance(k, str)
+            and k.strip().lower() in _EXCEPTION_EVIDENCE_KEYS
+            and _has_meaningful_exception_value(v)
+            for k, v in exc.items()
+        )
     return False
 
 
@@ -147,16 +197,20 @@ def _parse_trial_result(
     """Validate and score a single Harbor ``result.json`` payload per official GDP.pdf rules.
 
     Returns ``((passed_0_or_1, criteria_reward, errored), error_reason)``.
-    - Genuine Harbor exceptions (non-empty ``exception_info``) are preserved as valid failed
-      attempts ``(0.0, 0.0, True)``.
+    - Genuine Harbor exceptions (``exception_info`` with meaningful exception evidence) are
+      preserved as valid failed attempts ``(0.0, 0.0, True)``.
+    - Non-null ``exception_info`` payloads lacking meaningful exception evidence (such as
+      ``{"exception": null}``, ``{}``, or empty strings) are rejected as malformed.
     - Empty result objects, missing rewards without an explicit ``exception_info``, boolean
       rewards (``True``/``False``), non-numeric or non-finite values (``NaN``/``Inf``), and
       rewards outside ``[0.0, 1.0]`` are rejected as malformed (returns ``(None, reason)``).
     """
     if not result:
         return None, "empty_result_object"
-    if _has_genuine_exception_info(result):
-        return (0.0, 0.0, True), None
+    if result.get("exception_info") is not None:
+        if _has_genuine_exception_info(result):
+            return (0.0, 0.0, True), None
+        return None, "invalid_exception_info_without_evidence"
     verifier_result = result.get("verifier_result")
     if not isinstance(verifier_result, dict):
         return None, "missing_verifier_result_without_exception"
@@ -179,14 +233,17 @@ _GLOBAL_TRIAL_IDENTITY_KEYS = ("id", "trial_id", "run_id", "uuid")
 
 def _attempt_identities_from_result(
     result: dict[str, Any], trial_dir: Path
-) -> tuple[str, list[tuple[str, str]], list[tuple[str, str]]]:
-    """Extract canonical attempt identifier plus ALL per-task and global trial identities.
+) -> tuple[str, dict[str, str], dict[str, str]]:
+    """Extract canonical attempt identifier plus alias-normalized per-task and global identities.
 
-    Prevents duplicate-trial spoofing where two directories reuse ``trial_name``, ``attempt_id``,
-    ``id``/``uuid``, or share a ``trial_id`` across distinct directories or tasks.
+    Aliases (``id``, ``trial_id``, ``run_id``, ``uuid`` globally; plus ``trial_name`` and
+    ``attempt_id`` per task) are normalized into shared value namespaces (case-folded and
+    whitespace-stripped), deduplicated within a single record first. This allows a single
+    trial to echo its own identifier across aliases while catching cross-record spoofing
+    where one record sets ``trial_id`` and another reuses the same value under ``id``.
     """
-    per_task: list[tuple[str, str]] = []
-    global_ids: list[tuple[str, str]] = []
+    per_task: dict[str, str] = {}
+    global_ids: dict[str, str] = {}
     primary: str | None = None
     for key in _PER_TASK_ATTEMPT_KEYS:
         val = result.get(key)
@@ -196,9 +253,10 @@ def _attempt_identities_from_result(
         elif isinstance(val, int) and not isinstance(val, bool):
             norm = str(val)
         if norm is not None:
-            per_task.append((key, norm))
+            canon_val = norm.casefold()
+            per_task.setdefault(canon_val, key)
             if key in _GLOBAL_TRIAL_IDENTITY_KEYS:
-                global_ids.append((key, norm))
+                global_ids.setdefault(canon_val, key)
             if primary is None:
                 primary = f"{key}={norm}"
     dir_suffix = (
@@ -207,10 +265,23 @@ def _attempt_identities_from_result(
         else trial_dir.name
     )
     if not per_task:
-        per_task.append(("dir_suffix", dir_suffix))
+        per_task[dir_suffix.casefold()] = "dir_suffix"
     if primary is None:
         primary = dir_suffix
     return primary, per_task, global_ids
+
+
+def _validated_pinned_official_sha256() -> str | None:
+    """Return the validated repository-pinned SHA-256 digest, or ``None`` if unpinned."""
+    raw = (OFFICIAL_V1_1_MANIFEST_SHA256 or "").strip().lower()
+    if not raw:
+        return None
+    if len(raw) != 64 or any(c not in "0123456789abcdef" for c in raw):
+        raise ValueError(
+            "Invalid module-pinned OFFICIAL_V1_1_MANIFEST_SHA256: "
+            f"{OFFICIAL_V1_1_MANIFEST_SHA256!r}"
+        )
+    return raw
 
 
 def discover_expected_tasks(tasks_path: Path) -> list[str]:
@@ -282,7 +353,7 @@ def aggregate_gdp_pdf_results(
     expected_tasks_manifest: Path | None = None,
     official_v1_1_tasks: Iterable[str] | None = None,
     official_v1_1_manifest: Path | None = None,
-    official_v1_1_manifest_sha256: str | None = OFFICIAL_V1_1_MANIFEST_SHA256,
+    official_v1_1_manifest_sha256: str | None = None,
     allow_incomplete: bool = False,
     sample_mode: bool = False,
     full_benchmark_task_count: int = OFFICIAL_FULL_BENCHMARK_TASK_COUNT,
@@ -294,21 +365,23 @@ def aggregate_gdp_pdf_results(
        ``verifier_result.rewards.reward == 1`` (with ``reward`` strictly finite in ``[0, 1]``
        and not a boolean).
     2. Task score = pass rate over ``expected_attempts`` distinct attempts (official: 5).
-    3. Genuine Harbor exceptions (non-empty ``exception_info``) count as failed attempts;
-       empty or malformed ``result.json`` payloads without an explicit exception are rejected.
+    3. Genuine Harbor exceptions (``exception_info`` carrying meaningful type/message/traceback
+       evidence) count as failed attempts; null-only exception payloads, empty dicts, or
+       malformed ``result.json`` payloads without an explicit exception are rejected.
     4. Domain score = unweighted mean of task scores within that domain.
     5. Benchmark score = unweighted mean of all task scores.
 
-    Official v1.1 manifest verification:
-    - Arbitrary manifests (even with 100 invented task IDs) NEVER qualify as official.
+    Official v1.1 manifest verification (independently trusted root):
+    - Caller-supplied manifests or digests NEVER self-certify as official.
     - Official ``gdp_pdf_score`` / ``domain_*`` metrics are emitted ONLY when:
-      (a) an independent canonical GDP.pdf v1.1 task-ID set (``official_v1_1_tasks`` /
-          ``official_v1_1_manifest``) or pinned digest (``official_v1_1_manifest_sha256``) is
-          verified,
+      (a) the repository-pinned ``OFFICIAL_V1_1_MANIFEST_SHA256`` constant is set,
       (b) ``expected_task_set`` has exact size 100, contains the canonical public v1.1 task IDs,
-          and has exact set/digest equality against the pinned canonical v1.1 identity,
-      (c) ``expected_attempts == 5`` with 5 distinct valid attempts per task, zero missing,
-          unexpected, unscored, malformed, or duplicate-attempt trials, and ``sample_mode=False``.
+          and its SHA-256 digest equals the repository-pinned ``OFFICIAL_V1_1_MANIFEST_SHA256``
+          (plus any optional ``official_v1_1_manifest``/``official_v1_1_tasks`` cross-check),
+      (c) ``expected_attempts == 5`` with 5 distinct valid attempts per task (alias-normalized
+          across ``id``/``trial_id``/``run_id``/``uuid``/``trial_name``/``attempt_id``), zero
+          missing, unexpected, unscored, malformed, or duplicate-attempt trials, and
+          ``sample_mode=False``.
     """
     if expected_attempts < 1:
         raise ValueError(f"expected_attempts must be >= 1, got {expected_attempts}")
@@ -329,23 +402,47 @@ def aggregate_gdp_pdf_results(
     if official_v1_1_tasks is not None and official_v1_1_manifest is not None:
         raise ValueError("Pass at most one of official_v1_1_tasks or official_v1_1_manifest.")
 
+    # Official trust root MUST come from repository-pinned OFFICIAL_V1_1_MANIFEST_SHA256;
+    # runtime caller arguments may only cross-check against it, never override or self-certify.
+    pinned_sha = _validated_pinned_official_sha256()
+    caller_sha = (official_v1_1_manifest_sha256 or "").strip().lower() or None
+    if caller_sha is not None:
+        if pinned_sha is None:
+            raise ValueError(
+                "Cannot verify official GDP.pdf v1.1 manifest via caller-supplied "
+                "official_v1_1_manifest_sha256 while module-pinned OFFICIAL_V1_1_MANIFEST_SHA256 "
+                "is unset; caller-supplied digests are not independently trusted."
+            )
+        if caller_sha != pinned_sha:
+            raise ValueError(
+                "Caller-supplied official_v1_1_manifest_sha256 does not match repository-pinned "
+                "OFFICIAL_V1_1_MANIFEST_SHA256."
+            )
+
     canonical_v1_1_set: set[str] | None = None
     canonical_source: str | None = None
-    if official_v1_1_manifest is not None:
-        canonical_v1_1_set = set(load_expected_tasks_manifest(official_v1_1_manifest))
-        canonical_source = f"official_manifest:{official_v1_1_manifest}"
-    elif official_v1_1_tasks is not None:
-        canonical_v1_1_set = {str(t).strip() for t in official_v1_1_tasks if str(t).strip()}
-        canonical_source = "official_v1_1_tasks"
-    pinned_sha = (official_v1_1_manifest_sha256 or "").strip().lower() or None
-    if (
-        canonical_v1_1_set is not None
-        and pinned_sha is not None
-        and compute_task_manifest_sha256(canonical_v1_1_set) != pinned_sha
-    ):
-        raise ValueError(
-            "official_v1_1_tasks/manifest does not match official_v1_1_manifest_sha256."
-        )
+    if official_v1_1_manifest is not None or official_v1_1_tasks is not None:
+        if pinned_sha is None:
+            raise ValueError(
+                "Cannot verify official GDP.pdf v1.1 manifest via caller-supplied "
+                "official_v1_1_manifest/official_v1_1_tasks while module-pinned "
+                "OFFICIAL_V1_1_MANIFEST_SHA256 is unset; official manifest must be "
+                "independently pinned."
+            )
+        if official_v1_1_manifest is not None:
+            canonical_v1_1_set = set(load_expected_tasks_manifest(official_v1_1_manifest))
+            canonical_source = f"pinned_sha256+official_manifest:{official_v1_1_manifest}"
+        else:
+            assert official_v1_1_tasks is not None
+            canonical_v1_1_set = {str(t).strip() for t in official_v1_1_tasks if str(t).strip()}
+            canonical_source = "pinned_sha256+official_v1_1_tasks"
+        if compute_task_manifest_sha256(canonical_v1_1_set) != pinned_sha:
+            raise ValueError(
+                "official_v1_1_tasks/manifest does not match repository-pinned "
+                "OFFICIAL_V1_1_MANIFEST_SHA256."
+            )
+    elif pinned_sha is not None:
+        canonical_source = "pinned_sha256"
 
     expected_task_set: set[str] | None = None
     manifest_source: str | None = None
@@ -372,8 +469,8 @@ def aggregate_gdp_pdf_results(
 
     by_task: dict[str, list[tuple[float, float, bool]]] = collections.defaultdict(list)
     seen_attempt_ids: dict[str, set[str]] = collections.defaultdict(set)
-    seen_task_identity_pairs: dict[str, set[tuple[str, str]]] = collections.defaultdict(set)
-    seen_global_trial_identities: dict[tuple[str, str], str] = {}
+    seen_task_identities: dict[str, dict[str, tuple[str, str]]] = collections.defaultdict(dict)
+    seen_global_trial_identities: dict[str, tuple[str, str]] = {}
     unscored_by_task: dict[str, list[str]] = collections.defaultdict(list)
     unscored_trial_dirs: list[str] = []
     malformed_result_files: list[str] = []
@@ -410,22 +507,27 @@ def aggregate_gdp_pdf_results(
             data, trial_dir
         )
         dup_reasons: list[str] = []
-        for ident_pair in task_identities:
-            if ident_pair in seen_task_identity_pairs[task_id]:
-                dup_reasons.append(f"task_{ident_pair[0]}={ident_pair[1]}")
-        for g_pair in global_identities:
-            if g_pair in seen_global_trial_identities:
-                prev_dir = seen_global_trial_identities[g_pair]
-                dup_reasons.append(f"global_{g_pair[0]}={g_pair[1]} (conflicts with {prev_dir})")
+        for canon_val, key in task_identities.items():
+            if canon_val in seen_task_identities[task_id]:
+                prev_dir, prev_key = seen_task_identities[task_id][canon_val]
+                dup_reasons.append(
+                    f"task_{key}={canon_val} (conflicts with {prev_key} in {prev_dir})"
+                )
+        for canon_val, key in global_identities.items():
+            if canon_val in seen_global_trial_identities:
+                prev_dir, prev_key = seen_global_trial_identities[canon_val]
+                dup_reasons.append(
+                    f"global_{key}={canon_val} (conflicts with {prev_key} in {prev_dir})"
+                )
         if dup_reasons:
             duplicate_attempt_trials.append(f"{trial_dir.name} ({', '.join(dup_reasons)})")
             unscored_by_task[task_id].append(trial_dir.name)
             continue
         seen_attempt_ids[task_id].add(att_id)
-        for ident_pair in task_identities:
-            seen_task_identity_pairs[task_id].add(ident_pair)
-        for g_pair in global_identities:
-            seen_global_trial_identities[g_pair] = trial_dir.name
+        for canon_val, key in task_identities.items():
+            seen_task_identities[task_id][canon_val] = (trial_dir.name, key)
+        for canon_val, key in global_identities.items():
+            seen_global_trial_identities[canon_val] = (trial_dir.name, key)
         by_task[task_id].append(parsed_trial)
 
     observed_tasks = set(by_task) | set(unscored_by_task)
@@ -564,10 +666,12 @@ def aggregate_gdp_pdf_results(
     )
     official_manifest_verified = False
     if (
-        expected_task_set is not None
+        pinned_sha is not None
+        and expected_task_set is not None
         and len(expected_task_set) == OFFICIAL_FULL_BENCHMARK_TASK_COUNT
         and expected_attempts == OFFICIAL_FULL_BENCHMARK_ATTEMPTS
         and OFFICIAL_V1_1_PUBLIC_SAMPLE_TASKS.issubset(expected_task_set)
+        and manifest_sha256 == pinned_sha
     ):
         if canonical_v1_1_set is not None:
             official_manifest_verified = (
@@ -575,8 +679,8 @@ def aggregate_gdp_pdf_results(
                 and OFFICIAL_V1_1_PUBLIC_SAMPLE_TASKS.issubset(canonical_v1_1_set)
                 and expected_task_set == canonical_v1_1_set
             )
-        elif pinned_sha is not None:
-            official_manifest_verified = manifest_sha256 == pinned_sha
+        else:
+            official_manifest_verified = True
 
     if expected_task_set is None:
         evaluation_scope = "unmanifested_sample"
@@ -666,14 +770,9 @@ def main() -> None:
         type=Path,
         default=None,
         help=(
-            "Path to independent canonical 100-task GDP.pdf v1.1 manifest "
-            "required to verify official runs."
+            "Optional local canonical 100-task GDP.pdf v1.1 manifest to cross-check against "
+            "the repository-pinned OFFICIAL_V1_1_MANIFEST_SHA256."
         ),
-    )
-    ap.add_argument(
-        "--official-v1-1-manifest-sha256",
-        default=OFFICIAL_V1_1_MANIFEST_SHA256,
-        help="Pinned SHA-256 digest of sorted canonical 100-task GDP.pdf v1.1 IDs.",
     )
     ap.add_argument("--model", help="LiteLLM model ID (e.g. openai/molmo-v9).")
     ap.add_argument("--llm-host", help="Allowed API hostname (no scheme/path).")
@@ -716,7 +815,6 @@ def main() -> None:
             tasks_path=resolved_tasks_path,
             expected_tasks_manifest=args.expected_tasks_manifest,
             official_v1_1_manifest=args.official_v1_1_manifest,
-            official_v1_1_manifest_sha256=args.official_v1_1_manifest_sha256,
             allow_incomplete=args.allow_incomplete,
             sample_mode=args.sample_mode,
         )
