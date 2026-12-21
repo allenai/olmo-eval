@@ -34,6 +34,14 @@ messages: ``<|start|>assistant to=self<|message|>...<|eom|>`` (reasoning) then
 Images are capped at ``image_tokens`` merged tokens (processor default 4096, native resolution
 below the cap). The template stamps today's date into the system turn; it is pinned to
 :data:`MUSE_CURRENT_DATE` so prompts do not change from day to day.
+Inkling 2 Mini (``model_type`` ``inkling2_loop``, ``thinkingmachines/Inkling-2-Mini``) runs on
+:class:`~olmo_core.nn.vision.inkling2_vl.Inkling2VL` (needs ``transformers >= 5.27`` for its
+processor). Its processor does not resize: each image costs ``ceil(H/40) * ceil(W/40)`` tokens.
+It always reasons; ``reasoning_effort`` (none/minimal/low/medium/high/xhigh/max or a float in
+[0, 0.99], template default ``high`` = 0.9) is a system line. The model writes
+``<|message_model|><|content_thinking|>...<|end_message|>`` then
+``<|message_model|><|content_text|>answer<|end_message|>`` and stops on
+``<|content_model_end_sampling|>``; only the ``content_text`` segments are kept.
 """
 
 from __future__ import annotations
@@ -71,9 +79,16 @@ NEMOTRON_OMNI_MODEL_TYPES = ("NemotronH_Nano_Omni_Reasoning_V3",)
 #: Muse Glimmer checkpoints (OLMo-core ``muse_glimmer_vl``; image + text only).
 MUSE_GLIMMER_MODEL_TYPES = ("muse_glimmer",)
 
+#: Inkling 2 (looped) checkpoints (OLMo-core ``inkling2_vl``).
+INKLING2_MODEL_TYPES = ("inkling2_loop",)
+
 #: Every ``model_type`` this provider loads.
 NATIVE_VL_MODEL_TYPES = (
-    QWEN_VL_MODEL_TYPES + GEMMA4_MODEL_TYPES + NEMOTRON_OMNI_MODEL_TYPES + MUSE_GLIMMER_MODEL_TYPES
+    QWEN_VL_MODEL_TYPES
+    + GEMMA4_MODEL_TYPES
+    + NEMOTRON_OMNI_MODEL_TYPES
+    + MUSE_GLIMMER_MODEL_TYPES
+    + INKLING2_MODEL_TYPES
 )
 
 THINK_CLOSE = "</think>"
@@ -102,6 +117,11 @@ def muse_answer(raw: str) -> tuple[str, bool]:
         body = body.split(end, 1)[0]
     return body.strip(), True
 
+
+#: Inkling 2 ends a response with ``<|content_model_end_sampling|>`` (its eos token).
+INKLING2_STOP_TOKENS = ("<|content_model_end_sampling|>",)
+INKLING2_TEXT_OPEN = "<|content_text|>"
+INKLING2_SEGMENT_CLOSE = "<|end_message|>"
 
 #: Generation-budget kwargs other providers take that mean nothing here.
 _IGNORED_KWARGS = {
@@ -204,6 +224,7 @@ class QwenVLProvider(InferenceProvider):
     gemma4 = False
     nemotron = False
     muse = False
+    inkling2 = False
 
     def __init__(
         self,
@@ -246,6 +267,7 @@ class QwenVLProvider(InferenceProvider):
         self.gemma4 = model_type in GEMMA4_MODEL_TYPES
         self.nemotron = model_type in NEMOTRON_OMNI_MODEL_TYPES
         self.muse = model_type in MUSE_GLIMMER_MODEL_TYPES
+        self.inkling2 = model_type in INKLING2_MODEL_TYPES
         if self.muse:
             from olmo_core.nn.vision.muse_glimmer_vl import load_muse_glimmer_vl_from_hf
 
@@ -255,6 +277,12 @@ class QwenVLProvider(InferenceProvider):
             if image_tokens is not None:
                 # Cap on merged visual tokens per image (processor default 4096).
                 self.processor.image_processor.max_image_tokens = int(image_tokens)
+        elif self.inkling2:
+            from olmo_core.nn.vision.inkling2_vl import load_inkling2_vl_from_hf
+
+            self.model, self.processor = load_inkling2_vl_from_hf(
+                model_name, device=self.device, dtype=torch_dtype
+            )
         elif self.nemotron:
             from olmo_core.nn.vision.nemotron_omni_vl import load_nemotron_omni_vl_from_hf
 
@@ -321,6 +349,8 @@ class QwenVLProvider(InferenceProvider):
                         if self.nemotron
                         else MUSE_STOP_TOKENS
                         if self.muse
+                        else INKLING2_STOP_TOKENS
+                        if self.inkling2
                         else ("<|im_end|>",)
                     )
                 ),
@@ -353,8 +383,9 @@ class QwenVLProvider(InferenceProvider):
         if self.gemma4:
             # Gemma 4 thinks only when asked (``<|think|>`` in the system turn).
             return bool(self.thinking)
-        if self.muse:
-            # Muse Glimmer always reasons (``to=self`` message); effort only sets its length.
+        if self.muse or self.inkling2:
+            # Muse Glimmer and Inkling 2 always reason (Muse: ``to=self`` message; Inkling 2:
+            # even effort "none" does not fully disable it); effort only sets the length.
             return True
         text = self.processor.apply_chat_template(
             [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
@@ -428,6 +459,26 @@ class QwenVLProvider(InferenceProvider):
         wanted = params.max_tokens + (self.thinking_tokens if self.thinking_on else 0)
         return min(wanted, room)
 
+    def _finalize_inkling2(self, generated: list[int], params: SamplingParams) -> LMOutput:
+        """Keep only the ``<|content_text|>`` segments; drop thinking and role tokens."""
+        raw = self.tokenizer.decode(generated, skip_special_tokens=False)
+        parts = [
+            seg.split(INKLING2_SEGMENT_CLOSE, 1)[0] for seg in raw.split(INKLING2_TEXT_OPEN)[1:]
+        ]
+        text = "".join(parts)
+        for stop in params.stop_sequences or ():
+            if stop and stop in text:
+                text = text.split(stop)[0]
+        return LMOutput(
+            text=text.strip(),
+            logprobs=None,
+            metadata={
+                "num_tokens": len(generated),
+                "num_tokens_all": len(generated),
+                "finished_thinking": bool(parts),
+            },
+        )
+
     def _finalize(self, generated: list[int], params: SamplingParams) -> LMOutput:
         if getattr(self, "muse", False):
             text, finished = muse_answer(
@@ -445,6 +496,8 @@ class QwenVLProvider(InferenceProvider):
                     "finished_thinking": finished,
                 },
             )
+        if self.inkling2:
+            return self._finalize_inkling2(generated, params)
         close = getattr(self, "think_close_id", None)
         thought = self.thinking_on or self.gemma4
         if thought and close is not None and close in generated:
@@ -491,7 +544,7 @@ class QwenVLProvider(InferenceProvider):
             pixel_values = inputs.get("pixel_values")
             if pixel_values is not None:
                 pixel_values = pixel_values.to(dtype)
-            if self.gemma4 or self.nemotron or self.muse:
+            if self.gemma4 or self.nemotron or self.muse or self.inkling2:
                 prompt = dict(inputs)
                 if pixel_values is not None:
                     prompt["pixel_values"] = pixel_values

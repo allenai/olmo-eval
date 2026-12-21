@@ -283,3 +283,53 @@ def test_muse_glimmer_loads_with_its_stop_tokens_and_keeps_the_user_answer(monke
     assert out.metadata["finished_thinking"]
     unfinished = provider._finalize([], SamplingParams(max_tokens=16))
     assert unfinished.text == "" and not unfinished.metadata["finished_thinking"]
+
+
+def test_inkling2_loads_with_its_stop_token_and_keeps_only_the_answer(monkeypatch):
+    import sys
+    import types
+
+    from olmo_eval.inference.providers.olmo_core_vlm import qwen_vl
+
+    vocab = [
+        "<|message_model|>",
+        "<|content_thinking|>",
+        "<|end_message|>",
+        "<|content_text|>",
+        "<|content_model_end_sampling|>",
+        "plan",
+        "4",
+        " dogs",
+    ]
+
+    class _Tokenizer:
+        eos_token_id = 4
+        unk_token_id = -1
+        chat_template = "{{ reasoning_effort }}"
+
+        def convert_tokens_to_ids(self, token):
+            return vocab.index(token) if token in vocab else -1
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "".join(vocab[i] for i in ids)
+
+    processor = types.SimpleNamespace(tokenizer=_Tokenizer(), chat_template="reasoning_effort")
+    module = types.ModuleType("olmo_core.nn.vision.inkling2_vl")
+    module.load_inkling2_vl_from_hf = lambda name, device, dtype: (
+        types.SimpleNamespace(lm=object()),
+        processor,
+    )
+    monkeypatch.setitem(sys.modules, "olmo_core.nn.vision.inkling2_vl", module)
+    monkeypatch.setattr(qwen_vl, "_model_type", lambda name: "inkling2_loop")
+
+    provider = QwenVLProvider(
+        "thinkingmachines/Inkling-2-Mini", device="cpu", reasoning_effort="max"
+    )
+    assert provider.inkling2 and provider.thinking_on
+    assert set(provider.stop_token_ids) == {4}
+    out = provider._finalize([0, 1, 5, 2, 0, 3, 6, 7, 2], SamplingParams(max_tokens=10))
+    assert out.text == "4 dogs"
+    assert out.metadata["finished_thinking"]
+    assert not provider._finalize([0, 1, 5], SamplingParams(max_tokens=10)).metadata[
+        "finished_thinking"
+    ]
