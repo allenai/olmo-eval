@@ -10,7 +10,7 @@
 # THINKING (unset = the chat template's default: on for Qwen3.5 >= 9B and the 3.6/3.8 models,
 # off for the small ones; true|false to force), DTYPE (bfloat16), OLMO_CORE_SHA (default: the
 # head of OLMo-core #1007, cached and batched Qwen VL decoding on top of #1003/#1004),
-# IMAGE_TOKENS (Gemma 4 visual token budget, e.g. 1120 for OCR), MINRT (0: preemptible filler), WORKSPACE, CLUSTER, PRIORITY, BUDGET,
+# IMAGE_TOKENS (Gemma 4 visual token budget, e.g. 1120 for OCR), REASONING_EFFORT (chat-template reasoning level, e.g. xhigh), MINRT (0: preemptible filler), WORKSPACE, CLUSTER, PRIORITY, BUDGET,
 # TIMEOUT, GROUP, TAG, DRY_RUN=1. This checkout must be pushed and clean: the job runs its HEAD.
 # Captions are judged afterwards with gpt-4o-2024-08-06 from the saved predictions (the stage-1
 # rejudge step); the in-job judge score is not the reported one.
@@ -41,6 +41,7 @@ done
 PROV=(-o "provider.kwargs.dtype=${DTYPE:-bfloat16}" -o "provider.kwargs.batch_size=${BATCH:-32}")
 [[ -n ${THINKING:-} ]] && PROV+=(-o "provider.kwargs.thinking=$THINKING")
 [[ -n ${IMAGE_TOKENS:-} ]] && PROV+=(-o "provider.kwargs.image_tokens=$IMAGE_TOKENS")
+[[ -n ${REASONING_EFFORT:-} ]] && PROV+=(-o "provider.kwargs.reasoning_effort=$REASONING_EFFORT")
 # MINRT=0 runs as unallocated filler (no minimum runtime, preemptible), e.g. in a workspace with
 # no allocation; MINRT=<duration> sets a minimum runtime.
 PREEMPT=(--no-preemptible)
@@ -61,7 +62,7 @@ DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0"]'
 MOE_ENV=(); [[ $MODEL == *A3B* || $MODEL == *A4B* ]] && MOE_ENV=(--env OLMO_USE_TORCH_GROUPED_MM=0)
 SHORT=$(basename "$MODEL" | tr '[:upper:].' '[:lower:]-')
 (cd "$ROOT" && PYTHONPATH=$ROOT/src "$OLMO_EVAL_PY" -c "from olmo_eval.cli import main; main()" \
-  beaker launch -n "qwenvl-$SHORT${THINKING:+-think$THINKING}${TAG:+-$TAG}" -m "$MODEL" "${TASK_ARGS[@]}" \
+  beaker launch -n "qwenvl-$SHORT${THINKING:+-think$THINKING}${REASONING_EFFORT:+-effort$REASONING_EFFORT}${TAG:+-$TAG}" -m "$MODEL" "${TASK_ARGS[@]}" \
   --harness default -o provider.kind=olmo_core_vlm -o provider.num_instances="$GPUS" "${PROV[@]}" \
   -o "provider.package=https://github.com/allenai/OLMo-core.git@$OLMO_CORE_SHA" \
   -o "provider.dependencies=$DEPS" \

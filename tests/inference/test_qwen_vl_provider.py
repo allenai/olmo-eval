@@ -178,3 +178,50 @@ def test_model_type_reads_hub_config_without_remote_code(monkeypatch, tmp_path):
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda repo, name: str(config))
     assert qwen_vl._model_type("nvidia/x") == "NemotronH_Nano_Omni_Reasoning_V3"
     assert qwen_vl.is_native_vl_checkpoint("nvidia/x")
+
+
+def _patch_qwen3_5_loader(monkeypatch, template: str):
+    import sys
+    import types
+
+    from olmo_eval.inference.providers.olmo_core_vlm import qwen_vl
+
+    seen: list[dict] = []
+
+    class _Tokenizer:
+        eos_token_id = 11
+        unk_token_id = 0
+
+        def convert_tokens_to_ids(self, token):
+            return {"<|im_end|>": 11, "</think>": 13}.get(token, 0)
+
+    class _Processor:
+        tokenizer = _Tokenizer()
+        chat_template = template
+
+        def apply_chat_template(self, chat, tokenize, add_generation_prompt, **kwargs):
+            seen.append(kwargs)
+            return "<|im_start|>assistant\n<think>\n"
+
+    module = types.ModuleType("olmo_core.nn.vision.qwen3_5_vl")
+    module.load_qwen3_5_vl_from_hf = lambda name, device, dtype: (
+        types.SimpleNamespace(lm=object()),
+        _Processor(),
+    )
+    monkeypatch.setitem(sys.modules, "olmo_core.nn.vision.qwen3_5_vl", module)
+    monkeypatch.setattr(qwen_vl, "_model_type", lambda name: "qwen3_5")
+    return seen
+
+
+def test_reasoning_effort_reaches_the_chat_template(monkeypatch):
+    seen = _patch_qwen3_5_loader(monkeypatch, "{% if reasoning_effort == 'xhigh' %}{% endif %}")
+    provider = QwenVLProvider("Qwen/Qwen3.8-27B", device="cpu", reasoning_effort="xhigh")
+    assert provider._template_kwargs() == {"reasoning_effort": "xhigh"}
+    assert seen[-1] == {"reasoning_effort": "xhigh"}
+    assert QwenVLProvider("Qwen/Qwen3.8-27B", device="cpu")._template_kwargs() == {}
+
+
+def test_reasoning_effort_is_rejected_without_template_levels(monkeypatch):
+    _patch_qwen3_5_loader(monkeypatch, "{% if enable_thinking %}{% endif %}")
+    with pytest.raises(ValueError, match="no reasoning_effort"):
+        QwenVLProvider("Qwen/Qwen3.5-9B", device="cpu", reasoning_effort="xhigh")

@@ -157,6 +157,9 @@ class QwenVLProvider(InferenceProvider):
         one-at-a-time decoding up to floating-point differences between kernels.
     :param image_tokens: Gemma 4 only: visual token budget per image (70, 140, 280, 560 or
         1120; the processor default is 280). ``None`` keeps the checkpoint's default.
+    :param reasoning_effort: Passed to the chat template as ``reasoning_effort`` for models
+        with reasoning levels (Qwen3.8: xhigh/medium/low; Qwen4: xhigh/high/low/off). ``None``
+        keeps the template's default. Rejected for models whose template has no levels.
     :param device: Torch device, default ``cuda``.
     """
 
@@ -176,6 +179,7 @@ class QwenVLProvider(InferenceProvider):
         max_model_len: int | None = 32768,
         batch_size: int = 32,
         image_tokens: int | None = None,
+        reasoning_effort: str | None = None,
         device: str | None = None,
         revision: str | None = None,
         force_download: bool = False,
@@ -240,6 +244,16 @@ class QwenVLProvider(InferenceProvider):
             self.tokenizer, GEMMA_THOUGHT_CLOSE if self.gemma4 else THINK_CLOSE
         )
         self.thinking = thinking
+        self.reasoning_effort = reasoning_effort
+        if reasoning_effort is not None:
+            template = getattr(self.processor, "chat_template", None) or getattr(
+                self.tokenizer, "chat_template", None
+            )
+            if not self.qwen4 and "reasoning_effort" not in (template or ""):
+                raise ValueError(
+                    f"{model_name}'s chat template has no reasoning_effort; "
+                    f"got {reasoning_effort!r}"
+                )
         self.thinking_tokens = thinking_tokens
         self.max_length = max_model_len or 32768
         if batch_size < 1:
@@ -265,16 +279,22 @@ class QwenVLProvider(InferenceProvider):
         )
         self._model_lock = threading.Lock()
         logger.info(
-            "Loaded %s on OLMo-core (%s LM, thinking %s)",
+            "Loaded %s on OLMo-core (%s LM, thinking %s, reasoning_effort %s)",
             model_name,
             type(self.model.lm).__name__,
             "on" if self.thinking_on else "off",
+            self.reasoning_effort or "template default",
         )
 
     # ------------------------------------------------------------------ prompts
 
     def _template_kwargs(self) -> dict[str, Any]:
-        return {} if self.thinking is None else {"enable_thinking": self.thinking}
+        kwargs: dict[str, Any] = {}
+        if self.thinking is not None:
+            kwargs["enable_thinking"] = self.thinking
+        if self.reasoning_effort is not None:
+            kwargs["reasoning_effort"] = self.reasoning_effort
+        return kwargs
 
     def _thinking_on(self) -> bool:
         """Whether the rendered generation prompt leaves the model to think first."""
