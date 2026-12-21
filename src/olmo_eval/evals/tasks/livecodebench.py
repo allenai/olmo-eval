@@ -380,9 +380,13 @@ class LiveCodeBench(Task):
         if hasattr(contest_date, "isoformat"):
             contest_date = contest_date.isoformat()
 
-        # The grader reads test cases from the same repository and revision
-        # the prompts came from, so an overridden source stays consistent.
+        # Grading looks up prompts by row, so the file order must match too.
         source = self.config.get_data_source()
+        files = source.data_files
+        if files is None:
+            files = self.release_files
+        elif isinstance(files, str):
+            files = (files,)
         return Instance(
             question=doc["question_content"],
             metadata={
@@ -392,7 +396,7 @@ class LiveCodeBench(Task):
                 "row": index,
                 "test_repo": source.path.removeprefix("hf://"),
                 "test_revision": source.revision,
-                "test_files": self.release_files,
+                "test_files": files,
                 "format_instruction": format_instruction,
                 "fn_name": problem_metadata.get("func_name"),
                 "platform": doc.get("platform", "unknown"),
