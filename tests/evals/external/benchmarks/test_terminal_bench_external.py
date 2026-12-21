@@ -313,6 +313,47 @@ class TestMetrics:
         # attempt means are 0.5 and 0.0
         assert metrics["pass_rate_std"] == pytest.approx(0.3535533906)
         assert metrics["pass_rate_sem"] == pytest.approx(0.25)
+        # task means are 0.5 and 0.0
+        assert metrics["pass_rate_task_se"] == pytest.approx(0.25)
+
+    def test_task_se_counts_the_spread_between_tasks(self) -> None:
+        # Every attempt has the same pass rate, so the attempt SEM is 0, but the
+        # two tasks differ completely: on another draw of tasks the rate could move.
+        results = [
+            make_result("a", 1.0, attempt=0),
+            make_result("a", 1.0, attempt=1),
+            make_result("b", 0.0, attempt=0),
+            make_result("b", 0.0, attempt=1),
+        ]
+
+        metrics = tb_eval.compute_metrics(results, n_attempts=2)
+
+        assert metrics["pass_rate_sem"] == pytest.approx(0.0)
+        assert metrics["pass_rate_task_se"] == pytest.approx(0.5)
+
+    def test_task_se_weights_tasks_by_measured_trials(self) -> None:
+        # Task a lost a trial to a harness failure; pass_rate is 2/5 over measured trials.
+        results = [
+            make_result("a", 1.0, attempt=0),
+            make_result("a", 0.0, attempt=1, error="verifier_timeout"),
+            make_result("b", 1.0, attempt=0),
+            make_result("b", 0.0, attempt=1),
+            make_result("c", 0.0, attempt=0),
+            make_result("c", 0.0, attempt=1),
+        ]
+
+        metrics = tb_eval.compute_metrics(results, n_attempts=2)
+
+        assert metrics["pass_rate"] == pytest.approx(0.4)
+        # sqrt(3/2 * ((1 - 0.4)^2 + (1 - 0.8)^2 + (0 - 0.8)^2)) / 5
+        assert metrics["pass_rate_task_se"] == pytest.approx(0.2497999199)
+
+    def test_task_se_needs_two_tasks(self) -> None:
+        results = [make_result("a", 1.0, attempt=0), make_result("a", 0.0, attempt=1)]
+
+        metrics = tb_eval.compute_metrics(results, n_attempts=2)
+
+        assert "pass_rate_task_se" not in metrics
 
     def test_errored_trials_are_left_out_of_pass_at_k(self) -> None:
         results = [
