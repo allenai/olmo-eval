@@ -18,8 +18,6 @@ from olmo_eval.runners.common.models import (
 )
 from olmo_eval.runners.io.writers import write_predictions_jsonl, write_requests_jsonl
 from olmo_eval.runners.processing.metrics import (
-    build_multi_model_metrics,
-    build_single_model_metrics,
     log_summary,
     write_metrics_json,
 )
@@ -146,52 +144,6 @@ class RunnerResultsMixin:
             experiment_name=experiment_name,
             experiment_group=experiment_group,
             model_hash=model_hash,
-            experiment_duration_seconds=experiment_duration_seconds,
-            provider_init_seconds=provider_init_seconds,
-        )
-
-    def _build_single_model_metrics(
-        self,
-        results: dict[str, Any],
-        experiment_id: str | None = None,
-        experiment_name: str | None = None,
-        experiment_group: str | None = None,
-        model_hash: str | None = None,
-        experiment_duration_seconds: float | None = None,
-        provider_init_seconds: dict[str, float] | None = None,
-    ) -> MetricsOutput:
-        """Build metrics output for single-model format.
-
-        Thin wrapper around metrics.build_single_model_metrics().
-        """
-        return build_single_model_metrics(
-            results,
-            experiment_id=experiment_id,
-            experiment_name=experiment_name,
-            experiment_group=experiment_group,
-            model_hash=model_hash,
-            experiment_duration_seconds=experiment_duration_seconds,
-            provider_init_seconds=provider_init_seconds,
-        )
-
-    def _build_multi_model_metrics(
-        self,
-        results: dict[str, Any],
-        experiment_id: str | None = None,
-        experiment_name: str | None = None,
-        experiment_group: str | None = None,
-        experiment_duration_seconds: float | None = None,
-        provider_init_seconds: dict[str, float] | None = None,
-    ) -> MetricsOutput:
-        """Build metrics output for multi-model format.
-
-        Thin wrapper around metrics.build_multi_model_metrics().
-        """
-        return build_multi_model_metrics(
-            results,
-            experiment_id=experiment_id,
-            experiment_name=experiment_name,
-            experiment_group=experiment_group,
             experiment_duration_seconds=experiment_duration_seconds,
             provider_init_seconds=provider_init_seconds,
         )
