@@ -170,6 +170,11 @@ GEMMA_PROMPT_FAMILY = "gemma"
 #: output format, so it gets the Qwen prompts unchanged.
 NEMOTRON_PROMPT_FAMILY = "nemotron"
 
+#: ``prompt_templates`` for Muse Glimmer baselines. Meta documents no grounding prompt or output
+#: format (model card, GETTING_STARTED, muse-inference README), so it gets the Qwen prompts
+#: unchanged.
+MUSE_PROMPT_FAMILY = "muse"
+
 #: Third-party baseline families: plain-language prompts, answers parsed with
 #: :func:`~olmo_eval.evals.vision.scoring.count_parsing.parse_qwen_count` and
 #: :func:`~olmo_eval.evals.vision.scoring.count_parsing.extract_qwen_points`.
@@ -177,6 +182,7 @@ BASELINE_PROMPT_FAMILIES = (
     QWEN_PROMPT_FAMILY,
     GEMMA_PROMPT_FAMILY,
     NEMOTRON_PROMPT_FAMILY,
+    MUSE_PROMPT_FAMILY,
 )
 
 #: ``Instance.metadata`` key recording the answer format a task asked for, read by the scorers.

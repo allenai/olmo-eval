@@ -165,19 +165,20 @@ def test_gemma_pointing_prompt_is_its_detection_prompt():
     assert task.format_query("red apple", 0) == "detect red apple, output only ```json"
 
 
-@pytest.mark.parametrize("family", ["gemma", "nemotron"])
+@pytest.mark.parametrize("family", ["gemma", "nemotron", "muse"])
 def test_baseline_families_share_qwens_caption_and_count_questions(family: str):
     cfg = {"prompt_templates": family}
     assert get_task("pixmo_count", cfg)._question_for("Cows", 3) == qwen_count_prompt("cows")
     assert get_task("dense_caption", cfg)._question(0) == QWEN_CAPTION_PROMPT
 
 
-def test_nemotron_pointing_uses_the_qwen_prompt():
-    task = get_task("sa_co_gold_point_4k_mp", {"prompt_templates": "nemotron"})
+@pytest.mark.parametrize("family", ["nemotron", "muse"])
+def test_nemotron_and_muse_pointing_use_the_qwen_prompt(family: str):
+    task = get_task("sa_co_gold_point_4k_mp", {"prompt_templates": family})
     assert task.format_query("cows", 0) == qwen_pointing_prompt("cows")
 
 
-@pytest.mark.parametrize("family", ["gemma", "nemotron"])
+@pytest.mark.parametrize("family", ["gemma", "nemotron", "muse"])
 def test_count_scorer_reads_baseline_answers(family: str):
     instance = Instance(question="q", metadata={"count": 3, ANSWER_FORMAT_KEY: family})
     output = LMOutput(text="There are three cows.")

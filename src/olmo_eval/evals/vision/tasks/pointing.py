@@ -116,7 +116,7 @@ class ModelPromptPointingTask(PointingTask):
     def format_query(self, label: str, index: int) -> str:
         """Render the prompt for ``label`` at build-order position ``index``.
 
-        ``-o prompt_templates=qwen|gemma|nemotron`` sends that model family's grounding prompt
+        ``-o prompt_templates=qwen|gemma|nemotron|muse`` sends that model family's grounding prompt
         instead (:func:`~olmo_eval.evals.vision.scoring.prompts.baseline_pointing_prompt`).
         """
         if self.config.prompt_templates in BASELINE_PROMPT_FAMILIES:

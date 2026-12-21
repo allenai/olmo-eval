@@ -27,7 +27,7 @@ HF_HOME=${HF_HOME:-/weka/oe-training-default/jasonr/hf-home}
 if [[ -n $(git -C "$ROOT" status --porcelain --untracked-files=no) ]]; then
   echo "commit and push $ROOT first (the job runs its HEAD)" >&2; exit 2
 fi
-case $MODEL in *gemma-4*) FAMILY=gemma ;; *Nemotron*) FAMILY=nemotron ;; *) FAMILY=qwen ;; esac
+case $MODEL in *gemma-4*) FAMILY=gemma ;; *Nemotron*) FAMILY=nemotron ;; *Muse-Glimmer*) FAMILY=muse ;; *) FAMILY=qwen ;; esac
 FAMILY=${PROMPTS:-$FAMILY}
 TASK_ARGS=()
 for t in $TASKS; do
@@ -36,7 +36,7 @@ for t in $TASKS; do
   # Task packages install after provider packages. olmOCR-Bench's olmocr[bench] pulls
   # cached-path, which caps huggingface-hub < 2, while Qwen4's transformers 5.27 needs >= 2.4: put
   # hub back last (cached-path's cap is declared, not checked at import).
-  [[ ($MODEL == *Qwen4* || $MODEL == *gemma-4*) && $t == olmocr_bench ]] && TASK_ARGS+=(-o 'dependencies=["pillow", "pymupdf", "huggingface-hub", "olmocr[bench]==0.4.27", "numpy", "huggingface-hub>=2.4"]')
+  [[ ($MODEL == *Qwen4* || $MODEL == *gemma-4* || $MODEL == *Muse-Glimmer*) && $t == olmocr_bench ]] && TASK_ARGS+=(-o 'dependencies=["pillow", "pymupdf", "huggingface-hub", "olmocr[bench]==0.4.27", "numpy", "huggingface-hub>=2.4"]')
 done
 PROV=(-o "provider.kwargs.dtype=${DTYPE:-bfloat16}" -o "provider.kwargs.batch_size=${BATCH:-32}")
 [[ -n ${THINKING:-} ]] && PROV+=(-o "provider.kwargs.thinking=$THINKING")
@@ -56,6 +56,8 @@ DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0"]'
 # Nemotron 3 Nano Omni: remote-code processor needs transformers 5 (parity-tested on 5.22.2);
 # OLMo-core's model needs no mamba-ssm / causal-conv1d (those are only for the HF reference).
 [[ $MODEL == *Nemotron* ]] && DEPS='["torchvision==0.25.0", "transformers==5.22.2"]'
+# Muse Glimmer: processor needs transformers 5.15+ (parity-tested on 5.27.1).
+[[ $MODEL == *Muse-Glimmer* ]] && DEPS='["torchvision==0.25.0", "transformers==5.27.1"]'
 [[ $MODEL == *Qwen4* ]] && DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0", "transformers==5.27.1", "tiktoken", "xgrammar"]'
 # The eval image's torch (2.10+cu128) grouped_mm crashes on B300 and it has no grouped_gemm, so
 # MoE checkpoints run their experts as one matmul per expert (OLMo-core's gmm fallback).

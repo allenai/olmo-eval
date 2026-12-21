@@ -225,3 +225,61 @@ def test_reasoning_effort_is_rejected_without_template_levels(monkeypatch):
     _patch_qwen3_5_loader(monkeypatch, "{% if enable_thinking %}{% endif %}")
     with pytest.raises(ValueError, match="no reasoning_effort"):
         QwenVLProvider("Qwen/Qwen3.5-9B", device="cpu", reasoning_effort="xhigh")
+
+
+def test_muse_glimmer_loads_with_its_stop_tokens_and_keeps_the_user_answer(monkeypatch):
+    import sys
+    import types
+
+    from olmo_eval.inference.providers.olmo_core_vlm import qwen_vl
+
+    ids = {"<|eot|>": 200008, "<|end_of_text|>": 200001, "</think>": 0}
+    text = (
+        " to=self<|message|>Two shapes: a red circle and a blue square.<|eom|>"
+        "<|start|>assistant to=user<|message|>There are 2 shapes.<|eot|>"
+    )
+
+    class _Tokenizer:
+        eos_token_id = 200001
+        unk_token_id = 0
+
+        def convert_tokens_to_ids(self, token):
+            return ids.get(token, 0)
+
+        def decode(self, generated, skip_special_tokens=True):
+            assert not skip_special_tokens
+            return text if generated else " to=self<|message|>still thinking"
+
+    class _ImageProcessor:
+        max_image_tokens = 4096
+
+    processor = types.SimpleNamespace(
+        tokenizer=_Tokenizer(), image_processor=_ImageProcessor(), chat_template="reasoning_effort"
+    )
+    module = types.ModuleType("olmo_core.nn.vision.muse_glimmer_vl")
+    module.load_muse_glimmer_vl_from_hf = lambda name, device, dtype: (
+        types.SimpleNamespace(lm=object()),
+        processor,
+    )
+    monkeypatch.setitem(sys.modules, "olmo_core.nn.vision.muse_glimmer_vl", module)
+    monkeypatch.setattr(qwen_vl, "_model_type", lambda name: "muse_glimmer")
+
+    provider = QwenVLProvider(
+        "meta-models/Muse-Glimmer-1.5-30B",
+        device="cpu",
+        reasoning_effort="xhigh",
+        image_tokens=1024,
+    )
+    assert provider.muse and not provider.gemma4 and not provider.nemotron
+    assert set(provider.stop_token_ids) == {200001, 200008}
+    assert provider.thinking_on
+    assert processor.image_processor.max_image_tokens == 1024
+    assert provider._template_kwargs() == {
+        "reasoning_effort": "xhigh",
+        "current_date": qwen_vl.MUSE_CURRENT_DATE,
+    }
+    out = provider._finalize([1, 2, 3], SamplingParams(max_tokens=16))
+    assert out.text == "There are 2 shapes."
+    assert out.metadata["finished_thinking"]
+    unfinished = provider._finalize([], SamplingParams(max_tokens=16))
+    assert unfinished.text == "" and not unfinished.metadata["finished_thinking"]

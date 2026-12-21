@@ -24,6 +24,16 @@ Nemotron 3 Nano Omni (``model_type`` ``NemotronH_Nano_Omni_Reasoning_V3``, e.g.
 :class:`~olmo_core.nn.vision.nemotron_omni_vl.NemotronOmniVL` for images and text. Its remote-code
 processor (dynamic resolution, 256-3328 image tokens per image) and chat template are used as
 shipped; reasoning is on by default (``<think> ... </think>``, stripped from the answer).
+
+Muse Glimmer (``model_type`` ``muse_glimmer``, e.g. ``meta-models/Muse-Glimmer-1.5-30B``) runs on
+:class:`~olmo_core.nn.vision.muse_glimmer_vl.MuseGlimmerVL` (needs transformers 5.15+ for its
+processor). It always reasons; ``reasoning_effort`` (low/medium/high/xhigh, template default
+xhigh) sets the "Reasoning strength" line of its system turn. The model answers in harmony-like
+messages: ``<|start|>assistant to=self<|message|>...<|eom|>`` (reasoning) then
+``<|start|>assistant to=user<|message|>...<|eot|>``; only the last ``to=user`` message is kept.
+Images are capped at ``image_tokens`` merged tokens (processor default 4096, native resolution
+below the cap). The template stamps today's date into the system turn; it is pinned to
+:data:`MUSE_CURRENT_DATE` so prompts do not change from day to day.
 """
 
 from __future__ import annotations
@@ -58,8 +68,13 @@ GEMMA4_MODEL_TYPES = ("gemma4",)
 #: Nemotron 3 Nano Omni checkpoints (OLMo-core ``nemotron_omni_vl``; image + text only).
 NEMOTRON_OMNI_MODEL_TYPES = ("NemotronH_Nano_Omni_Reasoning_V3",)
 
+#: Muse Glimmer checkpoints (OLMo-core ``muse_glimmer_vl``; image + text only).
+MUSE_GLIMMER_MODEL_TYPES = ("muse_glimmer",)
+
 #: Every ``model_type`` this provider loads.
-NATIVE_VL_MODEL_TYPES = QWEN_VL_MODEL_TYPES + GEMMA4_MODEL_TYPES + NEMOTRON_OMNI_MODEL_TYPES
+NATIVE_VL_MODEL_TYPES = (
+    QWEN_VL_MODEL_TYPES + GEMMA4_MODEL_TYPES + NEMOTRON_OMNI_MODEL_TYPES + MUSE_GLIMMER_MODEL_TYPES
+)
 
 THINK_CLOSE = "</think>"
 #: Gemma 4 closes its thought channel with this token, and ends a turn with ``<turn|>``.
@@ -67,6 +82,26 @@ GEMMA_THOUGHT_CLOSE = "<channel|>"
 GEMMA_STOP_TOKENS = ("<turn|>", "<|tool_response>")
 #: Nemotron Omni ends a turn with ``<|im_end|>``; ``generation_config.json`` also stops on ``</s>``.
 NEMOTRON_STOP_TOKENS = ("<|im_end|>", "</s>")
+#: Muse Glimmer ends a turn with ``<|eot|>`` (``<|eom|>`` only ends one message, e.g. reasoning).
+MUSE_STOP_TOKENS = ("<|eot|>", "<|end_of_text|>")
+#: The date Muse Glimmer's chat template writes into the system turn (it defaults to today).
+MUSE_CURRENT_DATE = "2026-12-20"
+#: Header of the message that answers the user.
+MUSE_ANSWER_HEADER = "to=user<|message|>"
+
+
+def muse_answer(raw: str) -> tuple[str, bool]:
+    """
+    The last ``to=user`` message of Muse Glimmer output decoded with special tokens, and whether
+    there was one (``False``: the budget ran out while reasoning; the text is then empty).
+    """
+    if MUSE_ANSWER_HEADER not in raw:
+        return "", False
+    body = raw.rsplit(MUSE_ANSWER_HEADER, 1)[1]
+    for end in ("<|eot|>", "<|eom|>", "<|end_of_text|>", "<|start|>"):
+        body = body.split(end, 1)[0]
+    return body.strip(), True
+
 
 #: Generation-budget kwargs other providers take that mean nothing here.
 _IGNORED_KWARGS = {
@@ -168,6 +203,7 @@ class QwenVLProvider(InferenceProvider):
     qwen4 = False
     gemma4 = False
     nemotron = False
+    muse = False
 
     def __init__(
         self,
@@ -209,7 +245,17 @@ class QwenVLProvider(InferenceProvider):
         self.qwen4 = model_type in QWEN4_MODEL_TYPES
         self.gemma4 = model_type in GEMMA4_MODEL_TYPES
         self.nemotron = model_type in NEMOTRON_OMNI_MODEL_TYPES
-        if self.nemotron:
+        self.muse = model_type in MUSE_GLIMMER_MODEL_TYPES
+        if self.muse:
+            from olmo_core.nn.vision.muse_glimmer_vl import load_muse_glimmer_vl_from_hf
+
+            self.model, self.processor = load_muse_glimmer_vl_from_hf(
+                model_name, device=self.device, dtype=torch_dtype
+            )
+            if image_tokens is not None:
+                # Cap on merged visual tokens per image (processor default 4096).
+                self.processor.image_processor.max_image_tokens = int(image_tokens)
+        elif self.nemotron:
             from olmo_core.nn.vision.nemotron_omni_vl import load_nemotron_omni_vl_from_hf
 
             self.model, self.processor = load_nemotron_omni_vl_from_hf(
@@ -237,8 +283,10 @@ class QwenVLProvider(InferenceProvider):
             self.model, self.processor = load_qwen3_5_vl_from_hf(
                 model_name, device=self.device, dtype=torch_dtype
             )
-        if image_tokens is not None and not self.gemma4:
-            raise ValueError("QwenVLProvider image_tokens is only supported for Gemma 4")
+        if image_tokens is not None and not (self.gemma4 or self.muse):
+            raise ValueError(
+                "QwenVLProvider image_tokens is only supported for Gemma 4 and Muse Glimmer"
+            )
         self.tokenizer = self.processor.tokenizer
         self.think_close_id = _single_token_id(
             self.tokenizer, GEMMA_THOUGHT_CLOSE if self.gemma4 else THINK_CLOSE
@@ -271,6 +319,8 @@ class QwenVLProvider(InferenceProvider):
                         if self.gemma4
                         else NEMOTRON_STOP_TOKENS
                         if self.nemotron
+                        else MUSE_STOP_TOKENS
+                        if self.muse
                         else ("<|im_end|>",)
                     )
                 ),
@@ -294,6 +344,8 @@ class QwenVLProvider(InferenceProvider):
             kwargs["enable_thinking"] = self.thinking
         if self.reasoning_effort is not None:
             kwargs["reasoning_effort"] = self.reasoning_effort
+        if self.muse:
+            kwargs["current_date"] = MUSE_CURRENT_DATE
         return kwargs
 
     def _thinking_on(self) -> bool:
@@ -301,6 +353,9 @@ class QwenVLProvider(InferenceProvider):
         if self.gemma4:
             # Gemma 4 thinks only when asked (``<|think|>`` in the system turn).
             return bool(self.thinking)
+        if self.muse:
+            # Muse Glimmer always reasons (``to=self`` message); effort only sets its length.
+            return True
         text = self.processor.apply_chat_template(
             [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
             tokenize=False,
@@ -335,7 +390,7 @@ class QwenVLProvider(InferenceProvider):
 
     def _encode(self, request: LMRequest) -> Any:
         images = [_to_rgb(image) for image in (resolve_images(request.images) or ())]
-        if self.qwen4 or self.gemma4:
+        if self.qwen4 or self.gemma4 or self.muse:
             # Qwen4's and Gemma 4's prompt ids come only from their own chat tokenization
             # (re-tokenizing the rendered string differs).
             inputs = self.processor.apply_chat_template(
@@ -374,6 +429,22 @@ class QwenVLProvider(InferenceProvider):
         return min(wanted, room)
 
     def _finalize(self, generated: list[int], params: SamplingParams) -> LMOutput:
+        if getattr(self, "muse", False):
+            text, finished = muse_answer(
+                self.tokenizer.decode(generated, skip_special_tokens=False)
+            )
+            for stop in params.stop_sequences or ():
+                if stop and stop in text:
+                    text = text.split(stop)[0]
+            return LMOutput(
+                text=text.strip(),
+                logprobs=None,
+                metadata={
+                    "num_tokens": len(generated),
+                    "num_tokens_all": len(generated),
+                    "finished_thinking": finished,
+                },
+            )
         close = getattr(self, "think_close_id", None)
         thought = self.thinking_on or self.gemma4
         if thought and close is not None and close in generated:
@@ -420,7 +491,7 @@ class QwenVLProvider(InferenceProvider):
             pixel_values = inputs.get("pixel_values")
             if pixel_values is not None:
                 pixel_values = pixel_values.to(dtype)
-            if self.gemma4 or self.nemotron:
+            if self.gemma4 or self.nemotron or self.muse:
                 prompt = dict(inputs)
                 if pixel_values is not None:
                     prompt["pixel_values"] = pixel_values

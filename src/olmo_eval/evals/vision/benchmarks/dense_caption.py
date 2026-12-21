@@ -195,7 +195,8 @@ class DenseCaptionEval(VisionTask):
 
         So `-o system_prompt_style=style_and_length_v2` selects the bare tag here, the same
         override that selects the stage-1 prompt for the pointing and OCR tasks.
-        `-o prompt_templates=qwen|gemma|nemotron` (baselines) asks "Describe this image in detail."
+        `-o prompt_templates=qwen|gemma|nemotron|muse` (baselines) asks
+        "Describe this image in detail."
         """
         if self.caption_prompt is not None:
             return self.caption_prompt
