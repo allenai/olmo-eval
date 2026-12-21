@@ -213,7 +213,11 @@ def compute_metrics(results: list[TaskResult], n_attempts: int) -> dict[str, flo
     several attempts per task, ``pass@k`` is the unbiased estimate averaged over
     the tasks with at least ``k`` measured trials, ``pass@k_num_tasks`` counts
     those tasks, and the spread of the per-attempt pass rates gives ``pass_rate_std``
-    and ``pass_rate_sem``.
+    and ``pass_rate_sem``. ``pass_rate_sem`` treats the task set as fixed: it is
+    the run-to-run spread over attempts. ``pass_rate_task_se`` is the standard
+    error of ``pass_rate`` over tasks, the unit that varies when the same model is
+    scored on a different draw of tasks; it is clustered by task, so a task's
+    attempts count once, and needs at least two tasks with a measured trial.
     """
     num_trials = len(results)
     measured = [r for r in results if not r.errored]
@@ -257,6 +261,14 @@ def compute_metrics(results: list[TaskResult], n_attempts: int) -> dict[str, flo
             std = math.sqrt(variance)
             metrics["pass_rate_std"] = std
             metrics["pass_rate_sem"] = std / math.sqrt(len(attempt_means))
+
+    if len(by_task) > 1:
+        # Ratio-estimator standard error of pass_rate, clustered by task; with the
+        # same number of measured trials per task it is the SEM of the task means.
+        total = sum(len(v) for v in by_task.values())
+        rate = metrics["pass_rate"]
+        spread = sum((sum(v) - rate * len(v)) ** 2 for v in by_task.values())
+        metrics["pass_rate_task_se"] = math.sqrt(len(by_task) / (len(by_task) - 1) * spread) / total
 
     by_difficulty: dict[str, list[float]] = {}
     by_category: dict[str, list[float]] = {}
