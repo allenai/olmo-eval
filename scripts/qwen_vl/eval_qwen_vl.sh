@@ -65,6 +65,10 @@ DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0"]'
 # MoE checkpoints run their experts as one matmul per expert (OLMo-core's gmm fallback).
 MOE_ENV=(); [[ $MODEL == *A3B* || $MODEL == *A4B* ]] && MOE_ENV=(--env OLMO_USE_TORCH_GROUPED_MM=0)
 SHORT=$(basename "$MODEL" | tr '[:upper:].' '[:lower:]-')
+# Results are stored here as they are produced, so a preempted job that restarts skips them
+# (olmo_eval.runners.asynq.resume). One directory per launch; RESUME_DIR= turns it off.
+RESUME_DIR=${RESUME_DIR-/weka/oe-training-default/jasonr/eval-resume/qwenvl-$SHORT${TAG:+-$TAG}-$(date -u +%Y%m%dT%H%M%S)-$RANDOM}
+RESUME_ENV=(); [[ -n $RESUME_DIR ]] && RESUME_ENV=(--env "OLMO_EVAL_RESUME_DIR=$RESUME_DIR")
 (cd "$ROOT" && PYTHONPATH=$ROOT/src "$OLMO_EVAL_PY" -c "from olmo_eval.cli import main; main()" \
   beaker launch -n "qwenvl-$SHORT${THINKING:+-think$THINKING}${REASONING_EFFORT:+-effort$REASONING_EFFORT}${TAG:+-$TAG}" -m "$MODEL" "${TASK_ARGS[@]}" \
   --harness default -o provider.kind=olmo_core_vlm -o provider.num_instances="$GPUS" "${PROV[@]}" \
@@ -72,6 +76,6 @@ SHORT=$(basename "$MODEL" | tr '[:upper:].' '[:lower:]-')
   -o "provider.dependencies=$DEPS" \
   -c "$CLUSTER" --gpus "$GPUS" -p "$PRIORITY" "${PREEMPT[@]}" -T "$TIMEOUT" \
   -w "$WORKSPACE" "${BUD[@]}" -g "$GROUP" \
-  --env "HF_HOME=$HF_HOME" --env OLMO_EVAL_PROVIDER_INIT_TIMEOUT=3600 --env OMP_NUM_THREADS=8 "${MOE_ENV[@]}" \
+  --env "HF_HOME=$HF_HOME" --env OLMO_EVAL_PROVIDER_INIT_TIMEOUT=3600 --env OMP_NUM_THREADS=8 "${MOE_ENV[@]}" "${RESUME_ENV[@]}" \
   --secret-env jasonr_OPENAI_API_KEY:OPENAI_API_KEY \
   --no-save-requests --no-follow "${DRY[@]}")
