@@ -22,6 +22,7 @@ from olmo_eval.evals.vision.scoring.prompts import (
     ANSWER_FORMAT_KEY,
     BASELINE_PROMPT_FAMILIES,
     GEMMA_PROMPT_FAMILY,
+    INKLING2_PROMPT_FAMILY,
 )
 
 logger = logging.getLogger(__name__)
@@ -178,8 +179,13 @@ class PointingScorer(Scorer):
         # Predicted points in image-pixel coordinates.
         text = response_text(output).strip()
         if meta.get(ANSWER_FORMAT_KEY) in BASELINE_PROMPT_FAMILIES:
+            family = meta.get(ANSWER_FORMAT_KEY)
             raw_points = extract_qwen_points(
-                text, image_w, image_h, gemma=meta.get(ANSWER_FORMAT_KEY) == GEMMA_PROMPT_FAMILY
+                text,
+                image_w,
+                image_h,
+                gemma=family == GEMMA_PROMPT_FAMILY,
+                unit_scale_if_fractional=family == INKLING2_PROMPT_FAMILY,
             )
         else:
             raw_points = extract_image_points(text, image_w, image_h)

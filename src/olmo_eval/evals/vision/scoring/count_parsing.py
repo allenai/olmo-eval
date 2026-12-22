@@ -169,7 +169,12 @@ QWEN_COORD_SCALE = 1000.0
 
 
 def extract_qwen_points(
-    text: str, image_w: float, image_h: float, *, gemma: bool = False
+    text: str,
+    image_w: float,
+    image_h: float,
+    *,
+    gemma: bool = False,
+    unit_scale_if_fractional: bool = False,
 ) -> list[tuple[float, float]]:
     """Points in image pixels from Qwen's JSON grounding output.
 
@@ -181,6 +186,10 @@ def extract_qwen_points(
 
     :param gemma: Also read Gemma 4's ``"point": [y, x]`` entries (checked first). On Gemma 4's
         PixMo-Points answers, reading them as [y, x] scores F1 50.8 vs 40.8 as [x, y].
+    :param unit_scale_if_fractional: Read an answer whose coordinates are all within [0, 1] as
+        fractions of the image rather than on the 0-1000 grid. Inkling 2 Mini answers in
+        fractions about 92% of the time and on the 0-1000 grid otherwise (PixMo-Points, max
+        reasoning: 1,003 vs 84 of 1,087 answers with points), so the scale is chosen per answer.
     """
     if gemma:
         yx = [(float(x), float(y)) for y, x in _GEMMA_POINT_REGEX.findall(text)]
@@ -197,7 +206,10 @@ def extract_qwen_points(
             ((float(x1) + float(x2)) / 2, (float(y1) + float(y2)) / 2)
             for y1, x1, y2, x2 in _GEMMA_BOX_REGEX.findall(text)
         ]
-    return [(x / QWEN_COORD_SCALE * image_w, y / QWEN_COORD_SCALE * image_h) for x, y in raw]
+    scale = QWEN_COORD_SCALE
+    if unit_scale_if_fractional and raw and all(0.0 <= c <= 1.0 for xy in raw for c in xy):
+        scale = 1.0
+    return [(x / scale * image_w, y / scale * image_h) for x, y in raw]
 
 
 def parse_qwen_count(original_pred: str) -> int:

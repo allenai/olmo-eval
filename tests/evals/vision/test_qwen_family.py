@@ -189,3 +189,24 @@ def test_gemma_points_are_y_first_only_for_the_gemma_family():
     text = '```json\n[{"point": [200, 400], "label": "cat"}]\n```'
     assert extract_qwen_points(text, 1000, 500, gemma=True) == [(400.0, 100.0)]
     assert extract_qwen_points(text, 1000, 500) == []
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # Inkling 2 Mini usually answers in fractions of the image...
+        ('[{"point_2d": [0.25, 0.5], "label": "a"}]', [(50.0, 50.0)]),
+        # ...and sometimes on Qwen's 0-1000 grid; the scale is chosen per answer.
+        ('[{"point_2d": [250, 500], "label": "a"}]', [(50.0, 50.0)]),
+        ('[{"point_2d": [1, 1]}]', [(200.0, 100.0)]),
+    ],
+)
+def test_extract_qwen_points_reads_fractional_answers_per_answer(text, expected) -> None:
+    got = extract_qwen_points(text, 200, 100, unit_scale_if_fractional=True)
+    assert got == pytest.approx(expected)
+
+
+def test_extract_qwen_points_keeps_the_0_1000_grid_by_default() -> None:
+    assert extract_qwen_points('[{"point_2d": [0.5, 0.5]}]', 200, 100) == pytest.approx(
+        [(0.1, 0.05)]
+    )
