@@ -42,6 +42,14 @@ It always reasons; ``reasoning_effort`` (none/minimal/low/medium/high/xhigh/max 
 ``<|message_model|><|content_thinking|>...<|end_message|>`` then
 ``<|message_model|><|content_text|>answer<|end_message|>`` and stops on
 ``<|content_model_end_sampling|>``; only the ``content_text`` segments are kept.
+
+MiniCPM-V 4.7 (``model_type`` ``minicpmv4_7``, ``openbmb/MiniCPM-V-4.7-35B-A3B``) runs on
+:class:`~olmo_core.nn.vision.minicpm_v_vl.MiniCPMVVL` (a Qwen3.5-35B-A3B LM; needs
+``transformers >= 5.18`` for its processor, parity-tested on 5.27.1). Its ChatML template turns
+thinking off unless ``thinking=True`` (``enable_thinking``; an empty ``<think></think>`` is
+prefilled otherwise) and has no reasoning levels. Images are a thumbnail plus up to
+``max_slices`` 448-px slices (default 36, the model card's recommendation for images; the
+processor's own default is 9), 64 tokens per slice in the default ``16x`` mode.
 """
 
 from __future__ import annotations
@@ -82,6 +90,11 @@ MUSE_GLIMMER_MODEL_TYPES = ("muse_glimmer",)
 #: Inkling 2 (looped) checkpoints (OLMo-core ``inkling2_vl``).
 INKLING2_MODEL_TYPES = ("inkling2_loop",)
 
+#: MiniCPM-V 4.7 checkpoints (OLMo-core ``minicpm_v_vl``).
+MINICPM_V_MODEL_TYPES = ("minicpmv4_7",)
+#: MiniCPM-V's slice budget per image (model card: 36 for images; processor default 9).
+MINICPM_V_MAX_SLICES = 36
+
 #: Every ``model_type`` this provider loads.
 NATIVE_VL_MODEL_TYPES = (
     QWEN_VL_MODEL_TYPES
@@ -89,6 +102,7 @@ NATIVE_VL_MODEL_TYPES = (
     + NEMOTRON_OMNI_MODEL_TYPES
     + MUSE_GLIMMER_MODEL_TYPES
     + INKLING2_MODEL_TYPES
+    + MINICPM_V_MODEL_TYPES
 )
 
 THINK_CLOSE = "</think>"
@@ -122,6 +136,9 @@ def muse_answer(raw: str) -> tuple[str, bool]:
 INKLING2_STOP_TOKENS = ("<|content_model_end_sampling|>",)
 INKLING2_TEXT_OPEN = "<|content_text|>"
 INKLING2_SEGMENT_CLOSE = "<|end_message|>"
+
+#: MiniCPM-V 4.7 stops on ``<|im_end|>`` and ``<|endoftext|>`` (``generation_config.json``).
+MINICPM_V_STOP_TOKENS = ("<|im_end|>", "<|endoftext|>")
 
 #: Generation-budget kwargs other providers take that mean nothing here.
 _IGNORED_KWARGS = {
@@ -215,6 +232,8 @@ class QwenVLProvider(InferenceProvider):
     :param reasoning_effort: Passed to the chat template as ``reasoning_effort`` for models
         with reasoning levels (Qwen3.8: xhigh/medium/low; Qwen4: xhigh/high/low/off). ``None``
         keeps the template's default. Rejected for models whose template has no levels.
+    :param max_slices: MiniCPM-V only: high-resolution slices per image (``max_slice_nums``),
+        default :data:`MINICPM_V_MAX_SLICES`.
     :param device: Torch device, default ``cuda``.
     """
 
@@ -225,6 +244,7 @@ class QwenVLProvider(InferenceProvider):
     nemotron = False
     muse = False
     inkling2 = False
+    minicpm = False
 
     def __init__(
         self,
@@ -237,6 +257,7 @@ class QwenVLProvider(InferenceProvider):
         batch_size: int = 32,
         image_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        max_slices: int | None = None,
         device: str | None = None,
         revision: str | None = None,
         force_download: bool = False,
@@ -268,6 +289,10 @@ class QwenVLProvider(InferenceProvider):
         self.nemotron = model_type in NEMOTRON_OMNI_MODEL_TYPES
         self.muse = model_type in MUSE_GLIMMER_MODEL_TYPES
         self.inkling2 = model_type in INKLING2_MODEL_TYPES
+        self.minicpm = model_type in MINICPM_V_MODEL_TYPES
+        if max_slices is not None and not self.minicpm:
+            raise ValueError("QwenVLProvider max_slices is only supported for MiniCPM-V")
+        self.max_slices = int(max_slices) if max_slices is not None else MINICPM_V_MAX_SLICES
         if self.muse:
             from olmo_core.nn.vision.muse_glimmer_vl import load_muse_glimmer_vl_from_hf
 
@@ -281,6 +306,12 @@ class QwenVLProvider(InferenceProvider):
             from olmo_core.nn.vision.inkling2_vl import load_inkling2_vl_from_hf
 
             self.model, self.processor = load_inkling2_vl_from_hf(
+                model_name, device=self.device, dtype=torch_dtype
+            )
+        elif self.minicpm:
+            from olmo_core.nn.vision.minicpm_v_vl import load_minicpm_v_vl_from_hf
+
+            self.model, self.processor = load_minicpm_v_vl_from_hf(
                 model_name, device=self.device, dtype=torch_dtype
             )
         elif self.nemotron:
@@ -351,6 +382,8 @@ class QwenVLProvider(InferenceProvider):
                         if self.muse
                         else INKLING2_STOP_TOKENS
                         if self.inkling2
+                        else MINICPM_V_STOP_TOKENS
+                        if self.minicpm
                         else ("<|im_end|>",)
                     )
                 ),
@@ -446,7 +479,10 @@ class QwenVLProvider(InferenceProvider):
         )
         if is_debug_requests():
             logger.info("Prompt:\n%s", text)
-        return self.processor(text=[text], images=images or None, return_tensors="pt").to(
+        extra: dict[str, Any] = {}
+        if self.minicpm and images:
+            extra["max_slice_nums"] = self.max_slices
+        return self.processor(text=[text], images=images or None, return_tensors="pt", **extra).to(
             self.device
         )
 
@@ -550,7 +586,9 @@ class QwenVLProvider(InferenceProvider):
                     prompt["pixel_values"] = pixel_values
                 prompts.append(prompt)
             else:
-                prompts.append((input_ids, pixel_values, inputs.get("image_grid_thw")))
+                # MiniCPM-V's crops are described by ``target_sizes`` (one patch grid per crop).
+                grid = inputs.get("target_sizes" if self.minicpm else "image_grid_thw")
+                prompts.append((input_ids, pixel_values, grid))
             budgets.append(self._budget(params, prompt_len))
             rows.append(index)
         if prompts:

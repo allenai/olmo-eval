@@ -333,3 +333,92 @@ def test_inkling2_loads_with_its_stop_token_and_keeps_only_the_answer(monkeypatc
     assert not provider._finalize([0, 1, 5], SamplingParams(max_tokens=10)).metadata[
         "finished_thinking"
     ]
+
+
+def test_minicpm_v_loads_with_its_stop_tokens_and_passes_target_sizes(monkeypatch):
+    import sys
+    import types
+
+    from olmo_eval.inference.providers.olmo_core_vlm import qwen_vl
+
+    vocab = ["<|im_end|>", "<|endoftext|>", "<think>", "</think>", "There are 2 dogs."]
+
+    class _Tokenizer:
+        eos_token_id = 0
+        unk_token_id = -1
+        chat_template = "{{ enable_thinking }}"
+
+        def convert_tokens_to_ids(self, token):
+            return vocab.index(token) if token in vocab else -1
+
+        def decode(self, ids, skip_special_tokens=True):
+            return "".join(vocab[i] for i in ids if not (skip_special_tokens and i < 4))
+
+    calls: dict[str, Any] = {}
+
+    class _Processor:
+        tokenizer = _Tokenizer()
+        chat_template = tokenizer.chat_template
+
+        def apply_chat_template(self, chat, tokenize, add_generation_prompt, **kwargs):
+            del chat, tokenize, add_generation_prompt
+            think = "<think>\n" if kwargs.get("enable_thinking") else "<think>\n\n</think>\n\n"
+            return "<|im_start|>user\n<|image_pad|>hi<|im_end|>\n<|im_start|>assistant\n" + think
+
+        def __call__(self, text, images, return_tensors, **kwargs):
+            calls.update(kwargs, images=images)
+            sizes = torch.tensor([[32, 32]])
+            return _Batch(
+                input_ids=torch.zeros(1, 5, dtype=torch.long),
+                pixel_values=torch.zeros(1, 3, 14, 14 * 1024),
+                target_sizes=sizes,
+            )
+
+    class _Batch(dict):
+        def to(self, device):
+            del device
+            return self
+
+    module = types.ModuleType("olmo_core.nn.vision.minicpm_v_vl")
+    module.load_minicpm_v_vl_from_hf = lambda name, device, dtype: (
+        types.SimpleNamespace(lm=object()),
+        _Processor(),
+    )
+    monkeypatch.setitem(sys.modules, "olmo_core.nn.vision.minicpm_v_vl", module)
+    monkeypatch.setattr(qwen_vl, "_model_type", lambda name: "minicpmv4_7")
+    monkeypatch.setattr(qwen_vl, "resolve_images", lambda images: images)
+    monkeypatch.setattr(qwen_vl, "_to_rgb", lambda image: image)
+
+    provider = QwenVLProvider("openbmb/MiniCPM-V-4.7-35B-A3B", device="cpu")
+    assert provider.minicpm and not provider.thinking_on
+    assert set(provider.stop_token_ids) == {0, 1}
+    with pytest.raises(ValueError, match="reasoning_effort"):
+        QwenVLProvider("openbmb/MiniCPM-V-4.7-35B-A3B", device="cpu", reasoning_effort="high")
+    assert QwenVLProvider("openbmb/MiniCPM-V-4.7-35B-A3B", device="cpu", thinking=True).thinking_on
+
+    # The slice budget reaches the processor; the prompt carries target_sizes as its grid.
+    seen: list[Any] = []
+
+    class _Model(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(1))
+
+        def generate_batch(self, prompts, *, max_new_tokens, eos_token_ids):
+            del max_new_tokens, eos_token_ids
+            seen.extend(prompts)
+            return [[4, 0]]
+
+    provider.model = _Model()
+    request = LMRequest(
+        request_type=RequestType.COMPLETION,
+        prompt="hi",
+        images=["img"],  # type: ignore[list-item]
+    )
+    out = provider.generate([request], SamplingParams(max_tokens=8, temperature=0))
+    assert calls["max_slice_nums"] == qwen_vl.MINICPM_V_MAX_SLICES
+    assert torch.equal(seen[0][2], torch.tensor([[32, 32]]))
+    assert out[0][0].text == "There are 2 dogs."
+    with pytest.raises(ValueError, match="max_slices"):
+        monkeypatch.setattr(qwen_vl, "_model_type", lambda name: "qwen3_5")
+        QwenVLProvider("Qwen/Qwen3.5-9B", device="cpu", max_slices=4)

@@ -210,3 +210,19 @@ def test_extract_qwen_points_keeps_the_0_1000_grid_by_default() -> None:
     assert extract_qwen_points('[{"point_2d": [0.5, 0.5]}]', 200, 100) == pytest.approx(
         [(0.1, 0.05)]
     )
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        # MiniCPM-V 4.7's documented grounding answer, and the older <box> form (0-1000 grid).
+        ("\\boxed{[100, 200, 300, 400]}", [(40.0, 30.0)]),
+        ("<box>100 200 300 400</box> \\boxed{[0, 0, 1000, 1000]}", [(40.0, 30.0), (100.0, 50.0)]),
+        # JSON points win when present.
+        ('[{"point_2d": [500, 500]}] \\boxed{[0, 0, 10, 10]}', [(100.0, 50.0)]),
+    ],
+)
+def test_extract_qwen_points_reads_minicpm_boxes(text, expected) -> None:
+    got = extract_qwen_points(text, 200, 100, minicpm=True)
+    assert got == pytest.approx(expected)
+    assert extract_qwen_points("\\boxed{[100, 200, 300, 400]}", 200, 100) == []

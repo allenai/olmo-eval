@@ -4,7 +4,7 @@
 # olmo_core_vlm provider (QwenVLProvider) with Qwen's own prompts (-o prompt_templates=qwen).
 #
 # usage: eval_qwen_vl.sh <HF model id, e.g. Qwen/Qwen3.5-9B>
-# PROMPTS (prompt family: qwen, gemma for Gemma 4, nemotron for Nemotron Omni — the default follows the model id).
+# PROMPTS (prompt family: qwen, gemma for Gemma 4, nemotron for Nemotron Omni, minicpm for MiniCPM-V — the default follows the model id).
 # Env: TASKS (default: the six stage-1 tasks below), LIMIT (examples per task; unset = all), GPUS
 # (default 8, one model replica per GPU), BATCH (requests decoded together per GPU, default 32),
 # THINKING (unset = the chat template's default: on for Qwen3.5 >= 9B and the 3.6/3.8 models,
@@ -21,13 +21,15 @@ HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
 TASKS=${TASKS:-"dense_caption pixmo_points_eval_mp sa_co_gold_point_4k_mp pixmo_count olmocr_bench cc_ocr_multi_scene_en"}
 GPUS=${GPUS:-8}; WORKSPACE=${WORKSPACE:-ai2/oe-olmo3p5-mt}; CLUSTER=${CLUSTER:-ai2/holmes}
 PRIORITY=${PRIORITY:-urgent}; TIMEOUT=${TIMEOUT:-48h}; GROUP=${GROUP:-qwen-vl-baselines}
-OLMO_CORE_SHA=${OLMO_CORE_SHA:-8048bd30c91c4565216d9ef07bef9302cb6bc943}
+# MiniCPM-V needs OLMo-core's minicpm_v_vl (branch jasonr/minicpm-v-vl).
+case $MODEL in *MiniCPM-V*) DEFAULT_SHA=b6be582434115cbe6407ac6bc88fdc7ca37ef899 ;; *) DEFAULT_SHA=8048bd30c91c4565216d9ef07bef9302cb6bc943 ;; esac
+OLMO_CORE_SHA=${OLMO_CORE_SHA:-$DEFAULT_SHA}
 OLMO_EVAL_PY=${OLMO_EVAL_PY:-python}
 HF_HOME=${HF_HOME:-/weka/oe-training-default/jasonr/hf-home}
 if [[ -n $(git -C "$ROOT" status --porcelain --untracked-files=no) ]]; then
   echo "commit and push $ROOT first (the job runs its HEAD)" >&2; exit 2
 fi
-case $MODEL in *gemma-4*) FAMILY=gemma ;; *Nemotron*) FAMILY=nemotron ;; *Muse-Glimmer*) FAMILY=muse ;; *Inkling*) FAMILY=inkling ;; *) FAMILY=qwen ;; esac
+case $MODEL in *gemma-4*) FAMILY=gemma ;; *Nemotron*) FAMILY=nemotron ;; *Muse-Glimmer*) FAMILY=muse ;; *Inkling*) FAMILY=inkling ;; *MiniCPM-V*) FAMILY=minicpm ;; *) FAMILY=qwen ;; esac
 FAMILY=${PROMPTS:-$FAMILY}
 TASK_ARGS=()
 for t in $TASKS; do
@@ -36,7 +38,7 @@ for t in $TASKS; do
   # Task packages install after provider packages. olmOCR-Bench's olmocr[bench] pulls
   # cached-path, which caps huggingface-hub < 2, while Qwen4's transformers 5.27 needs >= 2.4: put
   # hub back last (cached-path's cap is declared, not checked at import).
-  [[ ($MODEL == *Qwen4* || $MODEL == *gemma-4* || $MODEL == *Muse-Glimmer* || $MODEL == *Inkling*) && $t == olmocr_bench ]] && TASK_ARGS+=(-o 'dependencies=["pillow", "pymupdf", "huggingface-hub", "olmocr[bench]==0.4.27", "numpy", "huggingface-hub>=2.4"]')
+  [[ ($MODEL == *Qwen4* || $MODEL == *gemma-4* || $MODEL == *Muse-Glimmer* || $MODEL == *Inkling* || $MODEL == *MiniCPM-V*) && $t == olmocr_bench ]] && TASK_ARGS+=(-o 'dependencies=["pillow", "pymupdf", "huggingface-hub", "olmocr[bench]==0.4.27", "numpy", "huggingface-hub>=2.4"]')
 done
 PROV=(-o "provider.kwargs.dtype=${DTYPE:-bfloat16}" -o "provider.kwargs.batch_size=${BATCH:-32}")
 [[ -n ${THINKING:-} ]] && PROV+=(-o "provider.kwargs.thinking=$THINKING")
@@ -60,6 +62,9 @@ DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0"]'
 [[ $MODEL == *Muse-Glimmer* ]] && DEPS='["torchvision==0.25.0", "transformers==5.27.1"]'
 # Inkling 2 Mini: processor needs transformers 5.27 (parity-tested on 5.27.1).
 [[ $MODEL == *Inkling* ]] && DEPS='["torchvision==0.25.0", "transformers==5.27.1"]'
+# MiniCPM-V 4.7: processor needs transformers 5.18+ (parity-tested on 5.27.1); its Qwen3.5 LM
+# needs fla for the Gated DeltaNet layers.
+[[ $MODEL == *MiniCPM-V* ]] && DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0", "transformers==5.27.1"]'
 [[ $MODEL == *Qwen4* ]] && DEPS='["flash-linear-attention==0.5.2", "torchvision==0.25.0", "transformers==5.27.1", "tiktoken", "xgrammar"]'
 # The eval image's torch (2.10+cu128) grouped_mm crashes on B300 and it has no grouped_gemm, so
 # MoE checkpoints run their experts as one matmul per expert (OLMo-core's gmm fallback).

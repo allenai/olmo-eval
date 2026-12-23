@@ -177,6 +177,12 @@ MUSE_PROMPT_FAMILY = "muse"
 #: ``prompt_templates`` for Inkling 2 Mini baselines. Thinking Machines documents no grounding
 #: prompt or coordinate format (model card, HF blog), so it gets the Qwen prompts unchanged.
 INKLING2_PROMPT_FAMILY = "inkling"
+#: ``prompt_templates`` for MiniCPM-V 4.7 baselines. OpenBMB documents only single-region box
+#: grounding ("Please provide the bounding box coordinate of the region this sentence describes:
+#: <ref>...</ref>", answered ``\boxed{[x1, y1, x2, y2]}`` on a 0-1000 grid; MiniCPM-V CookBook
+#: ``minicpm-v4_7_grounding.md``), which cannot ask for every instance, so it gets the Qwen
+#: prompts; its ``\boxed`` / ``<box>`` answers are also read (box centers, 0-1000).
+MINICPM_V_PROMPT_FAMILY = "minicpm"
 
 #: Third-party baseline families: plain-language prompts, answers parsed with
 #: :func:`~olmo_eval.evals.vision.scoring.count_parsing.parse_qwen_count` and
@@ -187,6 +193,7 @@ BASELINE_PROMPT_FAMILIES = (
     NEMOTRON_PROMPT_FAMILY,
     MUSE_PROMPT_FAMILY,
     INKLING2_PROMPT_FAMILY,
+    MINICPM_V_PROMPT_FAMILY,
 )
 
 #: ``Instance.metadata`` key recording the answer format a task asked for, read by the scorers.
@@ -213,7 +220,7 @@ def baseline_pointing_prompt(family: str, label: str) -> str:
     Gemma 4 documents no pointing prompt, only detection ("detect person and car, output only
     ```json", gemma.ai image capabilities page), answered as a JSON list of
     ``{"box_2d": [y_min, x_min, y_max, x_max], "label": ...}`` on a 0-1000 grid; each box is
-    scored by its center. Qwen, Nemotron and Inkling get :func:`qwen_pointing_prompt`.
+    scored by its center. Qwen, Nemotron, Inkling and MiniCPM-V get :func:`qwen_pointing_prompt`.
     """
     if family == GEMMA_PROMPT_FAMILY:
         return f"detect {label}, output only ```json"

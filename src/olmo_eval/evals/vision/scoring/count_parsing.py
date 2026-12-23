@@ -156,6 +156,12 @@ _QWEN_POINT_REGEX = re.compile(r'"point_2d"\s*:\s*\[\s*(-?[0-9.]+)\s*,\s*(-?[0-9
 _QWEN_BOX_REGEX = re.compile(
     r'"bbox_2d"\s*:\s*\[\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*\]'
 )
+#: MiniCPM-V 4.7's documented grounding answer, ``\boxed{[x1, y1, x2, y2]}`` (0-1000 grid), and
+#: the ``<box>x1 y1 x2 y2</box>`` form of older MiniCPM-V builds.
+_MINICPM_BOX_REGEX = re.compile(
+    r"\\boxed\{\s*\[?\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*\]?\s*\}"
+    r"|<box>\s*(-?[0-9.]+)\s+(-?[0-9.]+)\s+(-?[0-9.]+)\s+(-?[0-9.]+)\s*</box>"
+)
 #: One Gemma ``"box_2d": [y_min, x_min, y_max, x_max]`` entry (note the y-first order).
 _GEMMA_BOX_REGEX = re.compile(
     r'"box_2d"\s*:\s*\[\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*,\s*(-?[0-9.]+)\s*\]'
@@ -175,6 +181,7 @@ def extract_qwen_points(
     *,
     gemma: bool = False,
     unit_scale_if_fractional: bool = False,
+    minicpm: bool = False,
 ) -> list[tuple[float, float]]:
     """Points in image pixels from Qwen's JSON grounding output.
 
@@ -190,6 +197,8 @@ def extract_qwen_points(
         fractions of the image rather than on the 0-1000 grid. Inkling 2 Mini answers in
         fractions about 92% of the time and on the 0-1000 grid otherwise (PixMo-Points, max
         reasoning: 1,003 vs 84 of 1,087 answers with points), so the scale is chosen per answer.
+    :param minicpm: If there are no JSON entries, read MiniCPM-V's ``\\boxed{[x1, y1, x2, y2]}``
+        / ``<box>x1 y1 x2 y2</box>`` boxes (0-1000 grid) by their centers.
     """
     if gemma:
         yx = [(float(x), float(y)) for y, x in _GEMMA_POINT_REGEX.findall(text)]
@@ -206,6 +215,10 @@ def extract_qwen_points(
             ((float(x1) + float(x2)) / 2, (float(y1) + float(y2)) / 2)
             for y1, x1, y2, x2 in _GEMMA_BOX_REGEX.findall(text)
         ]
+    if not raw and minicpm:
+        for match in _MINICPM_BOX_REGEX.findall(text):
+            x1, y1, x2, y2 = (float(v) for v in (match[:4] if match[0] else match[4:]))
+            raw.append(((x1 + x2) / 2, (y1 + y2) / 2))
     scale = QWEN_COORD_SCALE
     if unit_scale_if_fractional and raw and all(0.0 <= c <= 1.0 for xy in raw for c in xy):
         scale = 1.0
