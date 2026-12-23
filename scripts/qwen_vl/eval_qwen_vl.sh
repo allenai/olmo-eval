@@ -22,7 +22,7 @@ TASKS=${TASKS:-"dense_caption pixmo_points_eval_mp sa_co_gold_point_4k_mp pixmo_
 GPUS=${GPUS:-8}; WORKSPACE=${WORKSPACE:-ai2/oe-olmo3p5-mt}; CLUSTER=${CLUSTER:-ai2/holmes}
 PRIORITY=${PRIORITY:-urgent}; TIMEOUT=${TIMEOUT:-48h}; GROUP=${GROUP:-qwen-vl-baselines}
 # MiniCPM-V needs OLMo-core's minicpm_v_vl (branch jasonr/minicpm-v-vl).
-case $MODEL in *MiniCPM-V*) DEFAULT_SHA=b6be582434115cbe6407ac6bc88fdc7ca37ef899 ;; *) DEFAULT_SHA=8048bd30c91c4565216d9ef07bef9302cb6bc943 ;; esac
+case $MODEL in *MiniCPM-V*) DEFAULT_SHA=09492ffea9c8e9468fdf3cd3a71c82af7d3889ed ;; *) DEFAULT_SHA=8048bd30c91c4565216d9ef07bef9302cb6bc943 ;; esac
 OLMO_CORE_SHA=${OLMO_CORE_SHA:-$DEFAULT_SHA}
 OLMO_EVAL_PY=${OLMO_EVAL_PY:-python}
 HF_HOME=${HF_HOME:-/weka/oe-training-default/jasonr/hf-home}
