@@ -71,6 +71,9 @@ def test_molmo_parser_ignores_qwen_json():
         ("1. A man in a cap\n2. A woman\n\n**Answer: four**", 4),
         ("1 (mid-ground) + 3 (background)\nTotal = 1 + 3 = **4 sheep**", 4),
         ("There are 2 answers here, final answer: 6", 6),
+        ("1. The cow on the left.\n2. Another cow.\n\nThere are 8 cows.\n\n\\boxed{8}", 8),
+        ("1. Man in a cap.\n2. Woman.\n3. Child.\n\nCounting these, there are 9 people.\n\n\n9", 9),
+        ("There are 7 jets.\n1. Top\n2. Middle\n3.", 7),
     ],
 )
 def test_qwen_count_reads_the_stated_count(answer: str, count: int):

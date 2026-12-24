@@ -50,6 +50,15 @@ thinking off unless ``thinking=True`` (``enable_thinking``; an empty ``<think></
 prefilled otherwise) and has no reasoning levels. Images are a thumbnail plus up to
 ``max_slices`` 448-px slices (default 36, the model card's recommendation for images; the
 processor's own default is 9), 64 tokens per slice in the default ``16x`` mode.
+
+Mistral Small 4 (``model_type`` ``mistral3`` with a ``mistral4`` text model,
+``mistralai/Mistral-Small-4-119B-2603``) runs on
+:class:`~olmo_core.nn.vision.mistral_small4_vl.MistralSmall4VL` (FP8 weights dequantized to bf16
+at load, ~238 GB: one B300 per replica; needs ``transformers >= 5.3`` for its processor,
+parity-tested on 5.27.1). Its template's only reasoning levels are ``reasoning_effort``
+``none`` (default) / ``high``; ``thinking=True`` / ``False`` map to ``high`` / ``none``. With
+``high`` it reasons in ``[THINK] ... [/THINK]`` (special tokens, stripped from the answer). It
+stops on ``</s>``.
 """
 
 from __future__ import annotations
@@ -95,6 +104,11 @@ MINICPM_V_MODEL_TYPES = ("minicpmv4_7",)
 #: MiniCPM-V's slice budget per image (model card: 36 for images; processor default 9).
 MINICPM_V_MAX_SLICES = 36
 
+#: Mistral Small 4 checkpoints (OLMo-core ``mistral_small4_vl``; Mistral3 wrapper, mistral4 LM).
+MISTRAL_SMALL4_MODEL_TYPES = ("mistral3",)
+#: Mistral's reasoning block closes with this special token.
+MISTRAL_THINK_CLOSE = "[/THINK]"
+
 #: Every ``model_type`` this provider loads.
 NATIVE_VL_MODEL_TYPES = (
     QWEN_VL_MODEL_TYPES
@@ -103,6 +117,7 @@ NATIVE_VL_MODEL_TYPES = (
     + MUSE_GLIMMER_MODEL_TYPES
     + INKLING2_MODEL_TYPES
     + MINICPM_V_MODEL_TYPES
+    + MISTRAL_SMALL4_MODEL_TYPES
 )
 
 THINK_CLOSE = "</think>"
@@ -245,6 +260,7 @@ class QwenVLProvider(InferenceProvider):
     muse = False
     inkling2 = False
     minicpm = False
+    mistral = False
 
     def __init__(
         self,
@@ -290,6 +306,12 @@ class QwenVLProvider(InferenceProvider):
         self.muse = model_type in MUSE_GLIMMER_MODEL_TYPES
         self.inkling2 = model_type in INKLING2_MODEL_TYPES
         self.minicpm = model_type in MINICPM_V_MODEL_TYPES
+        self.mistral = model_type in MISTRAL_SMALL4_MODEL_TYPES
+        if self.mistral:
+            # Mistral's template has no enable_thinking; its levels are none / high.
+            if reasoning_effort is None and thinking is not None:
+                reasoning_effort = "high" if thinking else "none"
+            thinking = None
         if max_slices is not None and not self.minicpm:
             raise ValueError("QwenVLProvider max_slices is only supported for MiniCPM-V")
         self.max_slices = int(max_slices) if max_slices is not None else MINICPM_V_MAX_SLICES
@@ -306,6 +328,12 @@ class QwenVLProvider(InferenceProvider):
             from olmo_core.nn.vision.inkling2_vl import load_inkling2_vl_from_hf
 
             self.model, self.processor = load_inkling2_vl_from_hf(
+                model_name, device=self.device, dtype=torch_dtype
+            )
+        elif self.mistral:
+            from olmo_core.nn.vision.mistral_small4_vl import load_mistral_small4_vl_from_hf
+
+            self.model, self.processor = load_mistral_small4_vl_from_hf(
                 model_name, device=self.device, dtype=torch_dtype
             )
         elif self.minicpm:
@@ -348,7 +376,12 @@ class QwenVLProvider(InferenceProvider):
             )
         self.tokenizer = self.processor.tokenizer
         self.think_close_id = _single_token_id(
-            self.tokenizer, GEMMA_THOUGHT_CLOSE if self.gemma4 else THINK_CLOSE
+            self.tokenizer,
+            GEMMA_THOUGHT_CLOSE
+            if self.gemma4
+            else MISTRAL_THINK_CLOSE
+            if self.mistral
+            else THINK_CLOSE,
         )
         self.thinking = thinking
         self.reasoning_effort = reasoning_effort
@@ -420,6 +453,8 @@ class QwenVLProvider(InferenceProvider):
             # Muse Glimmer and Inkling 2 always reason (Muse: ``to=self`` message; Inkling 2:
             # even effort "none" does not fully disable it); effort only sets the length.
             return True
+        if self.mistral:
+            return self.reasoning_effort == "high"
         text = self.processor.apply_chat_template(
             [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
             tokenize=False,
@@ -454,7 +489,7 @@ class QwenVLProvider(InferenceProvider):
 
     def _encode(self, request: LMRequest) -> Any:
         images = [_to_rgb(image) for image in (resolve_images(request.images) or ())]
-        if self.qwen4 or self.gemma4 or self.muse:
+        if self.qwen4 or self.gemma4 or self.muse or self.mistral:
             # Qwen4's and Gemma 4's prompt ids come only from their own chat tokenization
             # (re-tokenizing the rendered string differs).
             inputs = self.processor.apply_chat_template(
@@ -544,7 +579,11 @@ class QwenVLProvider(InferenceProvider):
             text = self.tokenizer.decode(generated[last + 1 :], skip_special_tokens=True).strip()
         else:
             raw = self.tokenizer.decode(generated, skip_special_tokens=True)
-            text = strip_thinking(raw) if self.thinking_on else raw.strip()
+            if self.mistral and self.thinking_on:
+                # ``[/THINK]`` never came: the budget ran out while reasoning.
+                text = ""
+            else:
+                text = strip_thinking(raw) if self.thinking_on else raw.strip()
         for stop in params.stop_sequences or ():
             if stop and stop in text:
                 text = text.split(stop)[0]
@@ -554,7 +593,9 @@ class QwenVLProvider(InferenceProvider):
             metadata={
                 "num_tokens": len(generated),
                 "num_tokens_all": len(generated),
-                "finished_thinking": (not self.thinking_on) or THINK_CLOSE in raw,
+                "finished_thinking": (not self.thinking_on)
+                or THINK_CLOSE in raw
+                or MISTRAL_THINK_CLOSE in raw,
             },
         )
 
@@ -580,7 +621,7 @@ class QwenVLProvider(InferenceProvider):
             pixel_values = inputs.get("pixel_values")
             if pixel_values is not None:
                 pixel_values = pixel_values.to(dtype)
-            if self.gemma4 or self.nemotron or self.muse or self.inkling2:
+            if self.gemma4 or self.nemotron or self.muse or self.inkling2 or self.mistral:
                 prompt = dict(inputs)
                 if pixel_values is not None:
                     prompt["pixel_values"] = pixel_values

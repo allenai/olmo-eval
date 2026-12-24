@@ -228,6 +228,12 @@ def extract_qwen_points(
 _COUNT_WORDS = "|".join(sorted(WORD_TO_NUM, key=len, reverse=True))
 #: "final answer: 8", "answer: four" (lowercased, markdown stars removed).
 _ANSWER_COUNT_REGEX = re.compile(r"\banswer\b\W*(\d+|" + _COUNT_WORDS + r")\b")
+#: "\\boxed{8}", the final-answer convention of reasoning models.
+_BOXED_COUNT_REGEX = re.compile(r"\\boxed\{\s*(\d+)\s*\}")
+#: A bare number alone on the answer's last line (no trailing period: "4." is an unfinished item).
+_TRAILING_COUNT_REGEX = re.compile(r"\n\s*(\d+)\s*$")
+#: An enumerated list ("1. ..." / "1) ...") anywhere in the answer.
+_LIST_START_REGEX = re.compile(r"^\s*1[.)]\s", re.M)
 #: "total = 1 + 3 = 4" on one line.
 _TOTAL_COUNT_REGEX = re.compile(r"\btotal\b[^\n]*=\s*(\d+)")
 
@@ -235,11 +241,19 @@ _TOTAL_COUNT_REGEX = re.compile(r"\btotal\b[^\n]*=\s*(\d+)")
 def parse_qwen_count(original_pred: str) -> int:
     """The count in a Qwen answer to a plain "How many ...?" question.
 
-    A stated final count ("Final Answer: 8", "Total = 5 + 3 = 8") wins; otherwise the answer is a
+    A stated final count wins: ``\\boxed{8}``, a bare total closing an enumerated list, "Final
+    Answer: 8", or "Total = 5 + 3 = 8"; otherwise the answer is a
     sentence ("There are 5 cows in the image."), so the first number, written in digits or as a
     word, is the count. An answer with no number reads as zero when it
     says so ("no", "none", "zero"), and as its number of points when it points instead.
     """
+    boxed = _BOXED_COUNT_REGEX.findall(original_pred)
+    if boxed:
+        return int(boxed[-1])
+    trailing = _TRAILING_COUNT_REGEX.search(original_pred)
+    if trailing and _LIST_START_REGEX.search(original_pred):
+        # An enumerated count closed by the bare total on its own last line ("1. ...\n\n9").
+        return int(trailing.group(1))
     pred = original_pred.lower().replace("*", " ")
     # A model that counts out loud ("1. one cow on the left ... Final Answer: 8") states its
     # count last: read the last "answer: N", then the last "total ... = N", before the first number.

@@ -183,6 +183,9 @@ INKLING2_PROMPT_FAMILY = "inkling"
 #: ``minicpm-v4_7_grounding.md``), which cannot ask for every instance, so it gets the Qwen
 #: prompts; its ``\boxed`` / ``<box>`` answers are also read (box centers, 0-1000).
 MINICPM_V_PROMPT_FAMILY = "minicpm"
+#: ``prompt_templates`` for Mistral Small 4 baselines. Mistral documents no grounding prompt or
+#: coordinate format (model card, chat template), so it gets the Qwen prompts unchanged.
+MISTRAL_PROMPT_FAMILY = "mistral"
 
 #: Third-party baseline families: plain-language prompts, answers parsed with
 #: :func:`~olmo_eval.evals.vision.scoring.count_parsing.parse_qwen_count` and
@@ -194,6 +197,7 @@ BASELINE_PROMPT_FAMILIES = (
     MUSE_PROMPT_FAMILY,
     INKLING2_PROMPT_FAMILY,
     MINICPM_V_PROMPT_FAMILY,
+    MISTRAL_PROMPT_FAMILY,
 )
 
 #: ``Instance.metadata`` key recording the answer format a task asked for, read by the scorers.
@@ -220,7 +224,7 @@ def baseline_pointing_prompt(family: str, label: str) -> str:
     Gemma 4 documents no pointing prompt, only detection ("detect person and car, output only
     ```json", gemma.ai image capabilities page), answered as a JSON list of
     ``{"box_2d": [y_min, x_min, y_max, x_max], "label": ...}`` on a 0-1000 grid; each box is
-    scored by its center. Qwen, Nemotron, Inkling and MiniCPM-V get :func:`qwen_pointing_prompt`.
+    scored by its center. Qwen, Nemotron, Inkling, MiniCPM-V and Mistral get :func:`qwen_pointing_prompt`.
     """
     if family == GEMMA_PROMPT_FAMILY:
         return f"detect {label}, output only ```json"
