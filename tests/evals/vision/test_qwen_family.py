@@ -67,9 +67,13 @@ def test_molmo_parser_ignores_qwen_json():
         ("There are no dogs in the image.", 0),
         ('[{"point_2d": [1, 2]}, {"point_2d": [3, 4]}]', 2),
         ("7", 7),
+        ("Let's count:\n1. One cow on the left.\n2. Another cow.\n\nFinal Answer: **8**", 8),
+        ("1. A man in a cap\n2. A woman\n\n**Answer: four**", 4),
+        ("1 (mid-ground) + 3 (background)\nTotal = 1 + 3 = **4 sheep**", 4),
+        ("There are 2 answers here, final answer: 6", 6),
     ],
 )
-def test_qwen_count_reads_the_first_number(answer: str, count: int):
+def test_qwen_count_reads_the_stated_count(answer: str, count: int):
     assert parse_qwen_count(answer) == count
 
 

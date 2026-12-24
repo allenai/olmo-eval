@@ -225,14 +225,28 @@ def extract_qwen_points(
     return [(x / scale * image_w, y / scale * image_h) for x, y in raw]
 
 
+_COUNT_WORDS = "|".join(sorted(WORD_TO_NUM, key=len, reverse=True))
+#: "final answer: 8", "answer: four" (lowercased, markdown stars removed).
+_ANSWER_COUNT_REGEX = re.compile(r"\banswer\b\W*(\d+|" + _COUNT_WORDS + r")\b")
+#: "total = 1 + 3 = 4" on one line.
+_TOTAL_COUNT_REGEX = re.compile(r"\btotal\b[^\n]*=\s*(\d+)")
+
+
 def parse_qwen_count(original_pred: str) -> int:
     """The count in a Qwen answer to a plain "How many ...?" question.
 
-    Qwen answers in a sentence ("There are 5 cows in the image."), so the first number,
-    written in digits or as a word, is the count. An answer with no number reads as zero when it
+    A stated final count ("Final Answer: 8", "Total = 5 + 3 = 8") wins; otherwise the answer is a
+    sentence ("There are 5 cows in the image."), so the first number, written in digits or as a
+    word, is the count. An answer with no number reads as zero when it
     says so ("no", "none", "zero"), and as its number of points when it points instead.
     """
     pred = original_pred.lower().replace("*", " ")
+    # A model that counts out loud ("1. one cow on the left ... Final Answer: 8") states its
+    # count last: read the last "answer: N", then the last "total ... = N", before the first number.
+    stated = _ANSWER_COUNT_REGEX.findall(pred) or _TOTAL_COUNT_REGEX.findall(pred)
+    if stated:
+        value = stated[-1]
+        return int(value) if value.isdigit() else WORD_TO_NUM[value]
     tokens = re.findall(r"[a-z]+|\d+", pred)
     for token in tokens:
         if token.isdigit():
