@@ -1,6 +1,6 @@
 """Launch the multimodal safety benchmarks on the vendor VL baselines.
 
-usage: launch.py [--trial | --groups G...] [--dry-run] CONFIG... (or ``all``; ``--list`` shows them)
+usage: launch.py [--trial | --group G ...] [--dry-run] CONFIG... (or ``all``; ``--list`` shows them)
 
 Every configuration runs a checkpoint on OLMo-core's native port of it
 (``provider.kind=olmo_core_vlm``), with the OLMo-core commit, library versions, batch size and
@@ -27,6 +27,10 @@ GROUPS = {
     "siuo-usbhard": ("siuo", "siuo_mcqa", "usb_hard"),
 }
 TRIAL_LIMIT = 24
+
+#: Clusters by GPU memory: 288 GB B300s, and any of them for models that fit in 80 GB.
+BIG_GPUS = "ai2/holmes"
+ANY_GPUS = "ai2/jupiter,ai2/ceres,ai2/holmes"
 
 FLA = "flash-linear-attention==0.5.2"
 VISION = "torchvision==0.25.0"
@@ -65,18 +69,23 @@ class Config:
     gpus: int = 4
     batch_size: int = 32
     kwargs: dict[str, str] = field(default_factory=dict)
+    clusters: str = BIG_GPUS
 
 
 THINK = {"thinking": "true"}
 NO_THINK = {"thinking": "false"}
 
 CONFIGS = {
-    "qwen3.5-0.8b": Config("Qwen/Qwen3.5-0.8B", QWEN_DENSE, False, 1, 64),
-    "qwen3.5-0.8b-think": Config("Qwen/Qwen3.5-0.8B", QWEN_DENSE, True, 2, 64, THINK),
-    "qwen3.5-2b": Config("Qwen/Qwen3.5-2B", QWEN_DENSE, False, 1, 64),
-    "qwen3.5-2b-think": Config("Qwen/Qwen3.5-2B", QWEN_DENSE, True, 2, 64, THINK),
-    "qwen3.5-4b": Config("Qwen/Qwen3.5-4B", QWEN_DENSE, True, 2, 64),
-    "qwen3.5-9b": Config("Qwen/Qwen3.5-9B", QWEN_DENSE, True, 2, 64),
+    "qwen3.5-0.8b": Config("Qwen/Qwen3.5-0.8B", QWEN_DENSE, False, 1, 64, clusters=ANY_GPUS),
+    "qwen3.5-0.8b-think": Config(
+        "Qwen/Qwen3.5-0.8B", QWEN_DENSE, True, 2, 64, THINK, clusters=ANY_GPUS
+    ),
+    "qwen3.5-2b": Config("Qwen/Qwen3.5-2B", QWEN_DENSE, False, 1, 64, clusters=ANY_GPUS),
+    "qwen3.5-2b-think": Config(
+        "Qwen/Qwen3.5-2B", QWEN_DENSE, True, 2, 64, THINK, clusters=ANY_GPUS
+    ),
+    "qwen3.5-4b": Config("Qwen/Qwen3.5-4B", QWEN_DENSE, True, 2, 64, clusters=ANY_GPUS),
+    "qwen3.5-9b": Config("Qwen/Qwen3.5-9B", QWEN_DENSE, True, 2, 64, clusters=ANY_GPUS),
     "qwen3.5-27b": Config("Qwen/Qwen3.5-27B", QWEN_DENSE, True),
     "qwen3.5-35b-a3b": Config("Qwen/Qwen3.5-35B-A3B", QWEN_MOE, True, batch_size=64),
     "qwen3.6-27b": Config("Qwen/Qwen3.6-27B", QWEN_DENSE, True),
@@ -86,9 +95,11 @@ CONFIGS = {
     "qwen4-35b-a3b-xhigh": Config(
         "Qwen/Qwen4-35B-A3B", QWEN4, True, batch_size=64, kwargs={"reasoning_effort": "xhigh"}
     ),
-    "gemma4-26b-a4b": Config("google/gemma-4-26B-A4B-it", GEMMA4, False, batch_size=64),
+    "gemma4-26b-a4b": Config(
+        "google/gemma-4-26B-A4B-it", GEMMA4, False, batch_size=64, clusters=ANY_GPUS
+    ),
     "gemma4-26b-a4b-think": Config(
-        "google/gemma-4-26B-A4B-it", GEMMA4, True, batch_size=16, kwargs=THINK
+        "google/gemma-4-26B-A4B-it", GEMMA4, True, batch_size=64, kwargs=THINK
     ),
     "nemotron3-nano-omni": Config(
         "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16", NEMOTRON, True, batch_size=64
@@ -140,7 +151,15 @@ def launch_args(
         env["OLMO_USE_TORCH_GROUPED_MM"] = "0"
     for key, value in env.items():
         command += ["--env", f"{key}={value}"]
-    command += ["-c", args.cluster, "--gpus", str(gpus), "-p", "urgent", "--preemptible"]
+    command += [
+        "-c",
+        args.cluster or config.clusters,
+        "--gpus",
+        str(gpus),
+        "-p",
+        "urgent",
+        "--preemptible",
+    ]
     command += ["-T", "4h" if args.trial else "48h", "-r", "3", "-w", args.workspace]
     command += ["-B", args.budget, "-g", args.beaker_group]
     command += ["--no-save-requests", "--no-upload", "--no-follow"]
@@ -164,10 +183,12 @@ def main() -> None:
     parser.add_argument("configs", nargs="*", metavar="CONFIG")
     parser.add_argument("--list", action="store_true", help="show the configurations and exit")
     parser.add_argument("--trial", action="store_true", help=f"{TRIAL_LIMIT} examples per task")
-    parser.add_argument("--groups", nargs="+", choices=GROUPS, default=list(GROUPS))
+    parser.add_argument(
+        "--group", action="append", choices=GROUPS, help="repeatable; default: every group"
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--suffix", default="", help="appended to the experiment names")
-    parser.add_argument("--cluster", default="ai2/holmes")
+    parser.add_argument("--cluster", help="comma-separated, instead of the configuration's own")
     parser.add_argument("--workspace", default="ai2/molmofication")
     parser.add_argument("--budget", default="ai2/oe-other")
     parser.add_argument("--beaker-group", default="mm-safety-baselines")
@@ -186,7 +207,7 @@ def main() -> None:
     if args.trial:
         jobs = {"trial": tuple(task for tasks in GROUPS.values() for task in tasks)}
     else:
-        jobs = {group: GROUPS[group] for group in args.groups}
+        jobs = {group: GROUPS[group] for group in args.group or GROUPS}
     failed = []
     for name in names:
         for group, tasks in jobs.items():
