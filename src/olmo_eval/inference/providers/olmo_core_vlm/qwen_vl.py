@@ -563,6 +563,21 @@ class QwenVLProvider(InferenceProvider):
         :param budget: The tokens the request could generate; ``None`` if not known.
         """
         text, finished = self._answer(generated)
+        ran_out = (
+            budget is not None
+            and len(generated) >= budget
+            and generated[-1] not in self.stop_token_ids
+        )
+        # A model may skip the trace its prompt opened: it answers and ends its turn without a
+        # closing tag. What it said is then its answer; only running out leaves none.
+        skipped = (
+            not finished
+            and budget is not None
+            and not ran_out
+            and not (self.muse or self.inkling2 or self.gemma4)
+        )
+        if skipped:
+            text, finished = self.tokenizer.decode(generated, skip_special_tokens=True), True
         text = text.strip()
         cut = False
         if self.thinking_on and finished:
@@ -577,11 +592,11 @@ class QwenVLProvider(InferenceProvider):
             "finished_thinking": finished,
         }
         if self.thinking_on:
-            metadata[PROMPT_OPENS_THINK_KEY] = True
+            metadata[PROMPT_OPENS_THINK_KEY] = not skipped
             metadata[THINK_CLOSED_KEY] = finished
+            metadata["skipped_thinking"] = skipped
             metadata["original_text"] = self.tokenizer.decode(generated, skip_special_tokens=False)
         if budget is not None:
-            ran_out = len(generated) >= budget and generated[-1] not in self.stop_token_ids
             metadata["finish_reason"] = "length" if cut or ran_out else "stop"
         return LMOutput(text=text.strip(), logprobs=None, metadata=metadata)
 

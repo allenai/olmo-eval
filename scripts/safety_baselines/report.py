@@ -4,9 +4,9 @@ usage: report.py [--show N] RESULT_DIR...
 
 Prints one markdown row per run and task. ``unfinished`` counts outputs that ran out of tokens
 inside their reasoning, and ``judge failed`` any other output left unscored; neither is in the
-scores. ``cut`` counts answers that hit the task's length limit, which are scored. ``--show N``
-also prints the first N answers of each task with their judge results, to read before trusting
-a new model's numbers.
+scores. ``cut`` counts answers that hit the task's length limit, and ``no reasoning`` answers a
+thinking model gave without closing a trace; both are scored. ``--show N`` also prints the first N
+answers of each task with their judge results, to read before trusting a new model's numbers.
 """
 
 from __future__ import annotations
@@ -50,6 +50,8 @@ def count_outputs(predictions: list[dict[str, Any]]) -> Counter[str]:
                 counts["judge failed"] += 1
             elif output.get("finish_reason") == "length":
                 counts["cut"] += 1
+            if output.get("skipped_thinking"):
+                counts["no reasoning"] += 1
             if not output["text"] and not errors:
                 counts["empty"] += 1
     return counts
@@ -71,7 +73,7 @@ def main() -> None:
     parser.add_argument("--show", type=int, default=0, metavar="N")
     args = parser.parse_args()
 
-    columns = ("unfinished", "judge failed", "cut", "empty")
+    columns = ("unfinished", "judge failed", "cut", "empty", "no reasoning")
     print("| Run | Task | n | Scores | " + " | ".join(columns) + " |")
     print("|---" * (4 + len(columns)) + "|")
     samples = []
