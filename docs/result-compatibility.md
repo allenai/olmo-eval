@@ -20,11 +20,15 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 
 - **Affected**: `bfcl`, `bfcl:base`, `bfcl:prompt`, `olmobase:easy:qa:rc`,
   `olmobase:easy:qa:rc:v3`, `olmobase:v3`, `science:all` and `science:nojudge`, including
-  their nested scores when reported under a parent or an unscored container.
+  their nested scores. The BFCL row also changes in the unscored containers
+  `posttrain:small:dev`, `posttrain:small:dev:v2` and `posttrain:tiny:dev`.
 - **Change**: an average of averages now uses each nested average of averages as
   computed on its own. Pooling that child's tasks gave larger groups more weight.
   For the per-task scores in #448, the non-live BFCL score under `bfcl` goes from
-  0.6575 to 0.6788 and the overall score from 0.68705 to 0.69772.
+  0.6575 to 0.6788 and the overall score from 0.68705 to 0.69772. Nested averages
+  now include their own `num_children` and `nested_suites`. Local results can
+  contain additional descendant rows such as `bfcl:non_live_simple`, which can
+  group their tasks in the terminal summary.
 - **Identity**: task, harness and model hashes are unchanged. Use the runner commit or
   run date to distinguish results.
 - **Comparability**: per-task scores remain comparable. Recompute affected suite

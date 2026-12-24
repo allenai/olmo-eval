@@ -356,6 +356,7 @@ def _aggregate_suites(
     task_results: dict[str, dict[str, Any]],
     *,
     report_descendants: bool = False,
+    log_exclusions: bool = True,
 ) -> dict[str, dict[str, Any]]:
     """Aggregate each (result key, suite, priority suffix) entry by its strategy."""
     from olmo_eval.evals.suites.registry import AggregationStrategy, Suite
@@ -405,11 +406,12 @@ def _aggregate_suites(
             suite_aggregations[spec] = gap_result
             continue
 
-        _log_tasks_excluded_from_suite(
-            spec,
-            [f"{task_spec}{priority_suffix}" for task_spec in suite.expand()],
-            task_results,
-        )
+        if log_exclusions:
+            _log_tasks_excluded_from_suite(
+                spec,
+                [f"{task_spec}{priority_suffix}" for task_spec in suite.expand()],
+                task_results,
+            )
 
         if suite.aggregation == AggregationStrategy.AVERAGE_OF_AVERAGES:
             # Average of averages: each child (task or nested suite) gets equal weight
@@ -430,7 +432,9 @@ def _aggregate_suites(
                     key = f"{child.name}{priority_suffix}"
                     if key not in suite_aggregations:
                         for name, data in _aggregate_suites(
-                            [(key, child, priority_suffix)], task_results
+                            [(key, child, priority_suffix)],
+                            task_results,
+                            log_exclusions=False,  # The parent already named each failed task.
                         ).items():
                             suite_aggregations.setdefault(name, data)
                     child_summary = suite_aggregations.get(key)

@@ -87,6 +87,8 @@ def test_nested_suite_is_reported_with_its_own_tasks_and_parent():
 
     non_live = suites["bfcl:non_live"]
     assert non_live["parent_suite"] == "bfcl"
+    assert non_live["num_children"] == 5
+    assert "bfcl:non_live_simple" in non_live["nested_suites"]
     assert non_live["aggregation"] == AggregationStrategy.AVERAGE_OF_AVERAGES.value
     assert set(non_live["tasks"]) == set(BFCL_SCORES) - {"bfcl_live"}
     # The grandchild reports under its own name too.
@@ -115,7 +117,7 @@ def test_a_flat_average_child_is_unchanged():
     )
 
 
-def test_a_failed_nested_task_drops_out_of_the_child_average():
+def test_a_failed_nested_task_drops_out_of_the_child_average(caplog):
     """A task that published no metrics leaves the child average, not the parent."""
     scores = dict(BFCL_SCORES)
     task_results = _results(scores)
@@ -123,6 +125,7 @@ def test_a_failed_nested_task_drops_out_of_the_child_average():
 
     suites = compute_suite_aggregations(["bfcl"], task_results)
 
+    assert caplog.text.count("excluding failed task bfcl_java ") == 1
     expected_simple = (0.8325 + 0.48) / 2
     expected_non_live = (expected_simple + 0.81 + 0.68 + 0.375 + 0.925) / 5
     assert _primary(suites, "bfcl:non_live") == pytest.approx(expected_non_live)
