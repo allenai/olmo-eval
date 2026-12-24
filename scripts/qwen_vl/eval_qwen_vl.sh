@@ -23,7 +23,7 @@ GPUS=${GPUS:-8}; WORKSPACE=${WORKSPACE:-ai2/oe-olmo3p5-mt}; CLUSTER=${CLUSTER:-a
 PRIORITY=${PRIORITY:-urgent}; TIMEOUT=${TIMEOUT:-48h}; GROUP=${GROUP:-qwen-vl-baselines}
 # MiniCPM-V needs OLMo-core's minicpm_v_vl (branch jasonr/minicpm-v-vl).
 # Mistral Small 4 needs OLMo-core's mistral_small4_vl (branch jasonr/mistral-small4-vl).
-case $MODEL in *Mistral-Small-4*) DEFAULT_SHA=MISTRAL_SHA_PLACEHOLDER ;; *MiniCPM-V*) DEFAULT_SHA=09492ffea9c8e9468fdf3cd3a71c82af7d3889ed ;; *) DEFAULT_SHA=8048bd30c91c4565216d9ef07bef9302cb6bc943 ;; esac
+case $MODEL in *Mistral-Small-4*) DEFAULT_SHA=ec44e652be874107d54f55c391c97d2d08571eb0 ;; *MiniCPM-V*) DEFAULT_SHA=09492ffea9c8e9468fdf3cd3a71c82af7d3889ed ;; *) DEFAULT_SHA=8048bd30c91c4565216d9ef07bef9302cb6bc943 ;; esac
 OLMO_CORE_SHA=${OLMO_CORE_SHA:-$DEFAULT_SHA}
 OLMO_EVAL_PY=${OLMO_EVAL_PY:-python}
 HF_HOME=${HF_HOME:-/weka/oe-training-default/jasonr/hf-home}

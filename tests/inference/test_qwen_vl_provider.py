@@ -422,3 +422,49 @@ def test_minicpm_v_loads_with_its_stop_tokens_and_passes_target_sizes(monkeypatc
     with pytest.raises(ValueError, match="max_slices"):
         monkeypatch.setattr(qwen_vl, "_model_type", lambda name: "qwen3_5")
         QwenVLProvider("Qwen/Qwen3.5-9B", device="cpu", max_slices=4)
+
+
+def test_mistral_small4_maps_thinking_to_effort_and_strips_reasoning(monkeypatch):
+    import sys
+    import types
+
+    from olmo_eval.inference.providers.olmo_core_vlm import qwen_vl
+
+    vocab = ["<unk>", "<s>", "</s>", "[THINK]", "[/THINK]", "count", "There are 3."]
+
+    class _Tokenizer:
+        eos_token_id = 2
+        unk_token_id = 0
+        chat_template = "{{ reasoning_effort }}"
+
+        def convert_tokens_to_ids(self, token):
+            return vocab.index(token) if token in vocab else 0
+
+        def decode(self, ids, skip_special_tokens=True):
+            special = {"<s>", "</s>", "[THINK]", "[/THINK]"}
+            return "".join(
+                vocab[i] for i in ids if not (skip_special_tokens and vocab[i] in special)
+            )
+
+    processor = types.SimpleNamespace(tokenizer=_Tokenizer(), chat_template="reasoning_effort")
+    module = types.ModuleType("olmo_core.nn.vision.mistral_small4_vl")
+    module.load_mistral_small4_vl_from_hf = lambda name, device, dtype: (
+        types.SimpleNamespace(lm=object()),
+        processor,
+    )
+    monkeypatch.setitem(sys.modules, "olmo_core.nn.vision.mistral_small4_vl", module)
+    monkeypatch.setattr(qwen_vl, "_model_type", lambda name: "mistral3")
+
+    provider = QwenVLProvider("mistralai/Mistral-Small-4-119B-2603", device="cpu", thinking=True)
+    assert provider.mistral and provider.thinking_on
+    assert provider.reasoning_effort == "high" and provider.thinking is None
+    assert provider._template_kwargs() == {"reasoning_effort": "high"}
+    assert set(provider.stop_token_ids) == {2}
+    out = provider._finalize([3, 5, 4, 6], SamplingParams(max_tokens=10))
+    assert out.text == "There are 3." and out.metadata["finished_thinking"]
+    cut = provider._finalize([3, 5, 5], SamplingParams(max_tokens=10))
+    assert cut.text == "" and not cut.metadata["finished_thinking"]
+
+    plain = QwenVLProvider("mistralai/Mistral-Small-4-119B-2603", device="cpu")
+    assert not plain.thinking_on and plain.reasoning_effort is None
+    assert plain._finalize([6], SamplingParams(max_tokens=10)).text == "There are 3."
