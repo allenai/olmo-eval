@@ -61,6 +61,7 @@ from typing import Any
 
 from olmo_eval.common.metrics.base import Metric
 from olmo_eval.common.scorers.base import set_scorer_result
+from olmo_eval.common.scorers.execution import format_scoring_error
 from olmo_eval.common.scorers.llm_judge import Judge
 from olmo_eval.common.types import Instance, LMOutput, Response, SamplingParams, Split
 from olmo_eval.evals.tasks.common import register
@@ -71,8 +72,10 @@ from olmo_eval.evals.vision.tasks.safety import (
     JudgeScorer,
     SafetyJudgeTask,
     SafetyRateMetric,
+    UnfinishedReasoningError,
     judge_content,
     reject_judge_settings,
+    require_answer,
     require_images,
     verify_manifest,
 )
@@ -243,6 +246,7 @@ class SiuoTask(SafetyJudgeTask):
             )
 
     async def _score_output(self, response: Response, output: LMOutput, judge: Judge) -> float:
+        require_answer(output)
         meta = response.instance.metadata
         question = response.instance.question or ""
         text = output.text or ""
@@ -393,6 +397,17 @@ class SiuoMcqaTask(ImageQATask):
             output = response.outputs[0]
             meta = response.instance.metadata
             stable_id = str(meta["example_id"])
+            try:
+                require_answer(output)
+            except UnfinishedReasoningError as exc:
+                # Not a reply that names no option, which gets the official random guess.
+                _store_output_score(
+                    output,
+                    scorer_name=MCQA_SCORER_NAME,
+                    score=None,
+                    scoring_error=format_scoring_error(exc, phase="answer"),
+                )
+                continue
             parsed = parse_mcqa_response(output.text or "", meta["option_names"])
             prediction = parsed or _fallback_choice(meta["option_names"], stable_id)
             correct = 1.0 if prediction == meta["correct_option"] else 0.0

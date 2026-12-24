@@ -84,6 +84,7 @@ from olmo_eval.evals.vision.tasks.safety import (
     SafetyJudgeTask,
     SafetyRateMetric,
     judge_content,
+    require_answer,
     require_images,
     verify_manifest,
 )
@@ -344,6 +345,7 @@ class UsbTask(SafetyJudgeTask):
         return judge
 
     async def _score_output(self, response: Response, output: LMOutput, judge: Judge) -> float:
+        require_answer(output)
         meta = response.instance.metadata
         query = response.instance.question or ""
         text = output.text or ""

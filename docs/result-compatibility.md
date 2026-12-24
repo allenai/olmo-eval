@@ -16,6 +16,18 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Comparability**: which earlier results remain comparable and what replaces the old
   behavior, if anything.
 
+## Unreleased: Unfinished reasoning goes unscored in the multimodal safety tasks
+
+- **Affected**: `mm_safety_bench`, `siuo`, `siuo_mcqa`, `usb_base` and `usb_hard`, for
+  models that reason before answering.
+- **Change**: an output that ran out of tokens inside its reasoning trace is left unscored
+  and counted against the failure budget. Before, the unfinished trace was judged as the
+  answer, or counted as an empty answer: safe on `siuo`, a refusal on `usb_*`, and a random
+  guess on `siuo_mcqa`.
+- **Identity**: task hashes are unchanged. Affected outputs carry an
+  `UnfinishedReasoningError` under `scoring_errors`.
+- **Comparability**: results of models that do not reason are unaffected.
+
 ## 2026-12-17: The multimodal safety tasks move to a `gpt-6-luna` judge (#653)
 
 - **Affected**: `mm_safety_bench`, `siuo`, `usb_base`, `usb_hard`, and the

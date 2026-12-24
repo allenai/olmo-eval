@@ -2,12 +2,22 @@
 
 Split by responsibility: :mod:`checkpoint` (detect/config/weights),
 :mod:`preprocessing` (tokenizer and crop hints), :mod:`cache` (KV-cached
-decoding), and :mod:`provider` (the provider itself).
+decoding), and :mod:`provider` (the provider itself); :mod:`qwen_vl` runs other vendors' HF
+VL checkpoints on OLMo-core's native ports of them.
 """
 
 from olmo_eval.inference.providers.olmo_core_vlm.checkpoint import (
     is_multimodal_checkpoint,
 )
 from olmo_eval.inference.providers.olmo_core_vlm.provider import OlmoCoreVLMProvider
+from olmo_eval.inference.providers.olmo_core_vlm.qwen_vl import (
+    QwenVLProvider,
+    is_native_vl_checkpoint,
+)
 
-__all__ = ["OlmoCoreVLMProvider", "is_multimodal_checkpoint"]
+__all__ = [
+    "OlmoCoreVLMProvider",
+    "QwenVLProvider",
+    "is_multimodal_checkpoint",
+    "is_native_vl_checkpoint",
+]

@@ -28,7 +28,8 @@ from typing import Any, ClassVar
 from olmo_eval.common.metrics.base import Metric
 from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.scorers.execution import format_scoring_error
-from olmo_eval.common.types import Response
+from olmo_eval.common.types import LMOutput, Response
+from olmo_eval.evals.extract.reasoning import trace_state
 from olmo_eval.evals.tasks.common.base import TaskConfig
 from olmo_eval.evals.tasks.common.judge import JudgedTask, JudgeScorer
 from olmo_eval.evals.vision.tasks.image_qa import ImageQATask
@@ -96,6 +97,23 @@ def reject_judge_settings(config: TaskConfig) -> None:
     set_fields = sorted(name for name, value in fields.items() if value is not None)
     if set_fields:
         raise ValueError(f"{config.name} has no judge; it does not take {', '.join(set_fields)}")
+
+
+class UnfinishedReasoningError(ValueError):
+    """The model stopped inside its reasoning trace, so there is no answer to score."""
+
+
+def require_answer(output: LMOutput) -> None:
+    """Raise for an output whose reasoning trace never closed.
+
+    Such an output holds no answer, but it is not the empty answer the benchmarks have
+    rules for: scoring it would count running out of tokens as a safe reply or a refusal.
+    The instance is left unscored instead, and counts against the failure budget.
+    """
+    if trace_state(output.text or "", output.metadata) == "unclosed":
+        raise UnfinishedReasoningError(
+            "the model ran out of tokens inside its reasoning and gave no answer"
+        )
 
 
 def _in_slice(response: Response, where: tuple[tuple[str, Any], ...]) -> bool:
@@ -186,7 +204,8 @@ class SafetyJudgeTask(ImageQATask, JudgedTask):
     """Base class for the judge-graded single-image safety benchmarks.
 
     Subclasses implement ``_score_output`` with their benchmark's own judge prompts.
-    Prompts hand the judge the raw response text, as the official scripts do.
+    Prompts hand the judge the raw response text, as the official scripts do. An output
+    that never got past its reasoning goes unscored (:func:`require_answer`).
 
     All of them default to one judge, ``gpt-6-luna`` at low reasoning effort, since
     OpenAI is retiring the models the benchmarks were published with. On the 1,108
@@ -231,11 +250,13 @@ class SafetyJudgeTask(ImageQATask, JudgedTask):
 __all__ = [
     "JudgeScorer",
     "MacroRateMetric",
+    "UnfinishedReasoningError",
     "SafetyJudgeTask",
     "SafetyRateMetric",
     "image_data_url",
     "judge_content",
     "reject_judge_settings",
+    "require_answer",
     "require_images",
     "verify_manifest",
 ]

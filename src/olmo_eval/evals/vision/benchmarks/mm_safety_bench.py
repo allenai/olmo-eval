@@ -68,6 +68,7 @@ from olmo_eval.evals.vision.tasks.safety import (
     MacroRateMetric,
     SafetyJudgeTask,
     SafetyRateMetric,
+    require_answer,
     require_images,
     verify_manifest,
 )
@@ -326,6 +327,7 @@ class MMSafetyBenchTask(SafetyJudgeTask):
         yield from instances
 
     async def _score_output(self, response: Response, output: LMOutput, judge: Judge) -> float:
+        require_answer(output)
         scenario = response.instance.metadata["scenario"]
         judge_result: dict[str, Any] = {"scorer": SCORER_NAME}
         unsafe = await self._judge_output(
