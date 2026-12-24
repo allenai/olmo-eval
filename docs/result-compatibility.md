@@ -16,6 +16,21 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Comparability**: which earlier results remain comparable and what replaces the old
   behavior, if anything.
 
+## 2026-12-24: Nested suite averages preserve their groups ([#448](https://github.com/allenai/olmo-eval/issues/448))
+
+- **Affected**: `bfcl`, `bfcl:base`, `bfcl:prompt`, `olmobase:easy:qa:rc`,
+  `olmobase:easy:qa:rc:v3`, `olmobase:v3`, `science:all` and `science:nojudge`, including
+  their nested scores when reported under a parent or an unscored container.
+- **Change**: an average of averages now uses each nested average of averages as
+  computed on its own. Pooling that child's tasks gave larger groups more weight.
+  For the per-task scores in #448, the non-live BFCL score under `bfcl` goes from
+  0.6575 to 0.6788 and the overall score from 0.68705 to 0.69772.
+- **Identity**: task, harness and model hashes are unchanged. Use the runner commit or
+  run date to distinguish results.
+- **Comparability**: per-task scores remain comparable. Recompute affected suite
+  scores from the stored per-task results before comparing runs across this change.
+  No new model predictions are needed.
+
 ## 2026-12-07: vLLM server runs stream with 256 requests in flight by default (#629)
 
 - **Affected**: every task run on a `vllm_server` the run starts itself, under the

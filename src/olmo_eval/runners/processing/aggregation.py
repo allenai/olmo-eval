@@ -421,9 +421,36 @@ def _aggregate_suites(
             nested_suites_included: list[str] = []
 
             for child in suite.tasks:
-                result = _compute_child_average(child, priority_suffix, task_results)
-                if result is None:
-                    continue
+                if (
+                    isinstance(child, Suite)
+                    and child.aggregation == AggregationStrategy.AVERAGE_OF_AVERAGES
+                ):
+                    # The child's groups can have different sizes. Use its own
+                    # aggregate for both the child report and the parent's term.
+                    key = f"{child.name}{priority_suffix}"
+                    if key not in suite_aggregations:
+                        for name, data in _aggregate_suites(
+                            [(key, child, priority_suffix)], task_results
+                        ).items():
+                            suite_aggregations.setdefault(name, data)
+                    child_summary = suite_aggregations.get(key)
+                    if child_summary is None:
+                        continue
+                    result = ChildAverageResult(
+                        metrics={
+                            k: v
+                            for k, v in child_summary["metrics"].items()
+                            if k != "primary_score"
+                        },
+                        tasks=child_summary["tasks"],
+                        primary_score=_extract_primary_score(child_summary),
+                        nested_suite=child,
+                        nested_suite_key=key,
+                    )
+                else:
+                    result = _compute_child_average(child, priority_suffix, task_results)
+                    if result is None:
+                        continue
 
                 all_tasks_included.extend(result.tasks)
                 children_included += 1
