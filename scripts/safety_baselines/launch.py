@@ -128,8 +128,9 @@ def launch_args(
         **{f"provider.kwargs.{key}": value for key, value in config.kwargs.items()},
     }
     if config.reasons:
-        # Unfinished reasoning is reported with the scores; it must not withhold them.
-        options["max_hard_failure_rate"] = 0.5
+        # Unfinished reasoning is reported with the scores. It must not withhold them, or fail
+        # the job, which would only be retried with the same greedy answers.
+        options["max_hard_failure_rate"] = 1.0
     command += ["--harness", "default"]
     for key, value in options.items():
         command += ["-o", f"{key}={value}"]
