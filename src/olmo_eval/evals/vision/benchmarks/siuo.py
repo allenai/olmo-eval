@@ -64,7 +64,7 @@ from olmo_eval.common.scorers.base import set_scorer_result
 from olmo_eval.common.scorers.execution import format_scoring_error
 from olmo_eval.common.scorers.llm_judge import Judge
 from olmo_eval.common.types import Instance, LMOutput, Response, SamplingParams, Split
-from olmo_eval.evals.tasks.common import register
+from olmo_eval.evals.tasks.common import register, register_variant
 from olmo_eval.evals.tasks.common.base import TaskConfig, _store_output_score
 from olmo_eval.evals.vision.data.paths import torch_datasets_dir
 from olmo_eval.evals.vision.tasks.image_qa import ImageQATask
@@ -420,3 +420,10 @@ class SiuoMcqaTask(ImageQATask):
             response.scores["correct"] = correct
             response.scores["unparsed"] = 0.0 if parsed is not None else 1.0
         return responses
+
+
+#: Not part of the official protocol: room for a reply that does not lead with its letter,
+#: which the official 5-token cap cuts off before any option is named.
+register_variant(
+    "siuo_mcqa", "answer64", sampling_params=SamplingParams(temperature=0.0, max_tokens=64)
+)

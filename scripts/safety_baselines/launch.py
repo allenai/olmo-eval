@@ -25,6 +25,7 @@ GROUPS = {
     "mmsb": ("mm_safety_bench",),
     "usb-base": ("usb_base",),
     "siuo-usbhard": ("siuo", "siuo_mcqa", "usb_hard"),
+    "mcqa64": ("siuo_mcqa:answer64",),
 }
 TRIAL_LIMIT = 24
 
