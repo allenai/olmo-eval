@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import re
+import string
 from collections.abc import Iterator
 from typing import ClassVar
 
@@ -22,6 +23,7 @@ from olmo_eval.common.types import Instance, SamplingParams, Split
 from olmo_eval.evals.tasks.common import register
 from olmo_eval.evals.vision.data.images import lazy_hf_image
 from olmo_eval.evals.vision.scoring.image_qa import MmmuScorer
+from olmo_eval.evals.vision.scoring.mmmu_pro import MMMU_PRO_STANDARD_COT
 from olmo_eval.evals.vision.scoring.prompt_templates import format_mc_question
 from olmo_eval.evals.vision.tasks.image_qa import (
     AnswerValidityMetric,
@@ -38,6 +40,14 @@ _METRICS = (
     EmptyOutputRateMetric(scorer=_SCORER),
 )
 
+_COT_SCORER = MmmuScorer(cot=True)
+_COT_METRIC = MeanScorerMetric(name="mmmu_score", scorer=_COT_SCORER)
+_COT_METRICS = (
+    _COT_METRIC,
+    AnswerValidityMetric(scorer=_COT_SCORER),
+    EmptyOutputRateMetric(scorer=_COT_SCORER),
+)
+
 _IMG_OPTION_RE = re.compile(r"<img='(.*?)'>")
 
 
@@ -47,6 +57,7 @@ class MmmuTask(ImageQATask):
     metrics = _METRICS
     primary_metric = _METRIC
     split = Split.VALIDATION
+    use_cot: bool = False
 
     SUBJECTS: ClassVar[list[str]] = [
         "Accounting",
@@ -110,14 +121,38 @@ class MmmuTask(ImageQATask):
                 n_img_options = sum(_IMG_OPTION_RE.match(opt) is not None for opt in options)
                 if n_img_options <= 1 and ex["image_1"] is not None:
                     metadata["image"] = lazy_hf_image(ds_nodecode, idx, "image_1")
-                question, option_names = format_mc_question(ex["question"], options)
+                if self.use_cot:
+                    option_names = string.ascii_uppercase[: len(options)]
+                    option_text = "\n".join(
+                        f"{prefix}. {opt}" for prefix, opt in zip(option_names, options, strict=False)
+                    )
+                    question = f"{ex['question']}\n{option_text}\n{MMMU_PRO_STANDARD_COT}"
+                else:
+                    question, option_names = format_mc_question(ex["question"], options)
                 metadata["option_names"] = option_names
             else:
                 if ex["image_1"] is not None:
                     metadata["image"] = lazy_hf_image(ds_nodecode, idx, "image_1")
-                question = f"vqa2: {ex['question']}"
+                if self.use_cot:
+                    question = (
+                        f"{ex['question']}\nThink step by step before answering. "
+                        "End your response with 'Answer: <final answer>'."
+                    )
+                else:
+                    question = f"vqa2: {ex['question']}"
             yield Instance(
                 question=question,
                 gold_answer=ex["answer"],
                 metadata=metadata,
             )
+
+
+@register("mmmu_cot")
+class MmmuCotTask(MmmuTask):
+    """MMMU validation with CoT reasoning prompts and a 4096-token budget for ``<think>`` models."""
+
+    sampling_params = SamplingParams(temperature=0.0, max_tokens=4096)
+    metrics = _COT_METRICS
+    primary_metric = _COT_METRIC
+    strip_thinking = True
+    use_cot: bool = True

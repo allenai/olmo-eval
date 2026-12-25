@@ -121,9 +121,18 @@ class MmmuScorer(Scorer):
     """Official MMMU scoring (multiple-choice parsing or open matching)."""
 
     name: str = "mmmu_score"
+    cot: bool = False
 
     def score(self, instance: Instance, output: LMOutput) -> float:
-        pred = clean_prediction(response_text(output))
+        raw = response_text(output)
+        if self.cot:
+            # Multi-line CoT outputs fail under clean_prediction (blank lines win Counter,
+            # or line 0 overrides the final answer line). Prefer the last "Answer:" marker;
+            # otherwise pass the full post-</think> text directly to _score_mmmu.
+            last_pos = raw.rfind("Answer:")
+            pred = raw[last_pos + len("Answer:") :].strip() if last_pos != -1 else raw.strip()
+        else:
+            pred = clean_prediction(raw)
         meta = instance.metadata
         score, extracted, valid = _score_mmmu(
             _answers(instance),

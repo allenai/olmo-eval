@@ -26,12 +26,24 @@ from dataclasses import dataclass
 from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.types import Instance, LMOutput
 
-# Direct-mode prompts, verbatim from mmmu-pro/prompts.yaml (CoT mode is not used).
+# Direct-mode prompts, verbatim from mmmu-pro/prompts.yaml.
 MMMU_PRO_STANDARD_DIRECT = "Answer with the option letter from the given choices directly."
 MMMU_PRO_VISION_DIRECT = (
     "Answer with the option letter from the given choices directly. The last line of your "
     "response should be of the following format: 'Answer: $LETTER' (without quotes) where LETTER "
     "is one of options."
+)
+
+# Official CoT-mode prompts, verbatim from mmmu-pro/prompts.yaml (for thinking / CoT models).
+MMMU_PRO_STANDARD_COT = (
+    "Answer the preceding multiple-choice question. The last line of your response should be "
+    "of the following format: 'Answer: $LETTER' (without quotes) where LETTER is one of options. "
+    "Think step by step before answering."
+)
+MMMU_PRO_VISION_COT = (
+    "Write out the multiple-choice question in the image and then solve it. The last line of "
+    "your response should be of the following format: 'Answer: $LETTER' (without quotes) where "
+    "LETTER is one of options. Think step by step before answering."
 )
 
 _IMAGE_TOKEN_RE = re.compile(r"<image\s+(\d+)>")
@@ -43,9 +55,12 @@ def parse_options(options: list[str]) -> str:
     return "\n".join(f"{letter}. {opt}" for letter, opt in zip(letters, options, strict=True))
 
 
-def construct_standard_prompt(question: str, options: list[str]) -> str:
-    """Official ``construct_prompt`` for the standard setting (question + options + direct prompt)."""
-    return f"{question}\n{parse_options(options)}\n{MMMU_PRO_STANDARD_DIRECT}"
+def construct_standard_prompt(
+    question: str, options: list[str], *, cot: bool = False
+) -> str:
+    """Official ``construct_prompt`` for the standard setting (question + options + direct/CoT)."""
+    suffix = MMMU_PRO_STANDARD_COT if cot else MMMU_PRO_STANDARD_DIRECT
+    return f"{question}\n{parse_options(options)}\n{suffix}"
 
 
 def replace_images_tokens(text: str) -> tuple[str, list[int]]:

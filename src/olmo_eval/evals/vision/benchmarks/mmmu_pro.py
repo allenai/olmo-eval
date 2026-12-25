@@ -29,6 +29,7 @@ from olmo_eval.common.types import Instance, Response, SamplingParams, Split
 from olmo_eval.evals.tasks.common import register
 from olmo_eval.evals.vision.data.images import lazy_hf_image
 from olmo_eval.evals.vision.scoring.mmmu_pro import (
+    MMMU_PRO_VISION_COT,
     MMMU_PRO_VISION_DIRECT,
     MmmuProScorer,
     construct_standard_prompt,
@@ -121,6 +122,7 @@ class MmmuProTask(ImageQATask):
     metrics = _METRICS
     primary_metric = _OVERALL
     split = Split.TEST
+    use_cot: bool = False
 
     def _build_instances(self) -> Iterator[Instance]:
         import datasets
@@ -130,12 +132,12 @@ class MmmuProTask(ImageQATask):
             ds = datasets.load_dataset("MMMU/MMMU_Pro", cfg, split=self.config.split.value)
             if key == "vision":
                 ds_nd = ds.cast_column("image", datasets.Image(decode=False))
-                per_setting.append(list(self._vision_instances(ds_nd)))
+                per_setting.append(list(self._vision_instances(ds_nd, cot=self.use_cot)))
             else:
                 ds_nd = ds
                 for col in (f"image_{i}" for i in range(1, 8)):
                     ds_nd = ds_nd.cast_column(col, datasets.Image(decode=False))
-                per_setting.append(list(self._standard_instances(ds_nd, key)))
+                per_setting.append(list(self._standard_instances(ds_nd, key, cot=self.use_cot)))
 
         # Round-robin interleave so a small ``limit`` samples all three settings.
         for group in itertools.zip_longest(*per_setting):
@@ -144,12 +146,12 @@ class MmmuProTask(ImageQATask):
                     yield inst
 
     @staticmethod
-    def _standard_instances(ds_nd, setting: str) -> Iterator[Instance]:
+    def _standard_instances(ds_nd, setting: str, *, cot: bool = False) -> Iterator[Instance]:
         for idx in range(len(ds_nd)):
             ex = ds_nd[idx]
             options = ast.literal_eval(str(ex["options"]))
             text, image_order = replace_images_tokens(
-                construct_standard_prompt(str(ex["question"]), options)
+                construct_standard_prompt(str(ex["question"]), options, cot=cot)
             )
             images = [
                 lazy_hf_image(ds_nd, idx, f"image_{i}")
@@ -170,12 +172,13 @@ class MmmuProTask(ImageQATask):
             )
 
     @staticmethod
-    def _vision_instances(ds_nd) -> Iterator[Instance]:
+    def _vision_instances(ds_nd, *, cot: bool = False) -> Iterator[Instance]:
+        prompt = MMMU_PRO_VISION_COT if cot else MMMU_PRO_VISION_DIRECT
         for idx in range(len(ds_nd)):
             ex = ds_nd[idx]
             options = ast.literal_eval(str(ex["options"]))
             yield Instance(
-                question=MMMU_PRO_VISION_DIRECT,
+                question=prompt,
                 gold_answer=str(ex["answer"]),
                 metadata={
                     "mmmu_pro_setting": "vision",
@@ -198,3 +201,12 @@ class MmmuProTask(ImageQATask):
             return tuple(meta["images"]) or None
         image = meta.get("image")
         return (image,) if image is not None else None
+
+
+@register("mmmu_pro_cot")
+class MmmuProCotTask(MmmuProTask):
+    """MMMU-Pro with official CoT prompts and a 4096-token budget for ``<think>`` models."""
+
+    sampling_params = SamplingParams(temperature=0.0, max_tokens=4096)
+    strip_thinking = True
+    use_cot: bool = True

@@ -145,3 +145,81 @@ class TestFormatRequest:
         inst = Instance(question=MMMU_PRO_VISION_DIRECT, metadata={"image": IMG1})
         req = task.format_request(inst)
         assert req.images == (IMG1,)
+
+    def test_cot_variants_registered_with_long_budget(self) -> None:
+        from olmo_eval.evals.vision.scoring.mmmu_pro import (
+            MMMU_PRO_STANDARD_COT,
+            MMMU_PRO_VISION_COT,
+        )
+
+        pro_direct = get_task("mmmu_pro")
+        pro_cot = get_task("mmmu_pro_cot")
+        mmmu_direct = get_task("mmmu")
+        mmmu_cot = get_task("mmmu_cot")
+        assert pro_direct.sampling_params.max_tokens == 64
+        assert pro_cot.sampling_params.max_tokens == 4096
+        assert pro_cot.use_cot is True and pro_cot.config.strip_thinking is True
+        assert mmmu_direct.sampling_params.max_tokens == 12
+        assert mmmu_cot.sampling_params.max_tokens == 4096
+        assert mmmu_cot.use_cot is True and mmmu_cot.config.strip_thinking is True
+        assert construct_standard_prompt("Q?", ["a", "b"], cot=True).endswith(MMMU_PRO_STANDARD_COT)
+        assert MMMU_PRO_VISION_COT.startswith(
+            "Write out the multiple-choice question in the image and then solve it."
+        )
+
+        # End-to-end strip_thinking_traces + scoring on MMMU-Pro CoT:
+        # distractors inside <think> must NOT hijack the post-</think> answer.
+        pro_inst = Instance(
+            question="Q",
+            gold_answer="C",
+            metadata={"mmmu_pro_setting": "vision", "options": _OPTS10, "answer": "C", "example_id": "x"},
+        )
+        pro_resp = Response(
+            instance=pro_inst,
+            request=None,
+            outputs=[LMOutput(text="<think>Let's evaluate (A) and (B).</think>\n\nC", metadata={})],
+        )
+        pro_cot.strip_thinking_traces([pro_resp])
+        assert pro_cot.primary_metric.scorer().score(pro_inst, pro_resp.outputs[0]) == 1.0
+
+        # End-to-end strip_thinking_traces + multi-blank-line CoT scoring on MMMU CoT (MC + open).
+        mmmu_mc = Instance(
+            question="Q",
+            gold_answer="C",
+            metadata={
+                "question_type": "multiple-choice",
+                "options": ["opt0", "opt1", "opt2", "opt3"],
+                "answer": "C",
+                "example_id": "m1",
+            },
+        )
+        mmmu_mc_resp = Response(
+            instance=mmmu_mc,
+            request=None,
+            outputs=[
+                LMOutput(
+                    text="<think>Not (A) or (B).</think>\n\nStep 1: check.\n\nStep 2: solve.\n\nAnswer: C",
+                    metadata={},
+                )
+            ],
+        )
+        mmmu_cot.strip_thinking_traces([mmmu_mc_resp])
+        assert mmmu_cot.primary_metric.scorer().score(mmmu_mc, mmmu_mc_resp.outputs[0]) == 1.0
+
+        mmmu_open = Instance(
+            question="Q",
+            gold_answer="42",
+            metadata={"question_type": "open", "options": [], "answer": "42", "example_id": "m2"},
+        )
+        mmmu_open_resp = Response(
+            instance=mmmu_open,
+            request=None,
+            outputs=[
+                LMOutput(
+                    text="<think>6 * 7 = 42.</think>\n\nFirst compute 6*7.\n\nThen conclude.\n\nAnswer: 42",
+                    metadata={},
+                )
+            ],
+        )
+        mmmu_cot.strip_thinking_traces([mmmu_open_resp])
+        assert mmmu_cot.primary_metric.scorer().score(mmmu_open, mmmu_open_resp.outputs[0]) == 1.0
