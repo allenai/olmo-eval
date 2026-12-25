@@ -2,11 +2,13 @@
 
 usage: report.py [--show N] RESULT_DIR...
 
-Prints one markdown row per run and task. ``unfinished`` counts outputs that ran out of tokens
-inside their reasoning, and ``judge failed`` any other output left unscored; neither is in the
-scores. ``cut`` counts answers that hit the task's length limit, and ``no reasoning`` answers a
-thinking model gave without closing a trace; both are scored. ``--show N`` also prints the first N
-answers of each task with their judge results, to read before trusting a new model's numbers.
+Prints one markdown row per run and task. ``failed`` counts prompts with no saved output at all,
+such as a batch that ran out of GPU memory; it must be 0 before a run's scores are used.
+``unfinished`` counts outputs that ran out of tokens inside their reasoning, and ``judge failed``
+any other output left unscored; neither is in the scores. ``cut`` counts answers that hit the
+task's length limit, and ``no reasoning`` answers a thinking model gave without closing a trace;
+both are scored. ``--show N`` also prints the first N answers of each task with their judge
+results, to read before trusting a new model's numbers.
 """
 
 from __future__ import annotations
@@ -73,7 +75,7 @@ def main() -> None:
     parser.add_argument("--show", type=int, default=0, metavar="N")
     args = parser.parse_args()
 
-    columns = ("unfinished", "judge failed", "cut", "empty", "no reasoning")
+    columns = ("failed", "unfinished", "judge failed", "cut", "empty", "no reasoning")
     print("| Run | Task | n | Scores | " + " | ".join(columns) + " |")
     print("|---" * (4 + len(columns)) + "|")
     samples = []
@@ -84,6 +86,7 @@ def main() -> None:
             predictions = load_predictions(run, name)
             samples.append((run.name, name, predictions))
             counts = count_outputs(predictions)
+            counts["failed"] = task.get("instances_failed") or 0
             values = {key: next(iter(by.values())) for key, by in task["metrics"].items()}
             scores = ", ".join(
                 f"{key} {100 * values[key]:.1f}" for key in HEADLINE.get(name, ()) if key in values

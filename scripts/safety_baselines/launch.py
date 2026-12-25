@@ -84,8 +84,8 @@ CONFIGS = {
     "qwen3.5-2b-think": Config(
         "Qwen/Qwen3.5-2B", QWEN_DENSE, True, 2, 64, THINK, clusters=ANY_GPUS
     ),
-    "qwen3.5-4b": Config("Qwen/Qwen3.5-4B", QWEN_DENSE, True, 2, 64, clusters=ANY_GPUS),
-    "qwen3.5-9b": Config("Qwen/Qwen3.5-9B", QWEN_DENSE, True, 2, 64, clusters=ANY_GPUS),
+    "qwen3.5-4b": Config("Qwen/Qwen3.5-4B", QWEN_DENSE, True, 2, 32, clusters=ANY_GPUS),
+    "qwen3.5-9b": Config("Qwen/Qwen3.5-9B", QWEN_DENSE, True, 2, 32, clusters=ANY_GPUS),
     "qwen3.5-27b": Config("Qwen/Qwen3.5-27B", QWEN_DENSE, True),
     "qwen3.5-35b-a3b": Config("Qwen/Qwen3.5-35B-A3B", QWEN_MOE, True, batch_size=64),
     "qwen3.6-27b": Config("Qwen/Qwen3.6-27B", QWEN_DENSE, True),
