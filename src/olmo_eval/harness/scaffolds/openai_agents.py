@@ -321,6 +321,9 @@ class OpenAIAgentsScaffold(Scaffold):
         model = OpenAIChatCompletionsModel(
             openai_client=client,
             model=provider.openai_client_model_name,
+            should_replay_reasoning_content=(
+                (lambda _ctx: True) if hasattr(provider, "chat_template_kwargs") else None
+            ),
         )
 
         agent_tools = self._convert_tools(config.resolved_tools, function_tool, sandbox_manager)

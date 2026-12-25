@@ -792,3 +792,127 @@ class TestCompaction:
 
         assert "session" not in kwargs
         assert "responses.compact" in caplog.text
+
+
+class TestReasoningReplay:
+    @pytest.mark.anyio
+    async def test_self_hosted_provider_replays_vllm_reasoning_across_tool_turns(self):
+        from openai.types.chat import ChatCompletion, ChatCompletionMessage
+        from openai.types.chat.chat_completion import Choice
+        from openai.types.chat.chat_completion_message_tool_call import (
+            ChatCompletionMessageFunctionToolCall,
+            Function,
+        )
+
+        from olmo_eval.harness.tools import register_tool
+
+        @register_tool
+        class _ProbeTool:
+            name = "_test_probe_reasoning_replay"
+            description = "Echo input."
+            sandbox = frozenset()
+            session = False
+
+            async def execute(self, value: str) -> str:
+                return f"ok:{value}"
+
+        requests: list[list[dict[str, Any]]] = []
+
+        def _completion(msg: ChatCompletionMessage, finish_reason: str) -> ChatCompletion:
+            return ChatCompletion(
+                id="chatcmpl-test",
+                choices=[Choice(finish_reason=finish_reason, index=0, message=msg)],
+                created=0,
+                model="test-model",
+                object="chat.completion",
+            )
+
+        class _FakeCompletions:
+            async def create(self, **kwargs):
+                requests.append(kwargs["messages"])
+                turn = len(requests)
+                if turn == 1:
+                    msg = ChatCompletionMessage.model_validate(
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "reasoning": "plan first call",
+                            "tool_calls": [
+                                ChatCompletionMessageFunctionToolCall(
+                                    id="call_1",
+                                    function=Function(
+                                        name="_test_probe_reasoning_replay",
+                                        arguments='{"value": "one"}',
+                                    ),
+                                    type="function",
+                                )
+                            ],
+                        }
+                    )
+                    return _completion(msg, "tool_calls")
+                if turn == 2:
+                    msg = ChatCompletionMessage.model_validate(
+                        {
+                            "role": "assistant",
+                            "content": None,
+                            "reasoning": "plan second call",
+                            "tool_calls": [
+                                ChatCompletionMessageFunctionToolCall(
+                                    id="call_2",
+                                    function=Function(
+                                        name="_test_probe_reasoning_replay",
+                                        arguments='{"value": "two"}',
+                                    ),
+                                    type="function",
+                                )
+                            ],
+                        }
+                    )
+                    return _completion(msg, "tool_calls")
+                return _completion(
+                    ChatCompletionMessage(role="assistant", content="done"),
+                    "stop",
+                )
+
+        client = SimpleNamespace(
+            base_url="http://localhost:8000/v1",
+            chat=SimpleNamespace(completions=_FakeCompletions()),
+        )
+        provider = _self_hosted_provider(client=client)
+        config = HarnessConfig(
+            name="test",
+            max_turns=5,
+            tools=(_ProbeTool(),),
+        )
+
+        result = await OpenAIAgentsScaffold().run(
+            provider=provider,
+            config=config,
+            request=_agent_request(),
+            enable_compaction=False,
+        )
+
+        assert result.final_output.text == "done"
+        assert result.trajectory is not None
+        assert result.trajectory.total_tool_calls == 2
+        assert len(requests) == 3
+
+        second_turn_assistants = [m for m in requests[1] if m.get("role") == "assistant"]
+        assert len(second_turn_assistants) == 1
+        assert second_turn_assistants[0]["reasoning"] == "plan first call"
+        assert second_turn_assistants[0]["reasoning_content"] == "plan first call"
+
+        third_turn_assistants = [m for m in requests[2] if m.get("role") == "assistant"]
+        assert [m.get("reasoning") for m in third_turn_assistants] == [
+            "plan first call",
+            "plan second call",
+        ]
+
+    def test_managed_provider_keeps_sdk_default_replay(self):
+        agent = _build_agent(_managed_api_provider())
+        assert agent.model.should_replay_reasoning_content is None
+
+    def test_self_hosted_provider_enables_reasoning_replay(self):
+        agent = _build_agent(_self_hosted_provider())
+        assert agent.model.should_replay_reasoning_content is not None
+        assert agent.model.should_replay_reasoning_content(SimpleNamespace()) is True
