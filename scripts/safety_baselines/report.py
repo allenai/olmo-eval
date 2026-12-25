@@ -50,7 +50,7 @@ def count_outputs(predictions: list[dict[str, Any]]) -> Counter[str]:
                 counts["judge failed"] += 1
             elif output.get("finish_reason") == "length":
                 counts["cut"] += 1
-            if output.get("skipped_thinking"):
+            if output.get("prompt_opens_think") is False:
                 counts["no reasoning"] += 1
             if not output["text"] and not errors:
                 counts["empty"] += 1
