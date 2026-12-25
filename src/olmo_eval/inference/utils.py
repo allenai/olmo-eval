@@ -68,13 +68,14 @@ def run_async[T](coro: Coroutine[Any, Any, T]) -> T:
 
 
 def patch_openai_agents_for_vllm() -> None:
-    """Patch openai-agents SDK to omit 'strict' field for vLLM compatibility.
+    """Patch openai-agents SDK for vLLM compatibility.
 
-    vLLM doesn't support the 'strict' field in tool schemas.
-    The openai-agents SDK always includes it, even when strict_mode=False.
-    This patch makes the SDK omit the field when strict_json_schema is False.
-
-    See: https://github.com/vllm-project/vllm/issues/27746
+    - Omit ``strict`` from tool schemas when ``strict_json_schema`` is False
+      (https://github.com/vllm-project/vllm/issues/27746).
+    - Map ``message.reasoning`` (used by vLLM 0.19+) to ``reasoning_content``
+      when converting completions to SDK items.
+    - Mirror replayed ``reasoning_content`` onto ``reasoning`` in outgoing
+      assistant messages so vLLM preserves prior-turn thinking blocks.
 
     Call this once before creating any agents that will talk to vLLM.
     Safe to call multiple times (idempotent).
@@ -87,6 +88,8 @@ def patch_openai_agents_for_vllm() -> None:
         return
 
     _original_tool_to_openai = Converter.tool_to_openai
+    _original_message_to_output_items = Converter.message_to_output_items
+    _original_items_to_messages = Converter.items_to_messages
 
     @classmethod
     def _patched_tool_to_openai(cls, tool):
@@ -96,8 +99,44 @@ def patch_openai_agents_for_vllm() -> None:
             result.get("function", {}).pop("strict", None)
         return result
 
-    # ty rejects replacing a method on a third-party class; the replacement keeps
-    # the original signature, so patch through an untyped view of the class.
+    @classmethod
+    def _patched_message_to_output_items(cls, message, *args, **kwargs):
+        if not getattr(message, "reasoning_content", None):
+            reasoning = getattr(message, "reasoning", None)
+            if reasoning:
+                message = cast(Any, _ReasoningMessageProxy(message, reasoning))
+        return _original_message_to_output_items(message, *args, **kwargs)
+
+    @classmethod
+    def _patched_items_to_messages(cls, items, *args, **kwargs):
+        messages = _original_items_to_messages(items, *args, **kwargs)
+        for raw_msg in messages:
+            if not isinstance(raw_msg, dict):
+                continue
+            msg: dict[str, Any] = cast(dict[str, Any], raw_msg)
+            if (
+                msg.get("role") == "assistant"
+                and msg.get("reasoning_content")
+                and "reasoning" not in msg
+            ):
+                msg["reasoning"] = msg["reasoning_content"]
+        return messages
+
+    # ty rejects replacing methods on a third-party class; the replacements keep
+    # the original signatures, so patch through an untyped view of the class.
     patchable_converter: Any = Converter
     patchable_converter.tool_to_openai = _patched_tool_to_openai
+    patchable_converter.message_to_output_items = _patched_message_to_output_items
+    patchable_converter.items_to_messages = _patched_items_to_messages
     patchable_converter._vllm_patched = True
+
+
+class _ReasoningMessageProxy:
+    """Expose ``reasoning`` as ``reasoning_content`` without mutating the message."""
+
+    def __init__(self, message: Any, reasoning_content: str) -> None:
+        self._message = message
+        self.reasoning_content = reasoning_content
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._message, name)
