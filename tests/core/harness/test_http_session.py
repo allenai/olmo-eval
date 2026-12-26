@@ -132,14 +132,13 @@ async def test_native_deadline_and_interrupt_recover_session():
 
 @pytest.mark.anyio
 async def test_cancellation_settles_reader_before_next_command(tmp_path):
-    session = ResponsiveBashSession(CreateBashSessionRequest(session="test"))
-    await session.start()
+    session = await _start_settled_session()
     marker = tmp_path / "started"
     try:
         task = asyncio.create_task(
-            session.run(BashAction(command=f"touch {marker}; sleep 30", timeout=3))
+            session.run(BashAction(command=f"touch {marker}; sleep 30", timeout=10))
         )
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(5):
             while not marker.exists():
                 await asyncio.sleep(0.01)
         task.cancel()
@@ -147,7 +146,7 @@ async def test_cancellation_settles_reader_before_next_command(tmp_path):
             await asyncio.wait_for(task, 5)
         assert (
             "recovered"
-            in (await session.run(BashAction(command="echo recovered", timeout=3))).output
+            in (await session.run(BashAction(command="echo recovered", timeout=5))).output
         )
     finally:
         await session.close()
@@ -184,25 +183,24 @@ async def test_failed_cancellation_cleanup_still_cancels_and_closes(monkeypatch,
 
 @pytest.mark.anyio
 async def test_interrupt_can_signal_an_active_serialized_reader(tmp_path):
-    session = ResponsiveBashSession(CreateBashSessionRequest(session="test"))
-    await session.start()
+    session = await _start_settled_session()
     marker = tmp_path / "started"
     try:
         task = asyncio.create_task(
             session.run(
                 BashAction(
                     command=f"touch {marker}; sleep 30",
-                    timeout=3,
+                    timeout=10,
                     check="silent",
                 )
             )
         )
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(5):
             while not marker.exists():
                 await asyncio.sleep(0.01)
-        await asyncio.wait_for(session.run(BashInterruptAction()), 3)
-        await asyncio.wait_for(task, 1)
-        response = await session.run(BashAction(command="echo recovered", timeout=3))
+        await asyncio.wait_for(session.run(BashInterruptAction()), 5)
+        await asyncio.wait_for(task, 5)
+        response = await session.run(BashAction(command="echo recovered", timeout=5))
         assert "recovered" in response.output
     finally:
         await session.close()

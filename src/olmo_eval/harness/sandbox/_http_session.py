@@ -155,6 +155,26 @@ class ResponsiveBashSession(BashSession):
             return
         await self._send_interrupt(task)
         try:
+            await asyncio.wait_for(asyncio.shield(task), 1.0)
+            return
+        except CommandTimeoutError:
+            await self._finish_reader_timeout()
+            return
+        except asyncio.TimeoutError:  # noqa: UP041 -- remote Python 3.10
+            pass
+        except Exception:
+            return
+        if self._active_worker is not task:
+            return
+        if task.done():
+            if not task.cancelled() and isinstance(task.exception(), CommandTimeoutError):
+                await self._finish_reader_timeout()
+            return
+        # A foreground job may ignore SIGINT. Signal only non-shell foreground
+        # jobs first so a slow pexpect read after SIGINT cannot kill the shell
+        # itself; only kill the shell or close the terminal if that fails.
+        self._kill_foreground(allow_shell=False)
+        try:
             await asyncio.wait_for(asyncio.shield(task), 0.5)
             return
         except CommandTimeoutError:
@@ -170,11 +190,9 @@ class ResponsiveBashSession(BashSession):
             if not task.cancelled() and isinstance(task.exception(), CommandTimeoutError):
                 await self._finish_reader_timeout()
             return
-        # A foreground job may ignore SIGINT. Signal only this terminal's
-        # foreground group, leaving the server and other sessions untouched.
         self._kill_foreground()
         try:
-            await asyncio.wait_for(asyncio.shield(task), 1.0)
+            await asyncio.wait_for(asyncio.shield(task), 0.5)
             return
         except CommandTimeoutError:
             await self._finish_reader_timeout()
