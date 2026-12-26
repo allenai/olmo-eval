@@ -255,3 +255,26 @@ class TestLocalCopy:
     def test_a_copy_cannot_stand_in_for_another_revision(self, copy):
         with pytest.raises(ValueError, match="revision"):
             verify_local_copy(str(copy), "nq", "0" * 40)
+
+    def test_load_subset_loads_verified_parquet_files_directly(self, copy, monkeypatch):
+        import datasets
+
+        calls: list[tuple[tuple, dict]] = []
+
+        def fake_load_dataset(*args, **kwargs):
+            calls.append((args, kwargs))
+            return "loaded"
+
+        monkeypatch.setenv("PIXELRAG_BENCH_DIR", str(copy))
+        monkeypatch.setattr(datasets, "load_dataset", fake_load_dataset)
+
+        assert pixelrag._load_subset("nq", pixelrag.HF_REVISION) == "loaded"
+        assert calls == [
+            (
+                ("parquet",),
+                {
+                    "data_files": {"test": [str(copy / "nq" / "test-00000-of-00001.parquet")]},
+                    "split": "test",
+                },
+            )
+        ]

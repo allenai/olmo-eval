@@ -141,11 +141,20 @@ def render_chat[T](
     user turn instead would put text the model never trained on in front of the question.
     Templates that accept a system turn render it as before.
     """
-    from jinja2.exceptions import TemplateError
+    from jinja2.exceptions import (
+        TemplateAssertionError,
+        TemplateError,
+        TemplateSyntaxError,
+        UndefinedError,
+    )
 
     try:
         return apply_template(chat)
-    except TemplateError:
+    except TemplateError as exc:
+        # Only fall back on explicit template rejections (e.g. `raise_exception(...)`,
+        # which transformers raises as `TemplateError`), not unrelated template bugs.
+        if isinstance(exc, (UndefinedError, TemplateSyntaxError, TemplateAssertionError)):
+            raise
         if not any(m["role"] == "system" for m in chat):
             raise
         return apply_template(drop_system_turns(chat))
