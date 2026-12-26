@@ -161,10 +161,11 @@ def _sha256(path: Path) -> str:
 
 
 @functools.cache
-def verify_local_copy(root: str, config: str, revision: str) -> None:
+def verify_local_copy(root: str, config: str, revision: str) -> tuple[str, ...]:
     """Fail unless ``root`` holds the pinned files of ``config`` with their SHA-256.
 
     Only the pinned revision has a manifest, so a local copy of any other is refused.
+    Returns the verified parquet file paths in manifest order.
     """
     if revision != HF_REVISION:
         raise ValueError(
@@ -175,12 +176,15 @@ def verify_local_copy(root: str, config: str, revision: str) -> None:
         raise ValueError(f"{HF_REPO} has no config {config!r}")
     folder = Path(root) / config
     problems = []
+    verified: list[str] = []
     for stem, sha256 in sorted(expected.items()):
         path = folder / f"{stem}.parquet"
         if not path.is_file():
             problems.append(f"{config}/{stem}.parquet: missing")
         elif (actual := _sha256(path)) != sha256:
             problems.append(f"{config}/{stem}.parquet: sha256 {actual[:12]} != {sha256[:12]}")
+        else:
+            verified.append(str(path))
     problems.extend(
         f"{config}/{path.name}: not in the pinned revision"
         for path in sorted(folder.glob("*.parquet"))
@@ -188,6 +192,7 @@ def verify_local_copy(root: str, config: str, revision: str) -> None:
     )
     if problems:
         raise ValueError(f"{root} does not match {HF_REPO}@{revision[:12]}: " + "; ".join(problems))
+    return tuple(verified)
 
 
 def _load_subset(config: str, revision: str):
@@ -196,8 +201,10 @@ def _load_subset(config: str, revision: str):
     local = os.environ.get("PIXELRAG_BENCH_DIR")
     with _LOAD_LOCK:
         if local:
-            verify_local_copy(local, config, revision)
-            ds = datasets.load_dataset(local, config, split="test")
+            verified = verify_local_copy(local, config, revision)
+            # Load the verified parquet paths directly so a local README cannot
+            # redirect `load_dataset` to unverified files.
+            ds = datasets.load_dataset("parquet", data_files={"test": list(verified)}, split="test")
         else:
             ds = datasets.load_dataset(HF_REPO, config, split="test", revision=revision)
     # No cast to undecoded images: casting a multi-GB image column concatenates it into one

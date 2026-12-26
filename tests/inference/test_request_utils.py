@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from jinja2 import Environment
-from jinja2.exceptions import TemplateError
+from jinja2.exceptions import TemplateError, TemplateSyntaxError, UndefinedError
 
 from olmo_eval.inference.request_utils import chat_with_images, render_chat
 
@@ -63,6 +63,14 @@ class TestRenderChat:
             render_chat(_apply(ALTERNATING), assistant_first)
         with pytest.raises(TemplateError):
             render_chat(_apply("{{ raise_exception('broken') }}"), CHAT[1:])
+
+    def test_undefined_and_syntax_errors_with_system_turn_still_raise(self):
+        with pytest.raises(UndefinedError):
+            render_chat(
+                _apply("{% for m in messages %}{{ m['missing'].upper() }}{% endfor %}"), CHAT
+            )
+        with pytest.raises(TemplateSyntaxError):
+            render_chat(_apply("{% for m in messages %}"), CHAT)
 
 
 class TestChatWithImages:
