@@ -1162,6 +1162,51 @@ def test_worker_applies_profile_and_preserves_explicit_batch(
     results.put.assert_not_called()
 
 
+def test_profile_batch_sequence_multiplier_scales_and_clamps_to_effective_capacity(
+    setup_engine, monkeypatch, tmp_path
+):
+    engine, constructor, _ = setup_engine
+    (tmp_path / "config.json").write_text(
+        json.dumps(MODEL_SHAPES["olmo3.5-small"] | {"dtype": "bfloat16"})
+    )
+    monkeypatch.setitem(sys.modules, "olmo_sglang", SimpleNamespace(register=Mock()))
+    monkeypatch.setattr(
+        "olmo_eval.inference.providers.sglang_profiles.subprocess.check_output",
+        lambda *args, **kwargs: "NVIDIA B300 SXM6 AC, 279552, 278000",
+    )
+
+    # Full admission at 144K: 96 running * 3x continuous-batching multiplier = 288 sequences.
+    engine.get_server_info.return_value = {
+        "internal_states": [{"effective_max_running_requests_per_dp": 96}]
+    }
+    provider = SGLangProvider(
+        str(tmp_path),
+        profile="olmo3.5-small",
+        model_registration="olmo_sglang:register",
+        max_model_len=147456,
+    )
+    assert provider.profile_report["selected"] == "olmo3.5-small-sglang-b300-128k-v1"
+    assert constructor.call_args.kwargs["max_running_requests"] == 96
+    assert constructor.call_args.kwargs["max_total_tokens"] == 4194304
+    assert provider.recommended_batch_sequences == 288
+    provider.close()
+
+    # If the engine lowers effective admission, the batch budget clamps proportionally.
+    engine.get_server_info.return_value = {
+        "internal_states": [{"effective_max_running_requests_per_dp": 80}]
+    }
+    provider = SGLangProvider(
+        str(tmp_path),
+        profile="olmo3.5-small",
+        model_registration="olmo_sglang:register",
+        max_model_len=73728,
+    )
+    assert provider.profile_report["selected"] == "olmo3.5-small-sglang-b300-64k-v1"
+    assert constructor.call_args.kwargs["max_running_requests"] == 128
+    assert provider.recommended_batch_sequences == 240
+    provider.close()
+
+
 @pytest.mark.parametrize(
     "prefix,bos,eos,expected",
     [

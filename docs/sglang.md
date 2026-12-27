@@ -339,20 +339,37 @@ sampling setting is silently changed.
 
 ### Olmo 3.5 Small on B300
 
-Use `-o provider.kwargs.profile=olmo3.5-small` with `-o provider.kind=sglang`
-and `-o provider.kwargs.model_registration=olmo_sglang:register` after `--harness`.
-Set the evaluation context to at most 34,816 tokens. This profile matches the
-40-layer A4B Small geometry and requires a dedicated TP1 B300. The named selector
-rejects Tiny checkpoints and devices without sufficient free memory.
+Use `-o provider.kwargs.profile=olmo3.5-small` (or the default `auto`) with
+`-o provider.kind=sglang` and `-o provider.kwargs.model_registration=olmo_sglang:register`
+after `--harness`. This profile matches the 40-layer A4B Small geometry and
+requires a dedicated TP1 B300. The named selector rejects Tiny checkpoints,
+non-B300 GPUs, devices without sufficient free memory, and contexts above
+147,456 tokens (for 256K RULER+ contexts, keep `profile=generic` with explicit
+engine settings).
 
-The Small B300 profile uses 160 active sequences and decode graph slots,
-3,342,336 KV tokens, 192 recurrent slots, TRT-LLM MHA, 8K prefill chunks,
-and prefix caching disabled. `batching.chunk_size=auto` uses the engine's
-reported admission when available and counts expanded samples. In a
-[paired AIME 2022 comparison](https://beaker.org/ex/01M7XY4R77CY0C4X66TB8NJEEF)
-on one B300, the profile finished the same ten questions at 32 draws and a
-32,768-token output cap in 36m 26s, compared with 39m 23s for the generic R96
-configuration. Both finished all 320 responses.
+| Context tier | Resolved profile | Running / decode graph | KV token pool | Recurrent slots | Memory fraction | Auto batch sequence budget |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `<= 34,816` (`32K` gen + `2K` prompt) | `olmo3.5-small-sglang-b300-v1` | 160 | 3,342,336 | 192 | 0.88 | 160 (`1x`) |
+| `<= 73,728` (`64K` gen + `8K` prompt) | `olmo3.5-small-sglang-b300-64k-v1` | 128 | 4,194,304 | 144 | 0.91 | 384 (`3x`) |
+| `<= 147,456` (`128K` gen + `16K` prompt) | `olmo3.5-small-sglang-b300-128k-v1` | 96 | 4,194,304 | 112 | 0.90 | 288 (`3x`) |
+
+All tiers use TRT-LLM MHA, FlashInfer sampling, 8K prefill chunks, disabled
+prefill graphs, and prefix caching disabled. `batching.chunk_size=auto` counts
+expanded samples against the resolved sequence budget. The `64k-v1` and `128k-v1`
+tiers use a `3x` sequence-budget multiplier (clamped to `3 * effective_max_running_requests`)
+so SGLang's continuous batcher refills freed slots immediately instead of waiting
+at synchronous wave barriers for long 64K/128K stragglers, while `max_running_requests`
+still strictly bounds GPU concurrency and memory.
+
+In a [paired AIME 2022 comparison](https://beaker.org/ex/01M7XY4R77CY0C4X66TB8NJEEF)
+at 32K on one B300, `v1` (`R160`) finished ten questions at 32 draws in 36m 26s,
+compared with 39m 23s for the generic R96 configuration. On full HMMT Feb 2026
+(`33` problems x `8` draws = `264` sequences) on one B300, `64k-v1` (`R128`,
+4.19M KV, continuous queue, 30.27 GB free) finished at a 64K output cap in
+**56m 27s** vs 83m 41s (`-32.6%`) for `R96` / 3.34M KV in `1x` waves; at a 128K
+output cap, `128k-v1` (`R96`, 4.19M KV, continuous queue, 34.69 GB free) finished
+in **71m 40s** vs 92m 30s for `R96` in `1x` waves (`-22.5%`) and 120m 13s for
+`R64` / 4.72M KV in `1x` waves (`-40.4%`).
 
 To qualify another shape, add its exact configuration contract to
 `inference/model_profiles.py` and register its measured resolver and required
