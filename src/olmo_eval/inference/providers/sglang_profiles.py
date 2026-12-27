@@ -74,6 +74,8 @@ def _olmo35_profile_gpu(
     model: dict[str, Any],
     options: dict[str, Any],
     devices: list[tuple[str, float, float]],
+    *,
+    max_context: int = 34816,
 ) -> tuple[str | None, str]:
     """Validate runtime constraints shared by the BF16 Olmo profiles."""
 
@@ -88,9 +90,10 @@ def _olmo35_profile_gpu(
     if options.get("enable_multimodal") or model.get("vision_config"):
         return None, ("Vision profiles are not qualified")
     context = options.get("context_length", model.get("max_position_embeddings", 0))
-    if not isinstance(context, int) or not 0 < context <= 34816:
+    if not isinstance(context, int) or not 0 < context <= max_context:
         return None, (
-            "Profiles cover context limits up to 34,816 tokens; set max_model_len explicitly"
+            f"Profiles cover context limits up to {max_context:,} tokens; "
+            "set max_model_len explicitly"
         )
     if len(devices) != 1:
         return None, ("Could not identify the engine GPU")
@@ -151,34 +154,64 @@ def _olmo35_small_defaults(
     options: dict[str, Any],
     devices: list[tuple[str, float, float]],
 ) -> dict[str, Any]:
-    gpu, reason = _olmo35_profile_gpu(model, options, devices)
+    """Measured SGLang settings for the 40-layer A4B Small shape on B300."""
+    gpu, reason = _olmo35_profile_gpu(model, options, devices, max_context=147456)
     if gpu != "b300":
         return {
             "selected": "generic",
             "defaults": {},
             "reason": reason if gpu is None else "Small requires a B300",
         }
-    running = 160
+    context = options.get("context_length", model.get("max_position_embeddings", 0))
+    if context <= 34816:
+        selected = "olmo3.5-small-sglang-b300-v1"
+        running, recurrent, kv_tokens, mem_fraction, batch_multiplier = (
+            160,
+            192,
+            3342336,
+            0.88,
+            1,
+        )
+    elif context <= 73728:
+        selected = "olmo3.5-small-sglang-b300-64k-v1"
+        running, recurrent, kv_tokens, mem_fraction, batch_multiplier = (
+            128,
+            144,
+            4194304,
+            0.91,
+            3,
+        )
+    else:
+        selected = "olmo3.5-small-sglang-b300-128k-v1"
+        running, recurrent, kv_tokens, mem_fraction, batch_multiplier = (
+            96,
+            112,
+            4194304,
+            0.90,
+            3,
+        )
     defaults = {
         "disable_radix_cache": True,
         "max_running_requests": running,
         "cuda_graph_backend_decode": "full",
         "cuda_graph_max_bs_decode": running,
         "cuda_graph_backend_prefill": "disabled",
-        "max_total_tokens": 3342336,
-        "max_mamba_cache_size": 192,
-        "mem_fraction_static": 0.88,
+        "max_total_tokens": kv_tokens,
+        "max_mamba_cache_size": recurrent,
+        "mem_fraction_static": mem_fraction,
         "chunked_prefill_size": 8192,
         "attention_backend": "trtllm_mha",
         "sampling_backend": "flashinfer",
     }
-    selected = "olmo3.5-small-sglang-b300-v1"
     _check_profile_conflicts(selected, defaults, options)
-    return {
+    report: dict[str, Any] = {
         "selected": selected,
         "reason": reason,
         "defaults": {key: value for key, value in defaults.items() if key not in options},
     }
+    if batch_multiplier > 1:
+        report["batch_sequence_multiplier"] = batch_multiplier
+    return report
 
 
 @dataclass(frozen=True)

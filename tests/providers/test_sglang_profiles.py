@@ -325,3 +325,61 @@ def test_explicit_batch_size_and_serialized_auto():
     strategy = get_strategy(BatchConfig(chunk_size=2))
     batch, done = asyncio.run(strategy.collect_batch(q))
     assert [x.idx for x in batch] == [0, 1] and not done
+
+
+@pytest.mark.parametrize("selector", ["auto", "olmo3.5-small"])
+@pytest.mark.parametrize(
+    "context, selected, running, recurrent, kv_tokens, mem_fraction, multiplier",
+    [
+        (34816, "olmo3.5-small-sglang-b300-v1", 160, 192, 3342336, 0.88, None),
+        (65536, "olmo3.5-small-sglang-b300-64k-v1", 128, 144, 4194304, 0.91, 3),
+        (73728, "olmo3.5-small-sglang-b300-64k-v1", 128, 144, 4194304, 0.91, 3),
+        (131072, "olmo3.5-small-sglang-b300-128k-v1", 96, 112, 4194304, 0.90, 3),
+        (147456, "olmo3.5-small-sglang-b300-128k-v1", 96, 112, 4194304, 0.90, 3),
+    ],
+)
+def test_small_b300_context_tiers(
+    selector, context, selected, running, recurrent, kv_tokens, mem_fraction, multiplier
+):
+    small = MODEL_SHAPES["olmo3.5-small"] | {"dtype": "bfloat16"}
+    devices = [("NVIDIA B300 SXM6 AC", 279552, 278000)]
+    report = resolve_profile(selector, small, {"context_length": context}, devices)
+    assert report["selected"] == selected
+    assert report["defaults"] == {
+        "attention_backend": "trtllm_mha",
+        "sampling_backend": "flashinfer",
+        "disable_radix_cache": True,
+        "max_running_requests": running,
+        "max_total_tokens": kv_tokens,
+        "max_mamba_cache_size": recurrent,
+        "cuda_graph_backend_decode": "full",
+        "cuda_graph_max_bs_decode": running,
+        "cuda_graph_backend_prefill": "disabled",
+        "chunked_prefill_size": 8192,
+        "mem_fraction_static": mem_fraction,
+    }
+    assert report.get("batch_sequence_multiplier") == multiplier
+
+
+def test_small_b300_rejects_context_above_144k_and_checks_conflicts():
+    small = MODEL_SHAPES["olmo3.5-small"] | {"dtype": "bfloat16"}
+    devices = [("NVIDIA B300 SXM6 AC", 279552, 278000)]
+    assert (
+        resolve_profile("auto", small, {"context_length": 147457}, devices)["selected"] == "generic"
+    )
+    with pytest.raises(ValueError, match="147,456"):
+        resolve_profile("olmo3.5-small", small, {"context_length": 147457}, devices)
+    with pytest.raises(ValueError, match="Settings conflict.*max_running_requests"):
+        resolve_profile(
+            "olmo3.5-small",
+            small,
+            {"context_length": 73728, "max_running_requests": 96},
+            devices,
+        )
+    with pytest.raises(ValueError, match="Settings conflict.*max_total_tokens"):
+        resolve_profile(
+            "olmo3.5-small",
+            small,
+            {"context_length": 147456, "max_total_tokens": 3342336},
+            devices,
+        )

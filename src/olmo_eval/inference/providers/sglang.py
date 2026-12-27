@@ -191,8 +191,9 @@ class SGLangProvider(InferenceProvider):
         sglang = import_module("sglang")
         _require_original_logprobs()
         self.engine = sglang.Engine(**options)
+        batch_multiplier = self.profile_report.get("batch_sequence_multiplier", 1)
         self.recommended_batch_sequences: int | None = (
-            options["max_running_requests"]
+            options["max_running_requests"] * batch_multiplier
             if self.profile_report["selected"] != "generic"
             else None
         )
@@ -244,7 +245,7 @@ class SGLangProvider(InferenceProvider):
                     capacity = states[0].get("effective_max_running_requests_per_dp")
                     if type(capacity) is int and capacity > 0:
                         self.recommended_batch_sequences = min(
-                            self.recommended_batch_sequences, capacity
+                            self.recommended_batch_sequences, capacity * batch_multiplier
                         )
                         self.profile_report["effective_max_running_requests"] = capacity
             except Exception:
