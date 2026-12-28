@@ -100,9 +100,9 @@ def leaf_weights(
 
     - average, display_only, none: equal weight for every present leaf in the expanded suite.
     - weighted_average: proportional to n_instances over the present leaves.
-    - average_of_averages: equal weight for each direct child with a present leaf. A child suite
-      spreads its share over its own leaves, by instance count when it is weighted_average and
-      equally otherwise.
+    - average_of_averages: equal weight for each contributing child. Nested averages of
+      averages preserve their groups. Other suites split their share across present leaves,
+      by instance count for weighted_average and equally otherwise.
     - gap: the companion task alone, requiring both tasks to be scored.
     """
     if node.type == "task":
@@ -123,6 +123,14 @@ def leaf_weights(
     for child in node.children:
         if child.type == "task":
             weights = {child.name: 1.0} if child.name in present else {}
+        elif child.aggregation == "average_of_averages":
+            weights = leaf_weights(
+                child,
+                n_instances,
+                present,
+                metric_keys=metric_keys,
+                score_present=score_present,
+            )
         else:
             weights = _flat_weights(child, n_instances, present)
         if weights:
