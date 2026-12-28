@@ -28,7 +28,8 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
   0.6575 to 0.6788 and the overall score from 0.68705 to 0.69772. Nested averages
   now include their own `num_children` and `nested_suites`. Local results can
   contain additional descendant rows such as `bfcl:non_live_simple`, which can
-  group their tasks in the terminal summary.
+  group their tasks in the terminal summary. The dashboard uses the same group
+  weights when recomputing suite scores and propagating standard errors.
 - **Identity**: task, harness and model hashes are unchanged. Use the runner commit or
   run date to distinguish results.
 - **Comparability**: per-task scores remain comparable. Recompute affected suite

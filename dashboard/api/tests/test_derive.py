@@ -246,6 +246,36 @@ def test_suite_tree_and_weights() -> None:
     assert unknown.children == () and leaves(unknown) == []
 
 
+def test_nested_average_preserves_child_weights_for_score_and_stderr() -> None:
+    from olmo_eval_api.services.read_suites import score_suite
+
+    tree = build_tree(
+        "outer",
+        {
+            **DEFS,
+            "outer": (
+                "average_of_averages",
+                [{"type": "suite", "name": "aoa"}, {"type": "task", "name": "other"}],
+            ),
+        },
+    )
+    # The inner average splits its half between the weighted pair and gen.
+    counts = {"a": 30, "b": 10, "gen": 10, "other": 10}
+    weights = {"a": 3 / 16, "b": 1 / 16, "gen": 1 / 4, "other": 1 / 2}
+    assert leaf_weights(tree, counts, set(counts)) == pytest.approx(weights)
+    rows = {
+        name: {"score": float(name in {"a", "other"}), "stderr": 0.1, "num_instances": n}
+        for name, n in counts.items()
+    }
+    result = score_suite(tree, rows)
+    assert result.score == pytest.approx(3 / 16 + 1 / 2)
+    assert result.stderr == pytest.approx(0.1 * math.sqrt(sum(w**2 for w in weights.values())))
+    # Without gen, the weighted pair gets the inner suite's whole share.
+    assert leaf_weights(tree, counts, {"a", "b", "other"}) == pytest.approx(
+        {"a": 3 / 8, "b": 1 / 8, "other": 1 / 2}
+    )
+
+
 def test_aggregate_and_stderr() -> None:
     tree = build_tree("root", DEFS)
     assert aggregate(tree, {"a": 0.2, "b": 0.4, "gen": 0.9}, {}) == pytest.approx(0.5)
