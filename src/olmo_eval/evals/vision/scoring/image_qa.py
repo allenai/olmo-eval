@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import tempfile
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -11,6 +12,11 @@ from typing import TYPE_CHECKING, Any
 from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.scorers.execution import ContextScorer
 from olmo_eval.common.types import Instance, LMOutput
+from olmo_eval.evals.vision.scoring.answer_extraction import (
+    baseline_mc_text,
+    baseline_short_text,
+    is_baseline_instance,
+)
 from olmo_eval.evals.vision.scoring.common import response_text
 from olmo_eval.evals.vision.scoring.math_vista_offline import (
     create_test_prompt,
@@ -45,6 +51,14 @@ def _answers(instance: Instance) -> list[str]:
     return list(answers)
 
 
+def _short_prediction(instance: Instance, output: LMOutput) -> str:
+    """The cleaned short-answer prediction; a baseline's sentence is reduced to its answer first."""
+    return clean_prediction(baseline_short_text(instance, response_text(output)))
+
+
+_RWQA_OPTION_RE = re.compile(r"^([A-D])[.:]\s*(.+)$", re.MULTILINE)
+
+
 @dataclass(frozen=True, slots=True)
 class VqaScoreScorer(Scorer):
     """Official VQA v2 accuracy against the reference answer list."""
@@ -52,7 +66,7 @@ class VqaScoreScorer(Scorer):
     name: str = "vqa_score"
 
     def score(self, instance: Instance, output: LMOutput) -> float:
-        pred = clean_prediction(response_text(output))
+        pred = _short_prediction(instance, output)
         return float(vqa_score(_answers(instance), pred))
 
 
@@ -64,7 +78,7 @@ class AnlsScorer(Scorer):
     name: str = "ansl"
 
     def score(self, instance: Instance, output: LMOutput) -> float:
-        pred = clean_prediction(response_text(output))
+        pred = _short_prediction(instance, output)
         answers = _answers(instance)
         if not answers:
             return 0.0
@@ -78,7 +92,7 @@ class EmScorer(Scorer):
     name: str = "em"
 
     def score(self, instance: Instance, output: LMOutput) -> float:
-        pred = clean_prediction(response_text(output))
+        pred = _short_prediction(instance, output)
         return float(pred.lower() in [x.lower() for x in _answers(instance)])
 
 
@@ -89,7 +103,7 @@ class RelaxedCorrectnessScorer(Scorer):
     name: str = "relaxed_correctness"
 
     def score(self, instance: Instance, output: LMOutput) -> float:
-        pred = clean_prediction(response_text(output))
+        pred = _short_prediction(instance, output)
         answers = _answers(instance)
         if not answers:
             return 0.0
@@ -103,7 +117,7 @@ class ScifiRelaxedScorer(Scorer):
     name: str = "scifi_relaxed_correctness"
 
     def score(self, instance: Instance, output: LMOutput) -> float:
-        pred = clean_prediction(response_text(output))
+        pred = _short_prediction(instance, output)
         answers = _answers(instance)
         if not answers:
             return 0.0
@@ -123,8 +137,14 @@ class MmmuScorer(Scorer):
     name: str = "mmmu_score"
 
     def score(self, instance: Instance, output: LMOutput) -> float:
-        pred = clean_prediction(response_text(output))
         meta = instance.metadata
+        text = response_text(output)
+        if not is_baseline_instance(instance):
+            pred = clean_prediction(text)
+        elif meta["question_type"] == "multiple-choice":
+            pred = clean_prediction(baseline_mc_text(instance, text, meta.get("options") or []))
+        else:
+            pred = _short_prediction(instance, output)
         score, extracted, valid = _score_mmmu(
             _answers(instance),
             pred,
@@ -145,8 +165,17 @@ class RealWorldQaScorer(Scorer):
     name: str = "real_world_qa_score"
 
     def score(self, instance: Instance, output: LMOutput) -> float:
-        pred = clean_prediction(response_text(output))
         meta = instance.metadata
+        text = response_text(output)
+        if not is_baseline_instance(instance):
+            pred = clean_prediction(text)
+        elif meta["question_type"] == "multiple_choice":
+            # The options are only in the native prompt ("A. ..." or "A: ..." lines).
+            found = dict(_RWQA_OPTION_RE.findall(meta.get("original_question") or ""))
+            options = [found.get(letter, "") for letter in "ABCD"]
+            pred = clean_prediction(baseline_mc_text(instance, text, options, letters="ABCD"))
+        else:
+            pred = _short_prediction(instance, output)
         score, extracted, valid = _score_real_world_qa(meta["answer"], pred, meta["question_type"])
         _set_answer_validity(output, valid)
         if extracted is not None:
@@ -204,8 +233,11 @@ class Ai2dScorer(Scorer):
     name: str = "mc_ai2d"
 
     def score(self, instance: Instance, output: LMOutput) -> float:
-        pred = clean_prediction(response_text(output))
         meta = instance.metadata
+        # Baselines always get lettered options, so ``option_names`` is the letters.
+        pred = clean_prediction(
+            baseline_mc_text(instance, response_text(output), meta.get("shown_options") or [])
+        )
         options = list(meta["option_names"])
         pred_idx, valid = select_mc_option_with_validity(pred, options)
         is_correct = float(pred_idx == meta["answer_idx"])

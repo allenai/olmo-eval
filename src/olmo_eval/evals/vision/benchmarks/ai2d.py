@@ -18,6 +18,7 @@ mc_ai2d_transparent=0.9481.
 
 from __future__ import annotations
 
+import string
 from collections.abc import Iterator
 
 from olmo_eval.common.types import Instance, SamplingParams, Split
@@ -26,6 +27,7 @@ from olmo_eval.evals.vision.data.images import lazy_hf_image
 from olmo_eval.evals.vision.data.paths import torch_datasets_dir
 from olmo_eval.evals.vision.scoring.image_qa import Ai2dScorer
 from olmo_eval.evals.vision.scoring.prompt_templates import format_mc_question
+from olmo_eval.evals.vision.scoring.prompts import baseline_mc_prompt
 from olmo_eval.evals.vision.tasks.image_qa import Ai2dMetric, ImageQATask
 
 _SCORER = Ai2dScorer()
@@ -39,6 +41,7 @@ class Ai2dTask(ImageQATask):
     metrics = (_OPAQUE, _TRANSPARENT)
     primary_metric = _OPAQUE
     split = Split.VALIDATION
+    baseline_min_max_tokens = 64
 
     def _build_instances(self) -> Iterator[Instance]:
         import datasets
@@ -51,12 +54,21 @@ class Ai2dTask(ImageQATask):
             ex = ds_nodecode[idx]
             options = ex["answer_texts"]
             answer_idx = ex["correct_answer"]
-            if ex["abc_label"] and sum(ex["option_is_abc"]) >= (len(options) - 1):
+            no_letter = ex["abc_label"] and sum(ex["option_is_abc"]) >= (len(options) - 1)
+            # The option texts as shown: on-diagram letters uppercased, as the diagram has them.
+            unlabelled = [
+                opt.upper() if (no_letter and abc) else opt
+                for opt, abc in zip(options, ex["option_is_abc"], strict=True)
+            ]
+            baseline: dict = {}
+            if self.baseline_family:
+                # Baselines always get lettered options and answer with the option's letter.
+                question = baseline_mc_prompt(ex["question"], unlabelled)
+                option_names = string.ascii_uppercase[: len(options)]
+                gold = option_names[answer_idx]
+                baseline = {**self.baseline_metadata(), "shown_options": unlabelled}
+            elif no_letter:
                 # ai2_diagram_no_letter: unlabelled options, abc options uppercased
-                unlabelled = [
-                    opt.upper() if abc else opt
-                    for opt, abc in zip(options, ex["option_is_abc"], strict=True)
-                ]
                 question, option_names = format_mc_question(
                     ex["question"], unlabelled, labelled=False
                 )
@@ -75,6 +87,7 @@ class Ai2dTask(ImageQATask):
                     "answer_idx": answer_idx,
                     "option_names": option_names,
                     "options": options,
+                    **baseline,
                     "image": lazy_hf_image(ds_nodecode, idx, "image"),
                 },
             )

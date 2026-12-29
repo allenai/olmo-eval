@@ -44,12 +44,19 @@ class CountBenchQaTask(StylePrefixMixin, ImageQATask):
         for idx in range(len(ds_nodecode)):
             ex = ds_nodecode[idx]
             yield Instance(
-                question=self.apply_family_prefix(str(ex["question"])),
+                # Baselines get the natural-language question with no style prefix; the
+                # scorer then reads the count from their sentence (``parse_qwen_count``).
+                question=(
+                    str(ex["question"])
+                    if self.baseline_family
+                    else self.apply_family_prefix(str(ex["question"]))
+                ),
                 gold_answer=str(ex["count"]),
                 metadata={
                     "count": ex["count"],
                     "example_id": ex["example_id"],
                     "image_url": ex["image_url"],
+                    **self.baseline_metadata(),
                     "image": lazy_hf_image(ds_nodecode, idx, "image"),
                 },
             )

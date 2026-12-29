@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.types import Instance, LMOutput
+from olmo_eval.evals.vision.scoring.answer_extraction import baseline_mc_text
 from olmo_eval.evals.vision.scoring.common import response_text
 from olmo_eval.evals.vision.scoring.multiple_choice import (
     parse_multi_choice_response_with_status,
@@ -80,10 +81,12 @@ class MultiImageMcScorer(Scorer):
 
     def score(self, instance: Instance, output: LMOutput) -> float:
         meta = instance.metadata
+        options = list(meta.get("options") or [])
         score, parsed_pred, valid = _score_multi_image_mc(
             meta["answer"],
-            response_text(output),
-            list(meta.get("options") or []),
+            # A baseline's sentence answer is reduced to its letter first (no-op otherwise).
+            baseline_mc_text(instance, response_text(output), options),
+            options,
             stable_id=str(meta.get("example_id", "")),
         )
         if output.metadata is None:

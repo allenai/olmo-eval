@@ -9,7 +9,7 @@
 # (default 8, one model replica per GPU), BATCH (requests decoded together per GPU, default 32),
 # THINKING (unset = the chat template's default: on for Qwen3.5 >= 9B and the 3.6/3.8 models,
 # off for the small ones; true|false to force), DTYPE (bfloat16), OLMO_CORE_SHA (default: the
-# head of OLMo-core #1007, cached and batched Qwen VL decoding on top of #1003/#1004),
+# head of OLMo-core #1003, which has every model),
 # IMAGE_TOKENS (Gemma 4 visual token budget, e.g. 1120 for OCR), REASONING_EFFORT (chat-template reasoning level, e.g. xhigh), MINRT (0: preemptible filler), WORKSPACE, CLUSTER, PRIORITY, BUDGET,
 # TIMEOUT, GROUP, TAG, DRY_RUN=1. This checkout must be pushed and clean: the job runs its HEAD.
 # Captions are judged afterwards with gpt-4o-2024-08-06 from the saved predictions (the stage-1
@@ -21,9 +21,12 @@ HERE=$(cd "$(dirname "$0")" && pwd); ROOT=$(cd "$HERE/../.." && pwd)
 TASKS=${TASKS:-"dense_caption pixmo_points_eval_mp sa_co_gold_point_4k_mp pixmo_count olmocr_bench cc_ocr_multi_scene_en"}
 GPUS=${GPUS:-8}; WORKSPACE=${WORKSPACE:-ai2/oe-olmo3p5-mt}; CLUSTER=${CLUSTER:-ai2/holmes}
 PRIORITY=${PRIORITY:-urgent}; TIMEOUT=${TIMEOUT:-48h}; GROUP=${GROUP:-qwen-vl-baselines}
-# MiniCPM-V needs OLMo-core's minicpm_v_vl (branch jasonr/minicpm-v-vl).
-# Mistral Small 4 needs OLMo-core's mistral_small4_vl (branch jasonr/mistral-small4-vl).
-case $MODEL in *Mistral-Small-4*) DEFAULT_SHA=ec44e652be874107d54f55c391c97d2d08571eb0 ;; *MiniCPM-V*) DEFAULT_SHA=09492ffea9c8e9468fdf3cd3a71c82af7d3889ed ;; *) DEFAULT_SHA=8048bd30c91c4565216d9ef07bef9302cb6bc943 ;; esac
+# The image-QA ("SFT") tasks take the same prompt families (plain question + the standard
+# short-answer / option-letter instruction, answer extraction before scoring); select them with
+# TASKS="chart_qa doc_qa info_qa text_vqa vqa2 ai2d countbench_qa real_world_qa mmmu muir_bench mmiu blink mmmu_pro"
+# The head of OLMo-core #1003 has every model (Qwen, Gemma 4, Nemotron, Muse, Inkling, MiniCPM-V,
+# Mistral Small 4).
+DEFAULT_SHA=f49897b25b31a8d7f7bf04d679bb095b7b31736b
 OLMO_CORE_SHA=${OLMO_CORE_SHA:-$DEFAULT_SHA}
 OLMO_EVAL_PY=${OLMO_EVAL_PY:-python}
 HF_HOME=${HF_HOME:-/weka/oe-training-default/jasonr/hf-home}

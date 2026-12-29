@@ -25,6 +25,7 @@ from dataclasses import dataclass
 
 from olmo_eval.common.scorers.base import Scorer
 from olmo_eval.common.types import Instance, LMOutput
+from olmo_eval.evals.vision.scoring.answer_extraction import baseline_mc_text
 
 # Direct-mode prompts, verbatim from mmmu-pro/prompts.yaml (CoT mode is not used).
 MMMU_PRO_STANDARD_DIRECT = "Answer with the option letter from the given choices directly."
@@ -164,9 +165,12 @@ class MmmuProScorer(Scorer):
 
     def score(self, instance: Instance, output: LMOutput) -> float:
         meta = instance.metadata
+        options = list(meta.get("options") or [])
         return mmmu_pro_score(
-            output.text or "",
-            list(meta.get("options") or []),
+            # A baseline's markdown/sentence answer ("**B**") is reduced to its letter first;
+            # anything else, and every default-family answer, goes to the official parser as is.
+            baseline_mc_text(instance, output.text or "", options),
+            options,
             meta["answer"],
             example_id=str(meta.get("example_id", "")),
         )

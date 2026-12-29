@@ -20,6 +20,7 @@ from olmo_eval.common.types import Instance, SamplingParams, Split
 from olmo_eval.evals.tasks.common import register, register_variant
 from olmo_eval.evals.vision.data.paths import torch_datasets_dir
 from olmo_eval.evals.vision.scoring.image_qa import AnlsScorer, EmScorer
+from olmo_eval.evals.vision.scoring.prompts import baseline_short_answer_prompt
 from olmo_eval.evals.vision.tasks.image_qa import ImageQATask, MeanScorerMetric
 
 _ANLS_METRIC = MeanScorerMetric(name="ansl", scorer=AnlsScorer())
@@ -32,6 +33,7 @@ class InfoQaTask(ImageQATask):
     metrics = (_ANLS_METRIC, _EM_METRIC)
     primary_metric = _ANLS_METRIC
     split = Split.VALIDATION
+    baseline_min_max_tokens = 64
 
     def _build_instances(self) -> Iterator[Instance]:
         src_dir = torch_datasets_dir() / "info_qa"
@@ -45,11 +47,16 @@ class InfoQaTask(ImageQATask):
             # The test split has no public answers; placeholder [""] like mm_olmo.
             answers = ex.get("answers") or [""]
             yield Instance(
-                question=f"info_qa: {ex['question']}",
+                question=(
+                    baseline_short_answer_prompt(ex["question"])
+                    if self.baseline_family
+                    else f"info_qa: {ex['question']}"
+                ),
                 gold_answer=answers[0] if answers[0] else None,
                 metadata={
                     "answers": answers,
                     "example_id": ex["questionId"],
+                    **self.baseline_metadata(),
                     "image_path": str(src_dir / "images" / ex["image_local_name"]),
                 },
             )

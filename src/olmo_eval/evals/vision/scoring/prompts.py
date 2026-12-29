@@ -224,7 +224,8 @@ def baseline_pointing_prompt(family: str, label: str) -> str:
     Gemma 4 documents no pointing prompt, only detection ("detect person and car, output only
     ```json", gemma.ai image capabilities page), answered as a JSON list of
     ``{"box_2d": [y_min, x_min, y_max, x_max], "label": ...}`` on a 0-1000 grid; each box is
-    scored by its center. Qwen, Nemotron, Inkling, MiniCPM-V and Mistral get :func:`qwen_pointing_prompt`.
+    scored by its center. Qwen, Nemotron, Inkling, MiniCPM-V and Mistral get
+    :func:`qwen_pointing_prompt`.
     """
     if family == GEMMA_PROMPT_FAMILY:
         return f"detect {label}, output only ```json"
@@ -238,3 +239,30 @@ def qwen_count_prompt(label: str) -> str:
 
 #: The dense-caption instruction for Qwen checkpoints.
 QWEN_CAPTION_PROMPT = "Describe this image in detail."
+
+
+# ---------------------------------------------------------------------------
+# Baseline families on the image-QA ("SFT") benchmarks
+# ---------------------------------------------------------------------------
+
+#: The short-answer instruction lmms-eval and VLMEvalKit append (DocVQA, InfoVQA, ChartQA,
+#: TextVQA, VQAv2, MMMU open questions), which is how vendors report these benchmarks.
+BASELINE_SHORT_ANSWER_INSTRUCTION = "Answer the question using a single word or phrase."
+#: The multiple-choice instruction of the same harnesses (AI2D, MMMU, MuirBench, ...).
+BASELINE_MC_INSTRUCTION = "Answer with the option's letter from the given choices directly."
+
+
+def is_baseline_family(family: str | None) -> bool:
+    """Whether ``family`` (a ``prompt_templates`` value) is a third-party baseline family."""
+    return family in BASELINE_PROMPT_FAMILIES
+
+
+def baseline_short_answer_prompt(question: str) -> str:
+    """``question`` with no style tag, followed by the standard short-answer instruction."""
+    return f"{question.strip()}\n{BASELINE_SHORT_ANSWER_INSTRUCTION}"
+
+
+def baseline_mc_prompt(question: str, options: list[str]) -> str:
+    """``question``, its options as ``A. ...`` lines, then the standard letter instruction."""
+    lines = [f"{chr(ord('A') + i)}. {option}" for i, option in enumerate(options)]
+    return "\n".join([question.strip(), *lines, BASELINE_MC_INSTRUCTION])

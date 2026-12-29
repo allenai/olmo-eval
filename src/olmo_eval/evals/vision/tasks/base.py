@@ -10,10 +10,12 @@ from __future__ import annotations
 
 from abc import abstractmethod
 from collections.abc import Iterator
+from dataclasses import replace
 from typing import Any
 
-from olmo_eval.common.types import Instance, LMRequest, RequestType
+from olmo_eval.common.types import Instance, LMRequest, RequestType, SamplingParams
 from olmo_eval.evals.tasks.common.base import Task
+from olmo_eval.evals.vision.scoring.prompts import ANSWER_FORMAT_KEY, is_baseline_family
 
 __all__ = ["VisionTask"]
 
@@ -23,6 +25,35 @@ class VisionTask(Task):
 
     #: Image decoding is needed to build instances, whichever provider runs them.
     dependencies = ["pillow"]
+
+    #: Smallest ``max_tokens`` a third-party baseline gets on this task (``None``: the task's
+    #: own). The image-QA budgets (12-32 tokens) fit Molmo's terse answers; a baseline that
+    #: answers "The answer is (C) ..." or spells out a long DocVQA answer needs more room.
+    baseline_min_max_tokens: int | None = None
+
+    @property
+    def baseline_family(self) -> str | None:
+        """The run's ``prompt_templates`` when it names a third-party baseline family."""
+        family = self.config.prompt_templates
+        return family if is_baseline_family(family) else None
+
+    def baseline_metadata(self) -> dict[str, str]:
+        """Instance metadata telling the scorers to extract a baseline's answer first."""
+        family = self.baseline_family
+        return {ANSWER_FORMAT_KEY: family} if family else {}
+
+    def get_sampling_params(self, instance: Instance) -> SamplingParams | None:
+        params = super().get_sampling_params(instance)
+        floor = self.baseline_min_max_tokens
+        if (
+            params is not None
+            and floor is not None
+            and self.baseline_family is not None
+            and params.max_tokens is not None
+            and params.max_tokens < floor
+        ):
+            return replace(params, max_tokens=floor)
+        return params
 
     @property
     def instances(self) -> Iterator[Instance]:

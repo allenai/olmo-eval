@@ -21,6 +21,7 @@ from olmo_eval.evals.vision.data.images import lazy_hf_image_list
 from olmo_eval.evals.vision.data.paths import torch_datasets_dir
 from olmo_eval.evals.vision.scoring.multi_image import MultiImageMcScorer
 from olmo_eval.evals.vision.scoring.prompt_templates import format_mc_question
+from olmo_eval.evals.vision.scoring.prompts import baseline_mc_prompt
 from olmo_eval.evals.vision.tasks.multi_image import (
     MultiImageQATask,
     multi_image_mc_metrics,
@@ -53,6 +54,7 @@ class MuirBenchTask(MultiImageQATask):
     metrics = _METRICS
     primary_metric = _METRICS[0]  # all
     split = Split.TEST
+    baseline_min_max_tokens = 64
 
     TASKS: ClassVar[tuple[str, ...]] = MUIR_BENCH_TASKS
 
@@ -74,6 +76,8 @@ class MuirBenchTask(MultiImageQATask):
             if not (0 <= answer_idx < len(options)):
                 raise ValueError(f"Invalid answer idx in example: {ex['idx']}")
             prompt, _ = format_mc_question(question, options)
+            if self.baseline_family:
+                prompt = baseline_mc_prompt(question, options)
             yield Instance(
                 question=prompt,
                 gold_answer=ex["answer"],
@@ -81,6 +85,7 @@ class MuirBenchTask(MultiImageQATask):
                     "answer": ex["answer"],
                     "answer_idx": answer_idx,
                     "options": options,
+                    **self.baseline_metadata(),
                     "example_id": ex["idx"],
                     "task": task,
                     "image_relation": ex["image_relation"],

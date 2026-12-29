@@ -130,12 +130,14 @@ class MmmuProTask(ImageQATask):
             ds = datasets.load_dataset("MMMU/MMMU_Pro", cfg, split=self.config.split.value)
             if key == "vision":
                 ds_nd = ds.cast_column("image", datasets.Image(decode=False))
-                per_setting.append(list(self._vision_instances(ds_nd)))
+                per_setting.append(list(self._vision_instances(ds_nd, self.baseline_metadata())))
             else:
                 ds_nd = ds
                 for col in (f"image_{i}" for i in range(1, 8)):
                     ds_nd = ds_nd.cast_column(col, datasets.Image(decode=False))
-                per_setting.append(list(self._standard_instances(ds_nd, key)))
+                per_setting.append(
+                    list(self._standard_instances(ds_nd, key, self.baseline_metadata()))
+                )
 
         # Round-robin interleave so a small ``limit`` samples all three settings.
         for group in itertools.zip_longest(*per_setting):
@@ -144,13 +146,24 @@ class MmmuProTask(ImageQATask):
                     yield inst
 
     @staticmethod
-    def _standard_instances(ds_nd, setting: str) -> Iterator[Instance]:
+    def _standard_instances(
+        ds_nd, setting: str, baseline: dict[str, str] | None = None
+    ) -> Iterator[Instance]:
+        """The standard-setting instances.
+
+        The official prompt carries no Molmo formatting, so baselines get the same question,
+        options and instruction. Only the image references differ: a baseline's provider puts
+        every image ahead of the text, so the ``<image i>`` references stay numbered and the
+        images attach once each in that numbering, rather than as bare ``<image>`` tokens in
+        order of appearance (which also reads as an image placeholder to some processors).
+        """
         for idx in range(len(ds_nd)):
             ex = ds_nd[idx]
             options = ast.literal_eval(str(ex["options"]))
-            text, image_order = replace_images_tokens(
-                construct_standard_prompt(str(ex["question"]), options)
-            )
+            prompt = construct_standard_prompt(str(ex["question"]), options)
+            text, image_order = replace_images_tokens(prompt)
+            if baseline:
+                text, image_order = prompt, sorted(set(image_order))
             images = [
                 lazy_hf_image(ds_nd, idx, f"image_{i}")
                 for i in image_order
@@ -165,12 +178,13 @@ class MmmuProTask(ImageQATask):
                     "options": options,
                     "example_id": ex["id"],
                     "subject": ex["subject"],
+                    **(baseline or {}),
                     "images": images,
                 },
             )
 
     @staticmethod
-    def _vision_instances(ds_nd) -> Iterator[Instance]:
+    def _vision_instances(ds_nd, baseline: dict[str, str] | None = None) -> Iterator[Instance]:
         for idx in range(len(ds_nd)):
             ex = ds_nd[idx]
             options = ast.literal_eval(str(ex["options"]))
@@ -183,6 +197,7 @@ class MmmuProTask(ImageQATask):
                     "options": options,
                     "example_id": ex["id"],
                     "subject": ex["subject"],
+                    **(baseline or {}),
                     "image": lazy_hf_image(ds_nd, idx, "image"),
                 },
             )

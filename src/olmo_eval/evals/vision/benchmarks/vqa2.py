@@ -20,6 +20,7 @@ from olmo_eval.common.types import Instance, SamplingParams, Split
 from olmo_eval.evals.tasks.common import register
 from olmo_eval.evals.vision.data.paths import molmo_data_dir, rebase_data_path, torch_datasets_dir
 from olmo_eval.evals.vision.scoring.image_qa import VqaScoreScorer
+from olmo_eval.evals.vision.scoring.prompts import baseline_short_answer_prompt
 from olmo_eval.evals.vision.tasks.image_qa import ImageQATask, MeanScorerMetric
 
 _METRIC = MeanScorerMetric(name="vqa_score", scorer=VqaScoreScorer())
@@ -53,6 +54,7 @@ class Vqa2Task(ImageQATask):
     metrics = (_METRIC,)
     primary_metric = _METRIC
     split = Split.VALIDATION
+    baseline_min_max_tokens = 64
 
     def _build_instances(self) -> Iterator[Instance]:
         src = torch_datasets_dir() / "vqa2" / "molmo_val.json"
@@ -84,12 +86,17 @@ class Vqa2Task(ImageQATask):
         for ex in flattened:
             answers = ex["answers"]
             yield Instance(
-                question=f"vqa2: {ex['question']}",
+                question=(
+                    baseline_short_answer_prompt(ex["question"])
+                    if self.baseline_family
+                    else f"vqa2: {ex['question']}"
+                ),
                 gold_answer=answers[0] if answers else None,
                 metadata={
                     "answers": answers,
                     "image_id": ex["image_id"],
                     "example_id": ex["question_id"],
+                    **self.baseline_metadata(),
                     "image_path": _resolve_coco_image(ex["image"]),
                 },
             )

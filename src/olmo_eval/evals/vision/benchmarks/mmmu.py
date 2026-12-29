@@ -23,6 +23,10 @@ from olmo_eval.evals.tasks.common import register
 from olmo_eval.evals.vision.data.images import lazy_hf_image
 from olmo_eval.evals.vision.scoring.image_qa import MmmuScorer
 from olmo_eval.evals.vision.scoring.prompt_templates import format_mc_question
+from olmo_eval.evals.vision.scoring.prompts import (
+    baseline_mc_prompt,
+    baseline_short_answer_prompt,
+)
 from olmo_eval.evals.vision.tasks.image_qa import (
     AnswerValidityMetric,
     EmptyOutputRateMetric,
@@ -47,6 +51,7 @@ class MmmuTask(ImageQATask):
     metrics = _METRICS
     primary_metric = _METRIC
     split = Split.VALIDATION
+    baseline_min_max_tokens = 64
 
     SUBJECTS: ClassVar[list[str]] = [
         "Accounting",
@@ -112,10 +117,17 @@ class MmmuTask(ImageQATask):
                     metadata["image"] = lazy_hf_image(ds_nodecode, idx, "image_1")
                 question, option_names = format_mc_question(ex["question"], options)
                 metadata["option_names"] = option_names
+                if self.baseline_family:
+                    question = baseline_mc_prompt(ex["question"], options)
             else:
                 if ex["image_1"] is not None:
                     metadata["image"] = lazy_hf_image(ds_nodecode, idx, "image_1")
-                question = f"vqa2: {ex['question']}"
+                question = (
+                    baseline_short_answer_prompt(ex["question"])
+                    if self.baseline_family
+                    else f"vqa2: {ex['question']}"
+                )
+            metadata.update(self.baseline_metadata())
             yield Instance(
                 question=question,
                 gold_answer=ex["answer"],
