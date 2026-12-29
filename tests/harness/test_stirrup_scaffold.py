@@ -336,6 +336,23 @@ class TestRun:
         assert result.metadata["summaries"] == 1
         assert manager.executor.commands == ["ls"]
 
+    def test_usage_includes_summary_retries_without_counting_them_as_steps(self) -> None:
+        provider = ScriptedProvider(
+            [
+                reply(call("code_exec", {"cmd": "ls"}), tokens=80),
+                LMOutput(text="", metadata={"prompt_tokens": 85, "completion_tokens": 2}),
+                LMOutput(text="Listed.", metadata={"prompt_tokens": 90, "completion_tokens": 5}),
+                reply(finish([]), tokens=20),
+            ],
+            max_length=100,
+        )
+        result, _ = run(provider)
+
+        assert result.metadata["steps"] == 2
+        assert result.metadata["summaries"] == 1
+        assert result.metadata["usage"] == {"prompt_tokens": 275, "completion_tokens": 7}
+        assert result.trajectory.metadata["usage"] == result.metadata["usage"]
+
     def test_a_summary_that_does_not_fit_ends_the_run_out_of_context(self) -> None:
         overflow = LMOutput(
             text="", metadata={REQUEST_ERROR_KEY: "too long", CONTEXT_OVERFLOW_KEY: True}
@@ -484,7 +501,7 @@ class TestRun:
         provider = ScriptedProvider(
             [
                 reply(call("code_exec", {"cmd": "ls"}), tokens=80),
-                LMOutput(text=""),
+                reply(tokens=85),
                 LMOutput(text=""),
                 LMOutput(text=""),
             ],
@@ -494,6 +511,7 @@ class TestRun:
 
         assert result.metadata["completion_reason"] == "summary_failed"
         assert result.error is None
+        assert result.metadata["usage"] == {"prompt_tokens": 165, "completion_tokens": 0}
 
     def test_dropped_turns_are_bounded(self) -> None:
         overflow = LMOutput(

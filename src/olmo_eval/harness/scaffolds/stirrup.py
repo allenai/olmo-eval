@@ -540,7 +540,7 @@ class StirrupScaffold(Scaffold):
                     )
                     try:
                         summary, dropped = await self._summarize(
-                            provider, conversation, tool_schemas, params
+                            provider, conversation, tool_schemas, params, usage
                         )
                     except SummaryOverflowError:
                         completion_reason = "context_overflow"
@@ -741,6 +741,7 @@ class StirrupScaffold(Scaffold):
         conversation: _Conversation,
         tools: tuple[ToolSchema, ...],
         params: SamplingParams,
+        usage: dict[str, int],
     ) -> tuple[str, int]:
         """Ask the model for a summary of its progress, escalating if it calls a tool.
 
@@ -779,6 +780,8 @@ class StirrupScaffold(Scaffold):
             failure = request_error(replies)
             if failure is not None or not replies:
                 raise SummaryError(failure or "The provider returned no summary.")
+            # Empty and truncated replies consume tokens even when we retry.
+            self._accumulate_usage(replies[0], usage)
             if (replies[0].metadata or {}).get("finish_reason") == "length":
                 # The server left the summary too little room to finish, which is the
                 # overflow Stirrup's fixed reply budget would have raised.
