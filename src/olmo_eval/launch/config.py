@@ -143,7 +143,7 @@ class EvalConfig:
     resume_volume: str | None = BEAKER_DEFAULT_RESUME_VOLUME
     resume_retention_days: int = BEAKER_DEFAULT_RESUME_RETENTION_DAYS
 
-    gpus: int = 1
+    gpus: int | None = None
 
     workspace: str | None = None
     budget: str | None = None
