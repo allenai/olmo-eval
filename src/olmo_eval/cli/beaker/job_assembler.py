@@ -27,6 +27,8 @@ if TYPE_CHECKING:
 
 OLMO_CORE_PACKAGE_WITH_EXTRAS = "ai2-olmo-core[torchao,transformers]"
 _VERSION_SELECTOR_RE = re.compile(r"^(?:\d|==|!=|~=|>=|<=|>|<)")
+_EXTERNAL_EVAL_DEFAULT_PROVIDER = "vllm_server"
+_EXTERNAL_EVAL_CLI_PROVIDERS = frozenset({"vllm", "vllm_server", "litellm"})
 
 
 def default_beaker_image(provider_kind: str | None, sandbox: bool) -> str:
@@ -269,6 +271,105 @@ def collect_install_extras(
     return extras
 
 
+def _resolve_external_eval_provider(
+    model: str,
+    *,
+    provider_kind: str | None,
+    base_url: str | None,
+    provider_kwargs: dict[str, Any] | None,
+) -> tuple[str | None, str, str | None]:
+    """Resolve the CLI ``--provider`` flag and final provider config for ``run-external``.
+
+    Mirrors ``run_external``'s override order (model preset -> CLI flags -> ``-K`` kwargs
+    via ``ProviderConfig.with_overrides``, where ``None`` is ignored and ``""`` clears a
+    preset ``base_url``) so install-time extras and vLLM venv isolation match runtime.
+
+    Returns:
+        Tuple of ``(emitted_provider_flag, final_provider_kind, final_base_url)``.
+    """
+    from olmo_eval.common.configs import get_provider_config
+    from olmo_eval.inference.providers.config import ProviderConfig
+
+    preset_config: ProviderConfig | None
+    try:
+        preset_config = get_provider_config(model)
+    except Exception:
+        preset_config = None
+
+    parsed_provider_kwargs = dict(provider_kwargs) if provider_kwargs else {}
+    force_download_override = bool(parsed_provider_kwargs.pop("force_download", False))
+
+    raw_kwarg_kind = parsed_provider_kwargs.get("kind")
+    kwarg_kind = str(raw_kwarg_kind) if raw_kwarg_kind is not None else None
+
+    emitted_provider: str | None
+    if kwarg_kind is not None and kwarg_kind in _EXTERNAL_EVAL_CLI_PROVIDERS:
+        emitted_provider = (
+            kwarg_kind if provider_kind or kwarg_kind != _EXTERNAL_EVAL_DEFAULT_PROVIDER else None
+        )
+    elif provider_kind:
+        emitted_provider = str(provider_kind)
+    else:
+        preset_kind = (
+            str(preset_config.kind) if preset_config is not None and preset_config.kind else None
+        )
+        # Auto-infer only LiteLLM from model presets; other preset kinds (vllm, hf, mock,
+        # etc.) keep run-external's default vllm_server path so remote base_url and Click
+        # choices remain valid.
+        emitted_provider = "litellm" if preset_kind == "litellm" else None
+
+    if emitted_provider is not None and emitted_provider not in _EXTERNAL_EVAL_CLI_PROVIDERS:
+        valid = ", ".join(sorted(_EXTERNAL_EVAL_CLI_PROVIDERS))
+        raise ValueError(
+            f"Unsupported provider_kind {emitted_provider!r} for external evaluations; "
+            f"expected one of: {valid} (or override with -K kind=vllm_server / -K kind=litellm)."
+        )
+
+    cli_provider = emitted_provider or _EXTERNAL_EVAL_DEFAULT_PROVIDER
+    base_config = (
+        preset_config
+        if preset_config is not None
+        else ProviderConfig(kind=cli_provider, model=model)
+    )
+
+    provider_overrides: dict[str, Any] = {
+        "kind": cli_provider,
+        "base_url": base_url or None,
+        **parsed_provider_kwargs,
+    }
+    if force_download_override:
+        provider_overrides["force_download"] = True
+
+    resolved_config = base_config.with_overrides(**provider_overrides)
+    final_provider_kind = str(resolved_config.kind) if resolved_config.kind else ""
+    final_base_url = resolved_config.base_url
+
+    if final_base_url == "auto":
+        raise ValueError(
+            "Invalid base_url='auto' for external evaluations: "
+            "ProviderConfig.create_provider() omits 'auto' defaults instead of connecting "
+            "to a remote endpoint; pass an explicit URL, or omit/clear base_url for a local server."
+        )
+
+    if final_provider_kind == "vllm" and final_base_url:
+        if "kind" not in parsed_provider_kwargs:
+            # External evaluations always talk to vLLM over HTTP; locally ExternalEvalRunner
+            # promotes kind='vllm' to vllm_server in _start_server(). When a remote base_url
+            # is supplied without an explicit -K kind override (including beaker launch,
+            # which forwards preset provider_config.kind='vllm'), route through vllm_server
+            # so run-external connects remotely instead of loading vllm.LLM locally.
+            emitted_provider = _EXTERNAL_EVAL_DEFAULT_PROVIDER
+            final_provider_kind = _EXTERNAL_EVAL_DEFAULT_PROVIDER
+        else:
+            raise ValueError(
+                f"External eval provider 'vllm' cannot be combined with remote "
+                f"base_url={final_base_url!r}; use provider_kind='vllm_server' "
+                "(or -K kind=vllm_server) to connect to a remote vLLM server."
+            )
+
+    return emitted_provider, final_provider_kind, final_base_url
+
+
 def assemble_external_eval_job(
     name: str,
     model: str,
@@ -289,8 +390,8 @@ def assemble_external_eval_job(
     env_secrets: list[tuple[str, str]] | None = None,
     inject_aws_credentials: bool = False,
     inject_gcs_credentials: bool = False,
-    eval_args: dict[str, str] | None = None,
-    provider_kwargs: dict[str, str] | None = None,
+    eval_args: dict[str, Any] | None = None,
+    provider_kwargs: dict[str, Any] | None = None,
     uv_cache_dir: str | None = None,
     beaker_username: str | None = None,
     preemptible: bool | None = True,
@@ -345,6 +446,13 @@ def assemble_external_eval_job(
         budget=budget,
     )
 
+    emitted_provider, final_provider_kind, final_base_url = _resolve_external_eval_provider(
+        model,
+        provider_kind=provider_kind,
+        base_url=base_url,
+        provider_kwargs=provider_kwargs,
+    )
+
     # Build command
     command: list[str] = ["olmo-eval", "run-external"]
     command.extend(["-m", model])
@@ -352,9 +460,8 @@ def assemble_external_eval_job(
         command.extend(["-e", eval_name])
     command.extend(["-O", BEAKER_RESULT_DIR])
 
-    # Pass provider kind and base_url if specified
-    if provider_kind:
-        command.extend(["--provider", provider_kind])
+    if emitted_provider:
+        command.extend(["--provider", emitted_provider])
     if base_url:
         command.extend(["--base-url", base_url])
 
@@ -443,14 +550,24 @@ def assemble_external_eval_job(
             if eval_instance.scaffold and eval_instance.scaffold not in scaffold_names:
                 scaffold_names.append(eval_instance.scaffold)
 
-    # External evals always run vLLM as a server subprocess, so use isolated venv
-    # to avoid dependency conflicts with other packages (e.g., openhands)
-    vllm_isolated_venv = True
+    # ExternalEvalRunner launches a local vLLM server subprocess for vllm / vllm_server
+    # when no effective base_url is set; isolate vLLM in its own venv only in that case so
+    # other providers (e.g. litellm) install their own extras instead of vLLM + clients.
+    uses_local_vllm_server = final_provider_kind in ("vllm", "vllm_server") and not final_base_url
+    vllm_isolated_venv = uses_local_vllm_server
+    if uses_local_vllm_server:
+        provider_extras = get_provider_extras(model, default_kind="vllm_server")
+    elif final_provider_kind == "vllm_server" and final_base_url:
+        provider_extras = ["clients"]
+    elif final_provider_kind:
+        provider_extras = get_provider_extras(model, default_kind=final_provider_kind)
+    else:
+        provider_extras = []
 
     # Collect extras from all scaffolds
     extras: list[str] = collect_install_extras(
         sandbox=True,
-        provider_extras=get_provider_extras(model, default_kind="vllm_server"),
+        provider_extras=provider_extras,
     )
     for scaffold_name in scaffold_names:
         for extra in collect_install_extras(scaffold_name=scaffold_name):
