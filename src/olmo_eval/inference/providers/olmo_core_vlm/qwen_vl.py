@@ -57,8 +57,13 @@ Mistral Small 4 (``model_type`` ``mistral3`` with a ``mistral4`` text model,
 at load, ~238 GB: one B300 per replica; needs ``transformers >= 5.3`` for its processor,
 parity-tested on 5.27.1). Its template's only reasoning levels are ``reasoning_effort``
 ``none`` (default) / ``high``; ``thinking=True`` / ``False`` map to ``high`` / ``none``. With
-``high`` it reasons in ``[THINK] ... [/THINK]`` (special tokens, stripped from the answer). It
-stops on ``</s>``.
+``high`` it reasons in ``[THINK] ... [/THINK]`` (special tokens, stripped from the answer) when it
+chooses to: nothing is prefilled, and a short question is often answered with no ``[THINK]`` at
+all. It stops on ``</s>``.
+
+Every output's metadata has ``finished_thinking`` and ``completion_tokens`` (all generated tokens,
+reasoning included). ``finished_thinking`` is ``False`` only when a reasoning block was open
+(prefilled by the template or opened by the model) and the budget ran out before it closed.
 """
 
 from __future__ import annotations
@@ -120,7 +125,12 @@ NATIVE_VL_MODEL_TYPES = (
     + MISTRAL_SMALL4_MODEL_TYPES
 )
 
+THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
+#: Gemma 4 opens its thought channel with this token (followed by ``thought``).
+GEMMA_THOUGHT_OPEN = "<|channel>"
+#: Mistral opens its reasoning block with this special token (never prefilled).
+MISTRAL_THINK_OPEN = "[THINK]"
 #: Gemma 4 closes its thought channel with this token, and ends a turn with ``<turn|>``.
 GEMMA_THOUGHT_CLOSE = "<channel|>"
 GEMMA_STOP_TOKENS = ("<turn|>", "<|tool_response>")
@@ -261,6 +271,11 @@ class QwenVLProvider(InferenceProvider):
     inkling2 = False
     minicpm = False
     mistral = False
+    #: Reasoning delimiters as token ids (``None``: not single tokens) and whether the generation
+    #: prompt already opens the reasoning block.
+    think_open_id: int | None = None
+    think_close_id: int | None = None
+    think_prefilled = False
 
     def __init__(
         self,
@@ -375,14 +390,15 @@ class QwenVLProvider(InferenceProvider):
                 "QwenVLProvider image_tokens is only supported for Gemma 4 and Muse Glimmer"
             )
         self.tokenizer = self.processor.tokenizer
-        self.think_close_id = _single_token_id(
-            self.tokenizer,
-            GEMMA_THOUGHT_CLOSE
+        think_open, think_close = (
+            (GEMMA_THOUGHT_OPEN, GEMMA_THOUGHT_CLOSE)
             if self.gemma4
-            else MISTRAL_THINK_CLOSE
+            else (MISTRAL_THINK_OPEN, MISTRAL_THINK_CLOSE)
             if self.mistral
-            else THINK_CLOSE,
+            else (THINK_OPEN, THINK_CLOSE)
         )
+        self.think_open_id = _single_token_id(self.tokenizer, think_open)
+        self.think_close_id = _single_token_id(self.tokenizer, think_close)
         self.thinking = thinking
         self.reasoning_effort = reasoning_effort
         if reasoning_effort is not None:
@@ -463,6 +479,7 @@ class QwenVLProvider(InferenceProvider):
         )
         tail = text.rsplit("<|im_start|>assistant", 1)[-1]
         # Thinking off pre-fills an empty think block; thinking on opens one (or nothing).
+        self.think_prefilled = THINK_OPEN in tail and THINK_CLOSE not in tail
         return THINK_CLOSE not in tail
 
     def _chat(self, request: LMRequest, images: list[Any], inline: bool) -> list[dict[str, Any]]:
@@ -514,12 +531,36 @@ class QwenVLProvider(InferenceProvider):
         )
         if is_debug_requests():
             logger.info("Prompt:\n%s", text)
+        if self.nemotron:
+            return self._encode_nemotron(text, images)
         extra: dict[str, Any] = {}
         if self.minicpm and images:
             extra["max_slice_nums"] = self.max_slices
         return self.processor(text=[text], images=images or None, return_tensors="pt", **extra).to(
             self.device
         )
+
+    def _encode_nemotron(self, text: str, images: list[Any]) -> dict[str, Any]:
+        """Nemotron Omni's prompt ids and images, without stacking the images.
+
+        Its processor resizes each image to its own resolution and returns ``pixel_values`` as one
+        ``(N, 3, H, W)`` tensor only when every image has the same size, else as a list of
+        ``(3, H, W)`` tensors, which ``return_tensors="pt"`` then fails to stack (any request with
+        two images of different sizes). Both forms are what ``NemotronOmniVL`` takes, so the
+        processor is called without tensor conversion and only the ids are made a tensor.
+        """
+        import torch
+
+        features = self.processor(text=[text], images=images or None)
+        prompt: dict[str, Any] = {
+            "input_ids": torch.as_tensor(features["input_ids"], dtype=torch.long).to(self.device)
+        }
+        pixel_values = features.get("pixel_values") if images else None
+        if isinstance(pixel_values, torch.Tensor):
+            prompt["pixel_values"] = pixel_values.to(self.device)
+        elif pixel_values is not None:
+            prompt["pixel_values"] = [torch.as_tensor(t).to(self.device) for t in pixel_values]
+        return prompt
 
     # --------------------------------------------------------------- generation
 
@@ -530,73 +571,87 @@ class QwenVLProvider(InferenceProvider):
         wanted = params.max_tokens + (self.thinking_tokens if self.thinking_on else 0)
         return min(wanted, room)
 
+    @staticmethod
+    def _metadata(generated: list[int], finished_thinking: bool) -> dict[str, Any]:
+        return {
+            "num_tokens": len(generated),
+            "num_tokens_all": len(generated),
+            # Reasoning included; written to the predictions file with ``finished_thinking``.
+            "completion_tokens": len(generated),
+            "finished_thinking": finished_thinking,
+        }
+
+    @staticmethod
+    def _apply_stops(text: str, params: SamplingParams) -> str:
+        for stop in params.stop_sequences or ():
+            if stop and stop in text:
+                text = text.split(stop)[0]
+        return text.strip()
+
     def _finalize_inkling2(self, generated: list[int], params: SamplingParams) -> LMOutput:
         """Keep only the ``<|content_text|>`` segments; drop thinking and role tokens."""
         raw = self.tokenizer.decode(generated, skip_special_tokens=False)
         parts = [
             seg.split(INKLING2_SEGMENT_CLOSE, 1)[0] for seg in raw.split(INKLING2_TEXT_OPEN)[1:]
         ]
-        text = "".join(parts)
-        for stop in params.stop_sequences or ():
-            if stop and stop in text:
-                text = text.split(stop)[0]
         return LMOutput(
-            text=text.strip(),
+            text=self._apply_stops("".join(parts), params),
             logprobs=None,
-            metadata={
-                "num_tokens": len(generated),
-                "num_tokens_all": len(generated),
-                "finished_thinking": bool(parts),
-            },
+            metadata=self._metadata(generated, bool(parts)),
         )
+
+    def _thinking_started(self, generated: list[int]) -> bool:
+        """Whether a reasoning block is open: prefilled by the template or opened by the model.
+
+        Gemma 4 and Mistral open the block themselves and may answer without one. When the open
+        delimiter is not a single token, a thinking-on model is assumed to have reasoned.
+        """
+        if self.think_prefilled:
+            return True
+        if self.think_open_id is None:
+            return True
+        return self.think_open_id in generated
 
     def _finalize(self, generated: list[int], params: SamplingParams) -> LMOutput:
         if getattr(self, "muse", False):
             text, finished = muse_answer(
                 self.tokenizer.decode(generated, skip_special_tokens=False)
             )
-            for stop in params.stop_sequences or ():
-                if stop and stop in text:
-                    text = text.split(stop)[0]
             return LMOutput(
-                text=text.strip(),
+                text=self._apply_stops(text, params),
                 logprobs=None,
-                metadata={
-                    "num_tokens": len(generated),
-                    "num_tokens_all": len(generated),
-                    "finished_thinking": finished,
-                },
+                metadata=self._metadata(generated, finished),
             )
         if self.inkling2:
             return self._finalize_inkling2(generated, params)
-        close = getattr(self, "think_close_id", None)
+        close = self.think_close_id
         thought = self.thinking_on or self.gemma4
+        finished = True
         if thought and close is not None and close in generated:
             # ``</think>`` (Qwen4) and ``<channel|>`` (Gemma 4) are special tokens, so split on
             # ids before decoding. Gemma may emit an empty thought block even with thinking off.
             last = len(generated) - 1 - generated[::-1].index(close)
-            raw = THINK_CLOSE
-            text = self.tokenizer.decode(generated[last + 1 :], skip_special_tokens=True).strip()
+            text = self.tokenizer.decode(generated[last + 1 :], skip_special_tokens=True)
         else:
             raw = self.tokenizer.decode(generated, skip_special_tokens=True)
-            if self.mistral and self.thinking_on:
-                # ``[/THINK]`` never came: the budget ran out while reasoning.
-                text = ""
+            if not self.thinking_on:
+                text = raw
+            elif THINK_CLOSE in raw:
+                text = strip_thinking(raw)
+            elif self._thinking_started(generated):
+                # The budget ran out while reasoning. Mistral's reasoning is dropped here; the
+                # other families keep the text they always returned (the baseline image-QA
+                # tasks blank it from ``finished_thinking``; see ``VisionTask``).
+                finished = False
+                text = "" if self.mistral else raw
             else:
-                text = strip_thinking(raw) if self.thinking_on else raw.strip()
-        for stop in params.stop_sequences or ():
-            if stop and stop in text:
-                text = text.split(stop)[0]
+                # Thinking was allowed but the model answered directly (Mistral on a short
+                # question emits no ``[THINK]``): the whole generation is the answer.
+                text = raw
         return LMOutput(
-            text=text.strip(),
+            text=self._apply_stops(text, params),
             logprobs=None,
-            metadata={
-                "num_tokens": len(generated),
-                "num_tokens_all": len(generated),
-                "finished_thinking": (not self.thinking_on)
-                or THINK_CLOSE in raw
-                or MISTRAL_THINK_CLOSE in raw,
-            },
+            metadata=self._metadata(generated, finished),
         )
 
     def _generate_chunk(self, requests: list[LMRequest], params: SamplingParams) -> list[LMOutput]:
@@ -608,7 +663,14 @@ class QwenVLProvider(InferenceProvider):
         budgets: list[int] = []
         rows: list[int] = []
         for index, request in enumerate(requests):
-            inputs = self._encode(request)
+            try:
+                inputs = self._encode(request)
+            except Exception as error:
+                # One request the processor rejects must not fail the rest of the batch.
+                logger.exception("QwenVLProvider could not encode a request")
+                message = f"{type(error).__name__}: {error}"
+                outputs[index] = LMOutput(text="", metadata={REQUEST_ERROR_KEY: message})
+                continue
             input_ids = inputs["input_ids"]
             prompt_len = int(input_ids.shape[1])
             if prompt_len >= self.max_length:
@@ -619,7 +681,10 @@ class QwenVLProvider(InferenceProvider):
                 outputs[index] = LMOutput(text="", metadata={REQUEST_ERROR_KEY: message})
                 continue
             pixel_values = inputs.get("pixel_values")
-            if pixel_values is not None:
+            if isinstance(pixel_values, (list, tuple)):
+                # Nemotron Omni: images of different sizes stay a list.
+                pixel_values = [t.to(dtype) for t in pixel_values]
+            elif pixel_values is not None:
                 pixel_values = pixel_values.to(dtype)
             if self.gemma4 or self.nemotron or self.muse or self.inkling2 or self.mistral:
                 prompt = dict(inputs)

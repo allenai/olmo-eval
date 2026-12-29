@@ -74,6 +74,10 @@ def test_molmo_parser_ignores_qwen_json():
         ("1. The cow on the left.\n2. Another cow.\n\nThere are 8 cows.\n\n\\boxed{8}", 8),
         ("1. Man in a cap.\n2. Woman.\n3. Child.\n\nCounting these, there are 9 people.\n\n\n9", 9),
         ("There are 7 jets.\n1. Top\n2. Middle\n3.", 7),
+        # A total after a colon, and a closing sentence after an enumerated list.
+        ("A 2 × 4 grid:\n\n1. Card 017\n2. Card 018\n\n**Total: 8 figurines.**", 8),
+        ("1. The top row has 4.\n2. The bottom row has 4.\n\n\nThere are 8 figurines.", 8),
+        ("1. Left\n2. Right\n\nThere are a total of twelve chairs in the image.", 12),
     ],
 )
 def test_qwen_count_reads_the_stated_count(answer: str, count: int):

@@ -16,6 +16,7 @@ from olmo_eval.evals.vision.scoring.answer_extraction import (
     baseline_mc_text,
     baseline_short_text,
     is_baseline_instance,
+    normalize_numeric_answer,
 )
 from olmo_eval.evals.vision.scoring.common import response_text
 from olmo_eval.evals.vision.scoring.math_vista_offline import (
@@ -52,8 +53,29 @@ def _answers(instance: Instance) -> list[str]:
 
 
 def _short_prediction(instance: Instance, output: LMOutput) -> str:
-    """The cleaned short-answer prediction; a baseline's sentence is reduced to its answer first."""
-    return clean_prediction(baseline_short_text(instance, response_text(output)))
+    """The cleaned short-answer prediction; a baseline's sentence is reduced to its answer first.
+
+    Against all-numeric references a baseline's "186,600 GBP" / "40.3%" is further reduced to
+    the bare number (:func:`normalize_numeric_answer`); default-family answers are not touched.
+    """
+    pred = clean_prediction(baseline_short_text(instance, response_text(output)))
+    if is_baseline_instance(instance):
+        pred = normalize_numeric_answer(pred, _answers(instance))
+    return pred
+
+
+def _relaxed_predictions(instance: Instance, output: LMOutput) -> list[str]:
+    """The prediction(s) ChartQA relaxed correctness is taken over.
+
+    The metric reads "40.3%" as 0.403, which is right against a reference of "0.403" and wrong
+    against "40.3", though a chart's value axis is often in percent and the references carry
+    no unit. A baseline's percentage is therefore also tried without its sign; default-family
+    answers are scored as they are.
+    """
+    pred = _short_prediction(instance, output)
+    if is_baseline_instance(instance) and re.fullmatch(r"-?\d+(?:\.\d+)?%", pred):
+        return [pred, pred[:-1]]
+    return [pred]
 
 
 _RWQA_OPTION_RE = re.compile(r"^([A-D])[.:]\s*(.+)$", re.MULTILINE)
@@ -103,11 +125,11 @@ class RelaxedCorrectnessScorer(Scorer):
     name: str = "relaxed_correctness"
 
     def score(self, instance: Instance, output: LMOutput) -> float:
-        pred = _short_prediction(instance, output)
+        preds = _relaxed_predictions(instance, output)
         answers = _answers(instance)
         if not answers:
             return 0.0
-        return float(max(relaxed_correctness(ans, pred) for ans in answers))
+        return float(max(relaxed_correctness(a, p) for a in answers for p in preds))
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,11 +139,11 @@ class ScifiRelaxedScorer(Scorer):
     name: str = "scifi_relaxed_correctness"
 
     def score(self, instance: Instance, output: LMOutput) -> float:
-        pred = _short_prediction(instance, output)
+        preds = _relaxed_predictions(instance, output)
         answers = _answers(instance)
         if not answers:
             return 0.0
-        return float(max(scifi_relaxed_correctness(ans, pred) for ans in answers))
+        return float(max(scifi_relaxed_correctness(a, p) for a in answers for p in preds))
 
 
 def _set_answer_validity(output: LMOutput, valid: bool) -> None:

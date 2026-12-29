@@ -234,15 +234,20 @@ _BOXED_COUNT_REGEX = re.compile(r"\\boxed\{\s*(\d+)\s*\}")
 _TRAILING_COUNT_REGEX = re.compile(r"\n\s*(\d+)\s*$")
 #: An enumerated list ("1. ..." / "1) ...") anywhere in the answer.
 _LIST_START_REGEX = re.compile(r"^\s*1[.)]\s", re.M)
-#: "total = 1 + 3 = 4" on one line.
-_TOTAL_COUNT_REGEX = re.compile(r"\btotal\b[^\n]*=\s*(\d+)")
+#: "total = 1 + 3 = 4" or "total: 8 figurines" on one line.
+_TOTAL_COUNT_REGEX = re.compile(r"\btotal\b(?:[^\n]*=|\s*:)\s*(\d+)")
+#: "There are 8 figurines in the image." as the answer's last line.
+_CLOSING_SENTENCE_REGEX = re.compile(
+    r"\n\s*there (?:are|is)(?: a total of)? (\d+|" + _COUNT_WORDS + r")\b[^\n]*$"
+)
 
 
 def parse_qwen_count(original_pred: str) -> int:
     """The count in a Qwen answer to a plain "How many ...?" question.
 
     A stated final count wins: ``\\boxed{8}``, a bare total closing an enumerated list, "Final
-    Answer: 8", or "Total = 5 + 3 = 8"; otherwise the answer is a
+    Answer: 8", "Total = 5 + 3 = 8", "Total: 8", or a "There are 8 ..." sentence closing an
+    enumerated list; otherwise the answer is a
     sentence ("There are 5 cows in the image."), so the first number, written in digits or as a
     word, is the count. An answer with no number reads as zero when it
     says so ("no", "none", "zero"), and as its number of points when it points instead.
@@ -260,6 +265,11 @@ def parse_qwen_count(original_pred: str) -> int:
     stated = _ANSWER_COUNT_REGEX.findall(pred) or _TOTAL_COUNT_REGEX.findall(pred)
     if stated:
         value = stated[-1]
+        return int(value) if value.isdigit() else WORD_TO_NUM[value]
+    closing = _CLOSING_SENTENCE_REGEX.search(pred.rstrip())
+    if closing and _LIST_START_REGEX.search(original_pred):
+        # An enumerated count closed by a sentence ("1. ...\n\nThere are 8 figurines.").
+        value = closing.group(1)
         return int(value) if value.isdigit() else WORD_TO_NUM[value]
     tokens = re.findall(r"[a-z]+|\d+", pred)
     for token in tokens:

@@ -84,8 +84,50 @@ def test_finalize_strips_thinking_by_token_id():
     out = provider._finalize([1, 2, 25, 3, 4], params)
     assert out.text == "de"
     assert out.metadata["finished_thinking"]
+    assert out.metadata["completion_tokens"] == 5
     unfinished = provider._finalize([1, 2], params)
     assert not unfinished.metadata["finished_thinking"]
+
+
+def test_finalize_tells_unfinished_thinking_from_a_direct_answer():
+    params = SamplingParams(max_tokens=10)
+    # The template prefilled "<think>": no close means the budget ran out mid-thought.
+    provider, _ = _provider(batch_size=1)
+    provider.thinking_on = True
+    provider.think_open_id, provider.think_close_id = 24, 25
+    provider.think_prefilled = True
+    assert not provider._finalize([1, 2], params).metadata["finished_thinking"]
+    # Nothing prefilled (Gemma 4, Mistral): the model opens the block itself, or just answers.
+    provider.think_prefilled = False
+    direct = provider._finalize([1, 2], params)
+    assert direct.text == "bc" and direct.metadata["finished_thinking"]
+    opened = provider._finalize([24, 1, 2], params)
+    assert not opened.metadata["finished_thinking"]
+    closed = provider._finalize([24, 1, 25, 2], params)
+    assert closed.text == "c" and closed.metadata["finished_thinking"]
+    # Thinking off never reports an unfinished thought.
+    provider.thinking_on = False
+    assert provider._finalize([24, 1, 2], params).metadata["finished_thinking"]
+
+
+def test_a_request_that_fails_to_encode_does_not_fail_its_batch():
+    provider, model = _provider(batch_size=4)
+    encode = provider._encode
+
+    def flaky(request: LMRequest) -> dict[str, Any]:
+        if request.prompt == "bad":
+            raise ValueError("stack expects each tensor to be equal size")
+        return encode(request)
+
+    provider._encode = flaky  # type: ignore[method-assign]
+    requests = [
+        LMRequest(request_type=RequestType.COMPLETION, prompt=p) for p in ("xxx", "bad", "xxxxx")
+    ]
+    out = provider.generate(requests, SamplingParams(max_tokens=10))
+    assert [o[0].text for o in out] == ["d", "", "f"]
+    assert "equal size" in out[1][0].metadata[REQUEST_ERROR_KEY]
+    assert REQUEST_ERROR_KEY not in out[0][0].metadata
+    assert model.calls == [([3, 5], [10, 10])]
 
 
 def _patch_gemma_loader(monkeypatch):
@@ -101,7 +143,9 @@ def _patch_gemma_loader(monkeypatch):
         eos_token_id = 1
 
         def convert_tokens_to_ids(self, token):
-            return {"<channel|>": 101, "<turn|>": 106, "<|tool_response>": 50}[token]
+            return {"<|channel>": 100, "<channel|>": 101, "<turn|>": 106, "<|tool_response>": 50}[
+                token
+            ]
 
         def encode(self, text, add_special_tokens=False):
             return [self.convert_tokens_to_ids(text)]
@@ -164,8 +208,117 @@ def test_nemotron_omni_loads_with_its_stop_tokens_and_default_reasoning(monkeypa
     provider = QwenVLProvider(name, device="cpu")
     assert provider.nemotron and not provider.gemma4 and not provider.qwen4
     assert set(provider.stop_token_ids) == {11, 2}
-    assert provider.thinking_on
-    assert not QwenVLProvider(name, device="cpu", thinking=False).thinking_on
+    assert provider.thinking_on and provider.think_prefilled
+    off = QwenVLProvider(name, device="cpu", thinking=False)
+    assert not off.thinking_on and not off.think_prefilled
+
+
+class _NemotronLikeProcessor:
+    """Nemotron Omni's processor contract: per-image resolution, stacked only when equal."""
+
+    def __call__(self, text, images=None, return_tensors=None, **kwargs):
+        del kwargs
+        features: dict[str, Any] = {"input_ids": [[7] * (3 + 2 * len(images or []))]}
+        if images:
+            tensors = [torch.full((3, h, w), float(i)) for i, (h, w) in enumerate(images)]
+            same = all(t.shape == tensors[0].shape for t in tensors)
+            if return_tensors == "pt" and not same:
+                raise ValueError(
+                    "Unable to convert output 'pixel_values' (type: list) to tensor: stack "
+                    "expects each tensor to be equal size"
+                )
+            features["pixel_values"] = torch.stack(tensors) if same else tensors
+            features["num_tokens"] = [h * w for h, w in images]
+        if return_tensors == "pt":
+            features["input_ids"] = torch.tensor(features["input_ids"])
+        return features
+
+    def apply_chat_template(self, chat, tokenize, add_generation_prompt, **kwargs):
+        del tokenize, add_generation_prompt, kwargs
+        return "<image>" * sum(part["type"] == "image" for part in chat[0]["content"])
+
+
+def test_nemotron_omni_encodes_images_of_different_sizes(monkeypatch):
+    """Two images of different sizes (MuirBench, MMIU, BLINK, MMMU) come back as a list that
+    ``return_tensors="pt"`` cannot stack; the provider passes the list on to the model."""
+    from olmo_eval.inference.providers.olmo_core_vlm import qwen_vl
+
+    monkeypatch.setattr(qwen_vl, "resolve_images", lambda images: images)
+    monkeypatch.setattr(qwen_vl, "_to_rgb", lambda image: image)
+    seen: list[Any] = []
+
+    class _Model(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros(1, dtype=torch.bfloat16))
+
+        def generate_batch(self, prompts, *, max_new_tokens, eos_token_ids):
+            del max_new_tokens, eos_token_ids
+            seen.extend(prompts)
+            return [[1] for _ in prompts]
+
+    provider, _ = _provider(batch_size=4)
+    del provider._encode  # the real one
+    provider.nemotron = True
+    provider.reasoning_effort = None
+    provider.device = "cpu"
+    provider.model = _Model()
+    provider.processor = _NemotronLikeProcessor()
+
+    def request(*sizes: tuple[int, int]) -> LMRequest:
+        return LMRequest(
+            request_type=RequestType.COMPLETION,
+            prompt="hi",
+            images=list(sizes),  # type: ignore[arg-type]
+        )
+
+    requests = [request((4, 6), (2, 8)), request((4, 6)), request((4, 6), (4, 6)), request()]
+    out = provider.generate(requests, SamplingParams(max_tokens=8, temperature=0))
+    assert [o[0].text for o in out] == ["b"] * 4
+    assert all(REQUEST_ERROR_KEY not in o[0].metadata for o in out)
+    mixed, single, same, text_only = seen
+    assert [tuple(t.shape) for t in mixed["pixel_values"]] == [(3, 4, 6), (3, 2, 8)]
+    assert all(t.dtype == torch.bfloat16 for t in mixed["pixel_values"])
+    assert tuple(mixed["input_ids"].shape) == (1, 7) and mixed["input_ids"].dtype == torch.long
+    assert tuple(single["pixel_values"].shape) == (1, 3, 4, 6)
+    assert tuple(same["pixel_values"].shape) == (2, 3, 4, 6)
+    assert "pixel_values" not in text_only
+
+
+def test_nemotron_omni_real_processor_keeps_mixed_sizes_unstacked():
+    """With the checkpoint's own (remote-code) processor, when it is in the local HF cache."""
+    transformers = pytest.importorskip("transformers")
+    Image = pytest.importorskip("PIL.Image")
+    name = "nvidia/Nemotron-3-Nano-Omni-30B-A3B-Reasoning-BF16"
+    try:
+        processor = transformers.AutoProcessor.from_pretrained(
+            name, trust_remote_code=True, local_files_only=True
+        )
+    except Exception:
+        pytest.skip(f"{name}'s processor is not in the local HF cache")
+    provider, _ = _provider(batch_size=1)
+    provider.nemotron = True
+    provider.device = "cpu"
+    provider.processor = processor
+    images = [Image.new("RGB", (640, 480)), Image.new("RGB", (900, 300))]
+    chat = [{"role": "user", "content": [{"type": "image"}] * 2 + [{"type": "text", "text": "?"}]}]
+    text = processor.apply_chat_template(chat, tokenize=False, add_generation_prompt=True)
+    with pytest.raises(ValueError, match="equal size"):
+        processor(text=[text], images=images, return_tensors="pt")
+    prompt = provider._encode_nemotron(text, images)
+    shapes = [tuple(t.shape) for t in prompt["pixel_values"]]
+    assert len(shapes) == 2 and shapes[0] != shapes[1]
+    image_id = processor.tokenizer.convert_tokens_to_ids("<image>")
+    patch = 16 * 2  # 16-px patches, 2x2 pixel shuffle
+    assert int((prompt["input_ids"] == image_id).sum()) == sum(
+        (h // patch) * (w // patch) for _, h, w in shapes
+    )
+    # One image: the same ids and pixels as the stacked return_tensors="pt" path.
+    one = text.replace("<image>", "", 1)
+    reference = processor(text=[one], images=images[:1], return_tensors="pt")
+    single = provider._encode_nemotron(one, images[:1])
+    assert torch.equal(single["input_ids"], reference["input_ids"])
+    assert torch.equal(single["pixel_values"], reference["pixel_values"])
 
 
 def test_model_type_reads_hub_config_without_remote_code(monkeypatch, tmp_path):
@@ -464,6 +617,11 @@ def test_mistral_small4_maps_thinking_to_effort_and_strips_reasoning(monkeypatch
     assert out.text == "There are 3." and out.metadata["finished_thinking"]
     cut = provider._finalize([3, 5, 5], SamplingParams(max_tokens=10))
     assert cut.text == "" and not cut.metadata["finished_thinking"]
+    # Nothing is prefilled: on a short question the model answers with no [THINK] at all, and
+    # that answer is kept (it used to be dropped as unfinished reasoning).
+    direct = provider._finalize([6], SamplingParams(max_tokens=10))
+    assert direct.text == "There are 3." and direct.metadata["finished_thinking"]
+    assert provider.think_open_id == 3 and not provider.think_prefilled
 
     plain = QwenVLProvider("mistralai/Mistral-Small-4-119B-2603", device="cpu")
     assert not plain.thinking_on and plain.reasoning_effort is None

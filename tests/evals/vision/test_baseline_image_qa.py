@@ -17,11 +17,12 @@ from typing import Any
 import pytest
 
 import olmo_eval.evals  # noqa: F401  (registration side effect)
-from olmo_eval.common.types import Instance, LMOutput
+from olmo_eval.common.types import Instance, LMOutput, LMRequest, RequestType, Response
 from olmo_eval.evals.tasks.common.registry import get_task
 from olmo_eval.evals.vision.scoring.answer_extraction import (
     extract_mc_letter,
     extract_short_answer,
+    normalize_numeric_answer,
 )
 from olmo_eval.evals.vision.scoring.image_qa import (
     Ai2dScorer,
@@ -37,6 +38,7 @@ from olmo_eval.evals.vision.scoring.mmmu_pro import MmmuProScorer
 from olmo_eval.evals.vision.scoring.multi_image import MultiImageMcScorer
 from olmo_eval.evals.vision.scoring.prompts import (
     ANSWER_FORMAT_KEY,
+    BASELINE_IMAGE_QA_KEY,
     BASELINE_PROMPT_FAMILIES,
 )
 
@@ -605,8 +607,18 @@ def _score(scorer: Any, instance: Instance, text: str) -> float:
         (RelaxedCorrectnessScorer(), ["42"], "Answer: 43.5", 1.0, 1.0),
         (RelaxedCorrectnessScorer(), ["42%"], "The answer is 42%.", 1.0, 0.0),
         (RelaxedCorrectnessScorer(), ["0.42"], "**42%**", 1.0, 0.0),
-        # A unit keeps relaxed correctness a string match; the lenient variant reads the number.
-        (RelaxedCorrectnessScorer(), ["42"], "42 million", 0.0, 0.0),
+        # Against a numeric reference a baseline's separators, unit and percent sign go.
+        (RelaxedCorrectnessScorer(), ["42"], "42 million", 1.0, 0.0),
+        (RelaxedCorrectnessScorer(), ["186600"], "186,600 GBP", 1.0, 0.0),
+        (RelaxedCorrectnessScorer(), ["186600"], "186 600", 1.0, 0.0),
+        (RelaxedCorrectnessScorer(), ["40.3"], "40.3%", 1.0, 0.0),
+        (RelaxedCorrectnessScorer(), ["40.3"], "4.03%", 0.0, 0.0),
+        (RelaxedCorrectnessScorer(), ["Male"], "**Male**\n\nThe red line is male.", 1.0, 0.0),
+        (AnlsScorer(), ["2.38"], "2.38 children", 1.0, 0.0),
+        (AnlsScorer(), ["27%"], "27%", 1.0, 1.0),
+        (AnlsScorer(), ["6/7"], "The duration for the study is **6/7**.", 1.0, 0.0),
+        (AnlsScorer(), ["3 years"], "3 years", 1.0, 1.0),
+        (VqaScoreScorer(), ["1605"] * 10, "The page reads 1605 here.  \n\n\n1605", 1.0, 0.0),
         (ScifiRelaxedScorer(), ["42"], "**Answer:** 42 million.", 1.0, 1.0),
     ],
 )
@@ -696,3 +708,185 @@ def test_ai2d_baseline_scores_the_option_letter_for_diagram_labels():
     # Naming the diagram label instead of the option letter reads as option A: wrong, as in
     # lmms-eval / VLMEvalKit.
     assert _score(Ai2dScorer(), ai2d, "A") == 0.0
+
+
+# ---------------------------------------------------------------------------
+# Answers written after (or before) an explanation, as the smoke-test baselines gave them
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("answer", "short"),
+    [
+        # MiniCPM-V with thinking: the reasoning, then the answer as its own last paragraph.
+        ("The value for the Top decile is 186,600 GBP.  \n\n\n186600", "186600"),
+        ("The red - colored line is labeled “Male”.  \n\n\nMale", "Male"),
+        ("1. Add: 106.49 + 34.58 = 141.07\n2. Divide by 2.  \n\n\n70.535", "70.535"),
+        ("The label on the y - axis is that.\n\nage at menarche", "age at menarche"),
+        ("We count the tank models visible in the image.\n\n\\boxed{3}", "3"),
+        ("So the result is \\boxed{\\text{Male}}.", "Male"),
+        # Qwen4: the answer in bold, then (or inside) the explanation.
+        ("**1970**\n\nPele won in 1958, 1962, and **1970**, a record.", "1970"),
+        ("**Answer: 42**\n\nThe chart peaks there.", "42"),
+        ("The Duration (cycles) for Study Number 300500 is **6/7**.", "6/7"),
+        ("**Gucci** (with 19.1M followers)", "Gucci"),
+    ],
+)
+def test_short_answer_is_read_from_its_own_paragraph_or_bold_span(answer: str, short: str):
+    assert extract_short_answer(answer) == short
+
+
+@pytest.mark.parametrize(
+    ("answer", "short"),
+    [
+        # Terse answers are only cleaned, as before.
+        ("186 600", "186 600"),
+        ("Southern Comfort", "Southern Comfort"),
+        ("2008 and 2010", "2008 and 2010"),
+        # Two bold spans, or a long one: no single answer to pick.
+        ("It is **red** or **blue**.", "It is red or blue"),
+        (
+            "**Note that the chart has two different axes here.**",
+            "Note that the chart has two different axes here",
+        ),
+    ],
+)
+def test_short_answer_extraction_only_cleans_terse_answers(answer: str, short: str):
+    assert extract_short_answer(answer) == short
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        # The last paragraph is the explanation, not the answer.
+        "100\n\nFor the Remain group: Bad (60%) + Good (40%) = 100%",
+        # A closing sentence is not a short answer.
+        "We analyze the image.\n\nThus, the brand of the second bottle from the left is that one.",
+        "line one\nline two",
+    ],
+)
+def test_short_answer_extraction_leaves_other_multi_line_answers_alone(answer: str):
+    assert extract_short_answer(answer) == answer
+
+
+@pytest.mark.parametrize(
+    ("text", "references", "expected"),
+    [
+        ("186,600 GBP", ["186600"], "186600"),
+        ("186 600", ["186600"], "186600"),
+        ("12,000 million U.S. dollars", ["12000"], "12000"),
+        ("$3.00", ["2.00"], "3.00"),
+        ("70.535 million", ["70.535"], "70.535"),
+        ("40.3 %", ["40.3"], "40.3%"),
+        ("about 5 apples", ["5"], "5"),
+        # Not a single number, or the references are not all numbers: unchanged.
+        ("2008 and 2010", ["2009"], "2008 and 2010"),
+        ("10:10", ["10"], "10:10"),
+        ("3, 3", ["3"], "3, 3"),
+        ("3 years", ["3 years"], "3 years"),
+        ("3 years", ["3", "three years"], "3 years"),
+        ("Half", ["50"], "Half"),
+        ("42", [], "42"),
+    ],
+)
+def test_numeric_answers_lose_separators_and_units(text, references, expected):
+    assert normalize_numeric_answer(text, references) == expected
+
+
+@pytest.mark.parametrize(
+    ("answer", "letter"),
+    [
+        ("The density works out to 0.841 g/cm^3.\n\nB", "B"),
+        ("Point B has the darker intrinsic surface color.\n\n**B**", "B"),
+        ("Option D corresponds to layer 1.  \n\n\nD", "D"),
+        ("That is the tool's handle.\n\n(C) bird", "C"),
+        ("The frontal region is implicated.\n\n## Answer\n\n**B. cat**", "B"),
+        ("The third image fits.  \n\n\nAnswer: (D)", "D"),
+        ("It matches **Option D**.  \n\n\n\\boxed{D}", "D"),
+        ("(A) is wrong. I'll say (B).\nUltimately, the answer is \\boxed{B}.", "B"),
+        ("Thus, the correct choice is D.", "D"),
+        # The final paragraph outranks letters named in the reasoning.
+        ("It is not (A) the dog, and (B) is unlikely.\n\nC", "C"),
+        # A last paragraph that argues about a letter is not the answer; the marker is.
+        ("Answer: B\n\n(A) is wrong since the image shows a cat.", "B"),
+    ],
+)
+def test_mc_letter_is_read_from_the_final_paragraph_or_box(answer: str, letter: str):
+    assert extract_mc_letter(answer, ANIMALS) == letter
+
+
+def test_mc_scorers_read_a_letter_after_the_reasoning():
+    text = "Image 3 shows brown cabinets and a silver refrigerator.  \n\n\nB"
+    baseline = _instance(True, answer="B", options=ANIMALS, example_id="x")
+    assert _score(MultiImageMcScorer(), baseline, text) == 1.0
+
+
+# ---------------------------------------------------------------------------
+# Unfinished thinking: blanked and counted, on baseline image-QA instances only
+# ---------------------------------------------------------------------------
+
+
+def _response(instance: Instance, text: str, finished: bool | None) -> Response:
+    metadata = {} if finished is None else {"finished_thinking": finished}
+    return Response(
+        instance=instance,
+        request=LMRequest(request_type=RequestType.COMPLETION, prompt="q"),
+        outputs=[LMOutput(text=text, metadata=metadata)],
+    )
+
+
+def test_unfinished_thinking_is_blanked_and_counted_in_baseline_mode(sft_data):
+    task = get_task("chart_qa", {"prompt_templates": "gemma"})
+    instance = next(iter(task.instances))
+    assert instance.metadata[BASELINE_IMAGE_QA_KEY] is True
+    leaked = "Let me look at the chart again. The peak might be 5. Wait, let me re-read"
+    responses = [
+        _response(instance, leaked, False),
+        _response(instance, "5", True),
+        _response(instance, "5", None),  # a provider that does not report it
+        _response(instance, "", False),  # already empty (Muse, Inkling, Mistral)
+    ]
+    task.strip_thinking_traces(responses)
+    assert [r.outputs[0].text for r in responses] == ["", "5", "5", ""]
+    # The reasoning stays auditable.
+    assert responses[0].outputs[0].metadata["original_text"] == leaked
+    assert "original_text" not in responses[1].outputs[0].metadata
+
+    scorer = RelaxedCorrectnessScorer()
+    for response in responses:
+        response.scores[scorer.name] = scorer.score(response.instance, response.outputs[0])
+    assert [r.scores[scorer.name] for r in responses] == [0.0, 1.0, 1.0, 0.0]
+    metrics = task.compute_metrics(responses)
+    assert metrics["unfinished_thinking_rate"] == {"unfinished_thinking_rate": 0.5}
+    assert metrics["relaxed_correctness"][scorer.name] == 0.5
+
+    # The flag reaches the predictions file.
+    from olmo_eval.runners.io.builders import build_predictions
+
+    predictions = build_predictions(responses)
+    flags = [p["model_output"][0].get("finished_thinking") for p in predictions]
+    assert flags == [False, True, None, False]
+    assert predictions[0]["model_output"][0]["original_text"] == leaked
+
+
+def test_unfinished_thinking_is_left_alone_for_the_default_family(sft_data):
+    task = get_task("chart_qa")
+    instance = next(iter(task.instances))
+    assert BASELINE_IMAGE_QA_KEY not in instance.metadata
+    responses = [_response(instance, "The peak might be 5. Wait", False)]
+    task.strip_thinking_traces(responses)
+    assert responses[0].outputs[0].text == "The peak might be 5. Wait"
+    assert "unfinished_thinking_rate" not in task.compute_metrics(responses)
+
+
+def test_unfinished_thinking_is_left_alone_on_stage1_tasks():
+    """A stage-1 instance under a baseline family has the answer format but not the QA tag."""
+    from olmo_eval.evals.vision.tasks.base import VisionTask
+
+    instance = Instance(question="How many cows?", metadata={ANSWER_FORMAT_KEY: "qwen"})
+    responses = [_response(instance, "Counting: 1, 2, 3 so far", False)]
+    task = get_task("pixmo_count", {"prompt_templates": "qwen"})
+    assert isinstance(task, VisionTask)
+    task.strip_thinking_traces(responses)
+    assert responses[0].outputs[0].text == "Counting: 1, 2, 3 so far"
+    assert "original_text" not in responses[0].outputs[0].metadata

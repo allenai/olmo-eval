@@ -202,6 +202,15 @@ BASELINE_PROMPT_FAMILIES = (
 
 #: ``Instance.metadata`` key recording the answer format a task asked for, read by the scorers.
 ANSWER_FORMAT_KEY = "answer_format"
+#: ``Instance.metadata`` key set on the image-QA instances of a baseline run (not on the stage-1
+#: pointing / counting / caption / OCR tasks): an answer whose reasoning never finished is blanked
+#: before scoring there.
+BASELINE_IMAGE_QA_KEY = "baseline_image_qa"
+#: ``LMOutput.metadata`` key a reasoning provider sets to ``False`` when the generation budget ran
+#: out before the reasoning block closed.
+FINISHED_THINKING_KEY = "finished_thinking"
+#: Task metric: the share of responses whose reasoning did not finish.
+UNFINISHED_THINKING_METRIC = "unfinished_thinking_rate"
 
 
 def qwen_pointing_prompt(label: str) -> str:
