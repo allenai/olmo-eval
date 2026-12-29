@@ -6,6 +6,7 @@ from datetime import UTC
 from typing import TYPE_CHECKING, Any
 
 import click
+from rich.console import Console
 from rich.table import Table
 
 from olmo_eval.cli.utils import console
@@ -73,11 +74,12 @@ def group_info(
 
     launcher = _get_launcher()
     beaker_group = _get_beaker_group(launcher, group_name)
+    diagnostics = console if output_format == "table" else Console(stderr=True)
 
     if wait:
         import time
 
-        console.print(f"[dim]Waiting for experiments in '{group_name}' to complete...[/dim]")
+        diagnostics.print(f"[dim]Waiting for experiments in '{group_name}' to complete...[/dim]")
         while True:
             status = launcher.get_group_status(beaker_group)
             running = status.get("running", 0) + status.get("pending", 0)
@@ -85,7 +87,7 @@ def group_info(
             if running == 0:
                 break
 
-            console.print(
+            diagnostics.print(
                 f"[dim]  {status.get('succeeded', 0)} succeeded, "
                 f"{status.get('running', 0)} running, "
                 f"{status.get('pending', 0)} pending, "
@@ -93,7 +95,7 @@ def group_info(
             )
             time.sleep(poll_interval)
 
-        console.print("[green]All experiments completed.[/green]\n")
+        diagnostics.print("[green]All experiments completed.[/green]\n")
 
     status = launcher.get_group_status(beaker_group)
     experiments = launcher.get_group_experiments(beaker_group)
@@ -106,7 +108,7 @@ def group_info(
         except Exception as e:
             from beaker import BeakerWorkloadStatus
 
-            console.print(f"[yellow]Warning:[/yellow] Could not export metrics: {e}")
+            diagnostics.print(f"[yellow]Warning:[/yellow] Could not export metrics: {e}")
             click.echo("experiment_id,name,status")
             for exp in experiments:
                 workload = launcher.beaker.workload.get(exp.id)
