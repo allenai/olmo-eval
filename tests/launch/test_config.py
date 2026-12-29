@@ -2,6 +2,9 @@
 
 import tempfile
 
+import pytest
+
+from olmo_eval.cli.beaker.config_loader import LaunchConfigLoader
 from olmo_eval.launch.config import (
     EvalConfig,
     get_model_short_name,
@@ -158,6 +161,34 @@ tasks:
 
             assert config.priority == "high"
 
+    @pytest.mark.parametrize(
+        ("model", "gpu_setting", "cli_args", "expected"),
+        [
+            ("gpt-4o", "", {}, 0),
+            (
+                "llama3.1-8b",
+                "",
+                {
+                    "harness": "default",
+                    "harness_overrides": ["provider.kwargs.tensor_parallel_size=2"],
+                },
+                2,
+            ),
+            ("gpt-4o", "gpus: 1", {}, 1),
+            ("gpt-4o", "gpus: 1", {"gpus": 0}, 0),
+        ],
+    )
+    def test_yaml_gpu_allocation(self, tmp_path, model, gpu_setting, cli_args, expected):
+        path = tmp_path / "eval.yaml"
+        path.write_text(
+            f"name: test\nmodels: [{model}]\ntasks: [gsm8k]\ncluster: h100\n"
+            f"workspace: ai2/test\nbudget: ai2/test\n{gpu_setting}\n"
+        )
+
+        config = LaunchConfigLoader(str(path), cli_args).load()
+
+        assert config.gpus == expected
+
     def test_from_dict(self):
         """Test creating config from dictionary."""
         config = EvalConfig.from_dict(
@@ -202,4 +233,4 @@ tasks:
         assert config.preemptible is None
         assert config.min_runtime is None
         assert config.timeout == "24h"
-        assert config.gpus == 1
+        assert config.gpus is None
