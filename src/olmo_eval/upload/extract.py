@@ -28,6 +28,7 @@ class RequestRef:
     offset: int
     length: int
     preview: str | None
+    native_id: str | None = None
 
 
 def find_task_file(
@@ -136,10 +137,11 @@ def index_requests(path: Path) -> tuple[dict[str, RequestRef], dict[int, Request
             continue
         if not isinstance(rec, Mapping):
             continue
-        ref = RequestRef(offset, _line_length(line), _request_preview(rec))
-        native_id = rec.get("native_id")
+        raw_native = rec.get("native_id")
+        native_id = str(raw_native) if raw_native is not None else None
+        ref = RequestRef(offset, _line_length(line), _request_preview(rec), native_id)
         if native_id is not None:
-            by_native.setdefault(str(native_id), ref)
+            by_native.setdefault(native_id, ref)
         doc_id = rec.get("doc_id")
         if isinstance(doc_id, int) and not isinstance(doc_id, bool):
             by_doc.setdefault(doc_id, ref)
@@ -370,8 +372,11 @@ def iter_instances(
         native_id = _unique_native_id(base, counts, used)
 
         request = by_native.get(original)
-        if request is None and isinstance(doc_id, int) and not isinstance(doc_id, bool):
-            request = by_doc.get(doc_id)
+        if isinstance(doc_id, int) and not isinstance(doc_id, bool):
+            # Different documents can share a native_id. Prefer a match on both IDs.
+            doc_request = by_doc.get(doc_id)
+            if doc_request is not None and (request is None or doc_request.native_id == original):
+                request = doc_request
         yield build_instance_row(
             rec, native_id, primary_metric, offset, _line_length(line), request
         )

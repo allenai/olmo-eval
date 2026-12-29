@@ -175,6 +175,35 @@ def test_duplicate_native_ids_get_suffixes(tmp_path: Path) -> None:
     assert {r["req_offset"] for r in rows} == {0}
 
 
+def test_duplicate_native_ids_match_requests_by_document(tmp_path: Path) -> None:
+    preds = tmp_path / "p.jsonl"
+    reqs = tmp_path / "r.jsonl"
+    predictions = mc_predictions(2)
+    requests = mc_requests(2)
+    for record in [*predictions, *requests]:
+        record["native_id"] = "same"
+    write_jsonl(preds, predictions)
+    write_jsonl(reqs, requests[::-1])
+
+    rows = list(iter_instances(preds, reqs, None))
+
+    assert [row["native_id"] for row in rows] == ["same", "same#2"]
+    for row, request in zip(rows, requests, strict=True):
+        assert _line_at(reqs, row["req_offset"], row["req_length"]) == request
+        assert row["prompt_preview"] == request["doc"]["query"]
+
+
+def test_native_id_still_wins_over_an_unrelated_doc_id(tmp_path: Path) -> None:
+    preds = tmp_path / "p.jsonl"
+    reqs = tmp_path / "r.jsonl"
+    write_jsonl(preds, [{**mc_predictions(1)[0], "doc_id": 1}])
+    write_jsonl(reqs, mc_requests(2))
+
+    (row,) = iter_instances(preds, reqs, None)
+
+    assert row["req_offset"] == 0
+
+
 def test_long_duplicate_native_ids_stay_unique_and_within_limit(tmp_path: Path) -> None:
     preds = tmp_path / "p.jsonl"
     long_a = "a" * 600
