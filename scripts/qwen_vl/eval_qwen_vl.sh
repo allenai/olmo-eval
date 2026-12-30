@@ -10,6 +10,9 @@
 # THINKING (unset = the chat template's default: on for Qwen3.5 >= 9B and the 3.6/3.8 models,
 # off for the small ones; true|false to force), DTYPE (bfloat16), OLMO_CORE_SHA (default: the
 # head of OLMo-core #1003, which has every model),
+# THINK_TOKENS (reasoning tokens allowed on top of each task's answer budget when thinking is on;
+# provider default 8192, full SFT-suite runs use 32768 as Qwen recommends), MAX_LEN (prompt +
+# generation limit; provider default 32768, raise it with THINK_TOKENS, e.g. 65536),
 # IMAGE_TOKENS (Gemma 4 visual token budget, e.g. 1120 for OCR), REASONING_EFFORT (chat-template reasoning level, e.g. xhigh), MINRT (0: preemptible filler), WORKSPACE, CLUSTER, PRIORITY, BUDGET,
 # TIMEOUT, GROUP, TAG, DRY_RUN=1. This checkout must be pushed and clean: the job runs its HEAD.
 # Captions are judged afterwards with gpt-4o-2024-08-06 from the saved predictions (the stage-1
@@ -48,6 +51,8 @@ done
 [[ $MODEL == *Mistral-Small-4* && -z ${THINKING:-} ]] && REASONING_EFFORT=${REASONING_EFFORT:-high}
 PROV=(-o "provider.kwargs.dtype=${DTYPE:-bfloat16}" -o "provider.kwargs.batch_size=${BATCH:-32}")
 [[ -n ${THINKING:-} ]] && PROV+=(-o "provider.kwargs.thinking=$THINKING")
+[[ -n ${THINK_TOKENS:-} ]] && PROV+=(-o "provider.kwargs.thinking_tokens=$THINK_TOKENS")
+[[ -n ${MAX_LEN:-} ]] && PROV+=(-o "provider.kwargs.max_model_len=$MAX_LEN")
 [[ -n ${IMAGE_TOKENS:-} ]] && PROV+=(-o "provider.kwargs.image_tokens=$IMAGE_TOKENS")
 [[ -n ${REASONING_EFFORT:-} ]] && PROV+=(-o "provider.kwargs.reasoning_effort=$REASONING_EFFORT")
 # MINRT=0 runs as unallocated filler (no minimum runtime, preemptible), e.g. in a workspace with
@@ -83,7 +88,7 @@ SHORT=$(basename "$MODEL" | tr '[:upper:].' '[:lower:]-')
 RESUME_DIR=${RESUME_DIR-/weka/oe-training-default/jasonr/eval-resume/qwenvl-$SHORT${TAG:+-$TAG}-$(date -u +%Y%m%dT%H%M%S)-$RANDOM}
 RESUME_ENV=(); [[ -n $RESUME_DIR ]] && RESUME_ENV=(--env "OLMO_EVAL_RESUME_DIR=$RESUME_DIR")
 (cd "$ROOT" && PYTHONPATH=$ROOT/src "$OLMO_EVAL_PY" -c "from olmo_eval.cli import main; main()" \
-  beaker launch -n "qwenvl-$SHORT${THINKING:+-think$THINKING}${REASONING_EFFORT:+-effort$REASONING_EFFORT}${TAG:+-$TAG}" -m "$MODEL" "${TASK_ARGS[@]}" \
+  beaker launch -n "qwenvl-$SHORT${THINKING:+-think$THINKING}${REASONING_EFFORT:+-effort$REASONING_EFFORT}${THINK_TOKENS:+-tt$THINK_TOKENS}${TAG:+-$TAG}" -m "$MODEL" "${TASK_ARGS[@]}" \
   --harness default -o provider.kind=olmo_core_vlm -o provider.num_instances="$GPUS" "${PROV[@]}" \
   -o "provider.package=https://github.com/allenai/OLMo-core.git@$OLMO_CORE_SHA" \
   -o "provider.dependencies=$DEPS" \
