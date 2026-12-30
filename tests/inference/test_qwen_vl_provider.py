@@ -130,6 +130,32 @@ def test_a_request_that_fails_to_encode_does_not_fail_its_batch():
     assert model.calls == [([3, 5], [10, 10])]
 
 
+def test_a_request_that_fails_to_decode_does_not_fail_its_batch():
+    provider, model = _provider(batch_size=4)
+    decode = model.generate_batch
+
+    def fragile(prompts, *, max_new_tokens, eos_token_ids):
+        # A 7-token prompt breaks any batch it is in, like a kernel launch-limit error.
+        if any(int(ids.shape[1]) == 7 for ids, _, _ in prompts):
+            model.calls.append(([int(ids.shape[1]) for ids, _, _ in prompts], ["failed"]))
+            raise RuntimeError("CUDA error: invalid configuration argument")
+        return decode(prompts, max_new_tokens=max_new_tokens, eos_token_ids=eos_token_ids)
+
+    model.generate_batch = fragile  # type: ignore[method-assign]
+    requests = [LMRequest(request_type=RequestType.COMPLETION, prompt="x" * n) for n in (3, 7, 5)]
+    out = provider.generate(requests, SamplingParams(max_tokens=10))
+    assert [o[0].text for o in out] == ["d", "", "f"]
+    assert "invalid configuration" in out[1][0].metadata[REQUEST_ERROR_KEY]
+    assert REQUEST_ERROR_KEY not in out[0][0].metadata
+    # The batch fails, then each request is decoded alone.
+    assert model.calls == [
+        ([3, 7, 5], ["failed"]),
+        ([3], [10]),
+        ([7], ["failed"]),
+        ([5], [10]),
+    ]
+
+
 def _patch_gemma_loader(monkeypatch):
     import sys
     import types

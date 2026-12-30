@@ -698,12 +698,43 @@ class QwenVLProvider(InferenceProvider):
             budgets.append(self._budget(params, prompt_len))
             rows.append(index)
         if prompts:
-            with self._model_lock, torch.inference_mode():
-                generated = self.model.generate_batch(
-                    prompts, max_new_tokens=budgets, eos_token_ids=self.stop_token_ids
+            try:
+                with self._model_lock, torch.inference_mode():
+                    generated = self.model.generate_batch(
+                        prompts, max_new_tokens=budgets, eos_token_ids=self.stop_token_ids
+                    )
+            except Exception:
+                if len(prompts) == 1:
+                    raise
+                # One oversized request (e.g. a many-image prompt that runs out of memory or
+                # exceeds a kernel's launch limits) must not fail the whole batch: decode the
+                # batch's requests one at a time so only the bad ones fail.
+                logger.exception(
+                    "QwenVLProvider batch of %d failed; retrying one request at a time",
+                    len(prompts),
                 )
+                torch.cuda.empty_cache()
+                generated = []
+                for prompt, budget in zip(prompts, budgets, strict=True):
+                    try:
+                        with self._model_lock, torch.inference_mode():
+                            generated.extend(
+                                self.model.generate_batch(
+                                    [prompt],
+                                    max_new_tokens=[budget],
+                                    eos_token_ids=self.stop_token_ids,
+                                )
+                            )
+                    except Exception as error:
+                        logger.exception("QwenVLProvider request failed on its own")
+                        torch.cuda.empty_cache()
+                        generated.append(error)
             for index, tokens in zip(rows, generated, strict=True):
-                outputs[index] = self._finalize(tokens, params)
+                if isinstance(tokens, Exception):
+                    message = f"{type(tokens).__name__}: {tokens}"
+                    outputs[index] = LMOutput(text="", metadata={REQUEST_ERROR_KEY: message})
+                else:
+                    outputs[index] = self._finalize(tokens, params)
         return [output for output in outputs if output is not None]
 
     def generate(
