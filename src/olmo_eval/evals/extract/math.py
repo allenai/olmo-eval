@@ -195,7 +195,7 @@ class timeout:
         signal.alarm(0)
 
 
-def minerva_is_equiv(x1: str, x2: str) -> bool:
+def minerva_is_equiv(x1: str, x2: str, *, strict: bool = False) -> bool:
     """
     x1 and x2 are normalized latex string.
     Uses sympy parse_latex with default (antlr4) backend for parity with oe-eval-internal.
@@ -203,8 +203,8 @@ def minerva_is_equiv(x1: str, x2: str) -> bool:
     try:
         with timeout(seconds=5):
             try:
-                parsed_x1 = parse_latex(x1)
-                parsed_x2 = parse_latex(x2)
+                parsed_x1 = parse_latex(x1, strict=strict)
+                parsed_x2 = parse_latex(x2, strict=strict)
             except (
                 sympy.parsing.latex.errors.LaTeXParsingError,
                 sympy.SympifyError,
