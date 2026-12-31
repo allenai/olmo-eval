@@ -24,6 +24,7 @@ from olmo_eval.evals.vision.scoring.image_qa import (
     RelaxedCorrectnessScorer,
     ScifiRelaxedScorer,
 )
+from olmo_eval.evals.vision.scoring.prompts import baseline_short_answer_prompt
 from olmo_eval.evals.vision.tasks.image_qa import ChartQaSubsetMetric, ImageQATask
 
 _RELAXED = RelaxedCorrectnessScorer()
@@ -43,6 +44,7 @@ class ChartQaTask(ImageQATask):
     metrics = _METRICS
     primary_metric = _METRICS[0]  # relaxed_correctness (overall)
     split = Split.VALIDATION
+    baseline_min_max_tokens = 64
 
     def _build_instances(self) -> Iterator[Instance]:
         split = "val" if self.config.split == Split.VALIDATION else "test"
@@ -53,11 +55,16 @@ class ChartQaTask(ImageQATask):
             for ex_id, ex in enumerate(data):
                 label = ex["label"]
                 yield Instance(
-                    question=f"chart_qa: {ex['query']}",
+                    question=(
+                        baseline_short_answer_prompt(ex["query"])
+                        if self.baseline_family
+                        else f"chart_qa: {ex['query']}"
+                    ),
                     gold_answer=label if isinstance(label, str) else label[0],
                     metadata={
                         "answers": label,
                         "is_human": part == "human",
+                        **self.baseline_metadata(),
                         "example_id": ex_id,
                         "image_path": str(src_dir / "png" / ex["imgname"]),
                     },

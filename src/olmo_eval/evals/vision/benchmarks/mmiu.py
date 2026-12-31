@@ -27,6 +27,7 @@ from olmo_eval.evals.tasks.common import register
 from olmo_eval.evals.vision.data.paths import torch_datasets_dir
 from olmo_eval.evals.vision.scoring.multi_image import MultiImageMcScorer
 from olmo_eval.evals.vision.scoring.prompt_templates import format_mc_question
+from olmo_eval.evals.vision.scoring.prompts import baseline_mc_prompt
 from olmo_eval.evals.vision.tasks.multi_image import (
     MultiImageCountBucketMetric,
     MultiImageQATask,
@@ -93,6 +94,7 @@ class MmiuTask(MultiImageQATask):
     metrics = _METRICS
     primary_metric = _METRICS[0]  # all
     split = Split.TEST
+    baseline_min_max_tokens = 64
 
     def _build_instances(self) -> Iterator[Instance]:
         import datasets
@@ -117,12 +119,15 @@ class MmiuTask(MultiImageQATask):
                 raise ValueError(f"MMIU row {idx} has an unknown relationship {relationship!r}")
             options = _extract_options(ex["options"])
             prompt, _ = format_mc_question(ex["question"], options)
+            if self.baseline_family:
+                prompt = baseline_mc_prompt(ex["question"], options)
             yield Instance(
                 question=prompt,
                 gold_answer=ex["output"],
                 metadata={
                     "answer": ex["output"],
                     "options": options,
+                    **self.baseline_metadata(),
                     "example_id": str(idx),
                     "task": ex["task"],
                     "relationship": relationship,

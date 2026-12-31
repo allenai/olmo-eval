@@ -18,6 +18,7 @@ from olmo_eval.common.types import Instance, SamplingParams, Split
 from olmo_eval.evals.tasks.common import register
 from olmo_eval.evals.vision.data.images import lazy_hf_image
 from olmo_eval.evals.vision.scoring.multi_image import MultiImageMcScorer
+from olmo_eval.evals.vision.scoring.prompts import BASELINE_MC_INSTRUCTION
 from olmo_eval.evals.vision.tasks.multi_image import (
     MultiImageQATask,
     multi_image_mc_metrics,
@@ -54,6 +55,7 @@ class BlinkTask(MultiImageQATask):
     metrics = _METRICS
     primary_metric = _METRICS[0]  # all
     split = Split.VALIDATION
+    baseline_min_max_tokens = 64
 
     # mm_olmo ``BLINKConfig.NAMES`` — dataset config load order.
     NAMES: ClassVar[tuple[str, ...]] = (
@@ -101,13 +103,18 @@ class BlinkTask(MultiImageQATask):
                 for column in self._IMAGE_COLUMNS
                 if ex[column] is not None
             )
+            prompt = ex["prompt"]
+            if self.baseline_family:
+                # The official prompt lists the "(A) ..." choices but states no answer format.
+                prompt = f"{prompt.rstrip()}\n{BASELINE_MC_INSTRUCTION}"
             yield Instance(
-                question=ex["prompt"],
+                question=prompt,
                 gold_answer=answer,
                 metadata={
                     "answer": answer,
                     "answer_idx": ord(answer) - ord("A"),
                     "options": list(ex["choices"]),
+                    **self.baseline_metadata(),
                     "example_id": ex["idx"],
                     "sub_task": sub_task,
                     "images": images,

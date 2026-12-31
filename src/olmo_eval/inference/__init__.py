@@ -148,8 +148,12 @@ def create_provider(
 
             return OlmoCoreProvider(model_name, **kwargs)
         case "olmo_core_vlm":
-            from .providers.olmo_core_vlm import OlmoCoreVLMProvider
+            from .providers.olmo_core_vlm import OlmoCoreVLMProvider, is_native_vl_checkpoint
 
+            if is_native_vl_checkpoint(model_name):
+                from .providers.olmo_core_vlm import QwenVLProvider
+
+                return QwenVLProvider(model_name, **kwargs)
             return OlmoCoreVLMProvider(model_name, **kwargs)
         case "litellm":
             from .providers.litellm import LiteLLMProvider

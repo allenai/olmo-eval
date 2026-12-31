@@ -263,6 +263,46 @@ async def process_batch(
         _flush_batch_metrics(harness, items, log)
 
 
+def _replay_stored_results(
+    items: list[QueueItem],
+    harness: Harness,
+    result_queue: mp.Queue,
+    log: logging.Logger,
+) -> list[QueueItem]:
+    """Put stored results (see :mod:`olmo_eval.runners.asynq.resume`) for ``items`` on the
+    queue and return the items that still need generating."""
+    from olmo_eval.runners.asynq import resume
+
+    stored = resume.cached_results()
+    if not stored:
+        return items
+    remaining: list[QueueItem] = []
+    for item in items:
+        hit = stored.get(
+            resume.item_key(item.model_name, item.task_id, item.instance_idx, item.sampling_params)
+        )
+        if hit is None:
+            remaining.append(item)
+            continue
+        outputs, request_trace = hit
+        result_queue.put(
+            ResultItem(
+                model_name=item.model_name,
+                task_id=item.task_id,
+                instance_idx=item.instance_idx,
+                instance=item.instance,
+                request=harness._apply_config(item.request),
+                request_trace=request_trace,
+                outputs=outputs,
+                error=None,
+                attempt=item.attempt,
+            )
+        )
+    if len(remaining) < len(items):
+        log.info(f"Resume: replayed {len(items) - len(remaining)} of {len(items)} stored result(s)")
+    return remaining
+
+
 async def process_items(
     items: list[QueueItem],
     harness: Harness,
@@ -288,6 +328,14 @@ async def process_items(
     from olmo_eval.common.types import RequestType, SamplingParams
 
     log = worker_logger or logger
+
+    from olmo_eval.runners.asynq import resume
+
+    if resume.resume_dir() is not None:
+        items = _replay_stored_results(items, harness, result_queue, log)
+        result_queue = resume.RecordingQueue(result_queue, items)  # type: ignore[assignment]
+        if not items:
+            return
 
     chat_items: list[QueueItem] = []
     batchable_items: list[QueueItem] = []

@@ -15,7 +15,8 @@ tasks. The default (``uber_model_v2``, instruction-tuned checkpoints) is the
 templated question above. ``-o prompt_templates=none`` (stage-1 checkpoints, with
 ``-o system_prompt_style=style_and_length_v2`` for the tag) sends the bare
 lower-cased label, ``point_count: cows``: exactly what those checkpoints train on,
-and what mm_olmo sends them.
+and what mm_olmo sends them. ``-o prompt_templates=qwen`` (Qwen baselines) asks a plain
+"How many <label> are there in the image?" and reads the count from Qwen's sentence answer.
 
 Reference (Molmo2-4B ck2000, val): correct=0.9093.
 """
@@ -29,7 +30,12 @@ from olmo_eval.evals.tasks.common import register, register_variant
 from olmo_eval.evals.vision.data.paths import rebase_data_path, torch_datasets_dir
 from olmo_eval.evals.vision.scoring.counting import PointCountScorer
 from olmo_eval.evals.vision.scoring.prompt_templates import pixmo_count_question
-from olmo_eval.evals.vision.scoring.prompts import POINT_COUNT_STYLE
+from olmo_eval.evals.vision.scoring.prompts import (
+    ANSWER_FORMAT_KEY,
+    BASELINE_PROMPT_FAMILIES,
+    POINT_COUNT_STYLE,
+    qwen_count_prompt,
+)
 from olmo_eval.evals.vision.tasks.image_qa import ImageQATask, point_count_metrics
 from olmo_eval.evals.vision.tasks.pointing import StylePrefixMixin
 
@@ -57,6 +63,8 @@ class PixmoCountTask(StylePrefixMixin, ImageQATask):
         seeded counting templates as the instruction-tuned checkpoints were trained.
         """
         family = self.config.prompt_templates or self.default_prompt_templates
+        if family in BASELINE_PROMPT_FAMILIES:
+            return qwen_count_prompt(label.lower())
         if family == "none":
             question = label.lower()
         elif family in ("uber_model", "uber_model_v2"):
@@ -73,6 +81,11 @@ class PixmoCountTask(StylePrefixMixin, ImageQATask):
 
         ds = datasets.load_from_disk(str(torch_datasets_dir() / "pixmo_datasets" / "count"))
         ds = ds[self.config.split.value]
+        qwen_format = (
+            {ANSWER_FORMAT_KEY: self.config.prompt_templates}
+            if self.config.prompt_templates in BASELINE_PROMPT_FAMILIES
+            else {}
+        )
         # Arrow order is load-bearing: the per-example question template is
         # picked by an RNG seeded with the arrow index.
         for idx in range(len(ds)):
@@ -87,6 +100,7 @@ class PixmoCountTask(StylePrefixMixin, ImageQATask):
                     "example_id": ex["image_url"],
                     "image_url": ex["image_url"],
                     "image_path": rebase_data_path(ex["image"]),
+                    **qwen_format,
                 },
             )
 

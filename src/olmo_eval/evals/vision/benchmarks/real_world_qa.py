@@ -47,6 +47,7 @@ class RealWorldQaTask(ImageQATask):
     metrics = _METRICS
     primary_metric = _METRIC
     split = Split.TEST  # the dataset's only split
+    baseline_min_max_tokens = 64
 
     def _build_instances(self) -> Iterator[Instance]:
         import datasets
@@ -59,7 +60,9 @@ class RealWorldQaTask(ImageQATask):
             if _SHORT_ANSWER_INSTRUCTION in prompt:
                 question_type = "short_answer"
                 first_line = prompt.split("\n")[0]
-                question = f"vqa2: {first_line}"
+                # x.ai's own prompt already carries its answer instruction; baselines get it
+                # verbatim instead of Molmo's style tag.
+                question = prompt if self.baseline_family else f"vqa2: {first_line}"
             else:
                 if _MC_INSTRUCTION not in prompt:
                     raise ValueError(
@@ -76,6 +79,7 @@ class RealWorldQaTask(ImageQATask):
                     "question_type": question_type,
                     "example_id": idx,
                     "original_question": prompt,
+                    **self.baseline_metadata(),
                     "image": lazy_hf_image(ds_nodecode, idx, "image"),
                 },
             )

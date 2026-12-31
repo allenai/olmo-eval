@@ -15,6 +15,7 @@ from olmo_eval.common.types import Instance, SamplingParams, Split
 from olmo_eval.evals.tasks.common import register
 from olmo_eval.evals.vision.data.paths import torch_datasets_dir
 from olmo_eval.evals.vision.scoring.image_qa import VqaScoreScorer
+from olmo_eval.evals.vision.scoring.prompts import baseline_short_answer_prompt
 from olmo_eval.evals.vision.tasks.image_qa import ImageQATask, MeanScorerMetric
 
 _METRIC = MeanScorerMetric(name="vqa_score", scorer=VqaScoreScorer())
@@ -28,6 +29,7 @@ class TextVqaTask(ImageQATask):
     metrics = (_METRIC,)
     primary_metric = _METRIC
     split = Split.VALIDATION
+    baseline_min_max_tokens = 64
 
     def _build_instances(self) -> Iterator[Instance]:
         src_dir = torch_datasets_dir() / "text_vqa"
@@ -37,12 +39,17 @@ class TextVqaTask(ImageQATask):
             answers = item.get("answers", [""] * _NUM_ANSWERS_PER_QUESTION)
             image_subfolder = "train_images" if item["set_name"] != "test" else "test_images"
             yield Instance(
-                question=f"text_vqa: {item['question']}",
+                question=(
+                    baseline_short_answer_prompt(item["question"])
+                    if self.baseline_family
+                    else f"text_vqa: {item['question']}"
+                ),
                 gold_answer=answers[0] if answers else None,
                 metadata={
                     "answers": answers,
                     "example_id": item["question_id"],
                     "image_id": item["image_id"],
+                    **self.baseline_metadata(),
                     "image_path": str(src_dir / image_subfolder / f"{item['image_id']}.jpg"),
                 },
             )

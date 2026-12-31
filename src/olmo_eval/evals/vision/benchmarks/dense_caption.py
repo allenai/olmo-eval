@@ -30,7 +30,9 @@ from olmo_eval.evals.vision.data.paths import torch_datasets_dir
 from olmo_eval.evals.vision.scoring.judges import DenseCaptionJudgeScorer
 from olmo_eval.evals.vision.scoring.prompt_templates import dense_caption_question
 from olmo_eval.evals.vision.scoring.prompts import (
+    BASELINE_PROMPT_FAMILIES,
     NO_PREFIX_STYLES,
+    QWEN_CAPTION_PROMPT,
     STYLE_PREFIX_STYLES,
 )
 from olmo_eval.evals.vision.tasks.base import VisionTask
@@ -193,9 +195,13 @@ class DenseCaptionEval(VisionTask):
 
         So `-o system_prompt_style=style_and_length_v2` selects the bare tag here, the same
         override that selects the stage-1 prompt for the pointing and OCR tasks.
+        `-o prompt_templates=qwen|gemma|nemotron|muse` (baselines) asks
+        "Describe this image in detail."
         """
         if self.caption_prompt is not None:
             return self.caption_prompt
+        if self.config.prompt_templates in BASELINE_PROMPT_FAMILIES:
+            return QWEN_CAPTION_PROMPT
         style = self.config.system_prompt_style or self.default_system_prompt_style
         if style in STYLE_PREFIX_STYLES:
             return "long_caption:"

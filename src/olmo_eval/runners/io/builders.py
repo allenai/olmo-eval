@@ -80,7 +80,8 @@ def build_predictions(scored: Sequence[Any], metrics: Sequence[Metric] = ()) -> 
                 if num_bytes > 0:
                     out_data["bits_per_byte"] = -sum_logits / (num_bytes * math.log(2))
 
-            for key in ("finish_reason", "completion_tokens"):
+            # ``finished_thinking`` is False when a reasoning model ran out of budget mid-thought.
+            for key in ("finish_reason", "completion_tokens", "finished_thinking"):
                 if key in meta:
                     out_data[key] = meta[key]
 

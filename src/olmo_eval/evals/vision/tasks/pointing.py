@@ -27,8 +27,11 @@ from olmo_eval.common.types import Instance, Response
 from olmo_eval.evals.tasks.common.base import TaskConfig
 from olmo_eval.evals.vision.scoring.pointing import require_scoring_dependencies
 from olmo_eval.evals.vision.scoring.prompts import (
+    ANSWER_FORMAT_KEY,
+    BASELINE_PROMPT_FAMILIES,
     POINTING_STYLE,
     apply_style_prefix,
+    baseline_pointing_prompt,
     build_pointing_prompt,
 )
 from olmo_eval.evals.vision.tasks.base import VisionTask
@@ -100,8 +103,24 @@ class ModelPromptPointingTask(PointingTask):
     default_prompt_templates = "uber_model_v2"
     default_system_prompt_style = "demo_or_style_v2"
 
+    @property
+    def instances(self) -> Iterator[Instance]:
+        # Under the Qwen family the answer is Qwen's JSON points; tell the scorer.
+        family = self.config.prompt_templates
+        baseline = family in BASELINE_PROMPT_FAMILIES
+        for instance in super().instances:
+            if baseline:
+                instance.metadata[ANSWER_FORMAT_KEY] = family
+            yield instance
+
     def format_query(self, label: str, index: int) -> str:
-        """Render the prompt for ``label`` at build-order position ``index``."""
+        """Render the prompt for ``label`` at build-order position ``index``.
+
+        ``-o prompt_templates=qwen|gemma|nemotron|muse`` sends that model family's grounding prompt
+        instead (:func:`~olmo_eval.evals.vision.scoring.prompts.baseline_pointing_prompt`).
+        """
+        if self.config.prompt_templates in BASELINE_PROMPT_FAMILIES:
+            return baseline_pointing_prompt(self.config.prompt_templates, label)
         return build_pointing_prompt(
             label,
             index,
@@ -281,9 +300,15 @@ def presence_metrics(scorer: Scorer) -> tuple[Metric, ...]:
     """The ``is_absent_acc`` / ``is_present_acc`` pair for one shared scorer."""
     return (
         PresenceMetric(
-            name="is_absent_acc", scorer=scorer, gt_field="no_gt", expect_prediction=False
+            name="is_absent_acc",
+            scorer=scorer,
+            gt_field="no_gt",
+            expect_prediction=False,
         ),
         PresenceMetric(
-            name="is_present_acc", scorer=scorer, gt_field="has_gt", expect_prediction=True
+            name="is_present_acc",
+            scorer=scorer,
+            gt_field="has_gt",
+            expect_prediction=True,
         ),
     )
