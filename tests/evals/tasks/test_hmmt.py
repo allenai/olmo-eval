@@ -212,6 +212,24 @@ def test_hmmt_v2_accepts_value_lists_joined_by_conjunctions(separator, separate)
     assert task.config.metrics[0].scorer().process_score(instance, output) == 1.0
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (rf"{_box(_ROOT_A)},\hspace{{1em}}{_box(_ROOT_B)}", 1.0),
+        (rf"{_box('99')},\hspace{{1em}}{_box(_ROOT_A)}, {_box(_ROOT_B)}", 0.0),
+        (rf"{_box(_ROOT_A)}\HSPACE{{1em}}{_box(_ROOT_B)}", 0.0),
+        (_box(f"{_ROOT_A}, {_ROOT_B}"), 1.0),
+        (_box(rf"{_ROOT_A},\;{_ROOT_B}"), 1.0),
+        (_box(rf"{_ROOT_A}\ , \displaystyle {_ROOT_B}"), 1.0),
+        (_box(rf"{_ROOT_A},\; ,{_ROOT_B}"), 0.0),
+    ],
+)
+def test_hmmt_v2_ignores_presentation_at_value_boundaries(text, expected):
+    task = get_task(_HMMT_2025_V2)
+    output = LMOutput(text=text)
+    assert task.config.metrics[0].scorer().process_score(_quadratic(task), output) == expected
+
+
 @pytest.mark.anyio
 async def test_hmmt_v2_scores_and_saves_only_the_final_box_group():
     task = get_task(_HMMT_2025_V2)

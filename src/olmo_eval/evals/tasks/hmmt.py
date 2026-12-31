@@ -60,10 +60,19 @@ _DELIMITERS = re.compile(
 )
 _CLOSERS = {"{": "}", "(": ")", "[": "]"}
 _BOX_TOKENS = re.compile(r"(?P<box>\\(?:boxed|fbox)\s*\{)|\\[{}]|[{}]")
+_TEX_SPACING = r"\\(?:[,;!: ]|quad\b|qquad\b|(?-i:hspace\{\d+(?:\.\d+)?(?:em|ex|pt)\}))"
 _BOX_SEPARATOR = re.compile(
-    rf"(?:[\s$,;]|\\(?:[\[\](),;!: ]|quad\b|qquad\b)|{_ANSWER_JOIN})*",
+    rf"(?:[\s$,;]|\\[\[\]()]|{_TEX_SPACING}|{_ANSWER_JOIN})*",
     re.IGNORECASE,
 )
+_VALUE_PADDING = re.compile(rf"(?:\s|{_TEX_SPACING}|\\displaystyle\b)+")
+
+
+def _trim_value(value: str) -> str:
+    # Keep interior TeX intact. Stripping whitespace first would split a trailing control space.
+    return _VALUE_PADDING.sub(
+        lambda m: "" if m.start() == 0 or m.end() == len(value) else m[0], value
+    )
 
 
 def _split_answer_values(answer: str) -> list[str]:
@@ -80,9 +89,9 @@ def _split_answer_values(answer: str) -> list[str]:
             if not closers or closers.pop() != delimiter:
                 return []
         elif match.group("separator") and not closers:
-            values.append(answer[start : match.start()].strip())
+            values.append(_trim_value(answer[start : match.start()]))
             start = match.end()
-    values.append(answer[start:].strip())
+    values.append(_trim_value(answer[start:]))
     return values if not closers and all(values) else []
 
 
