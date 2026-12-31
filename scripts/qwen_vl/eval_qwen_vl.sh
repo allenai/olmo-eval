@@ -13,6 +13,8 @@
 # THINK_TOKENS (reasoning tokens allowed on top of each task's answer budget when thinking is on;
 # provider default 8192, full SFT-suite runs use 32768 as Qwen recommends), MAX_LEN (prompt +
 # generation limit; provider default 32768, raise it with THINK_TOKENS, e.g. 65536),
+# CHUNK (requests a worker hands the provider at once, default 64; with THINK_TOKENS use e.g. 512 so
+# the provider's reasoning tiers can pool the long answers of many requests into full batches),
 # IMAGE_TOKENS (Gemma 4 visual token budget, e.g. 1120 for OCR), REASONING_EFFORT (chat-template reasoning level, e.g. xhigh), MINRT (0: preemptible filler), WORKSPACE, CLUSTER, PRIORITY, BUDGET,
 # TIMEOUT, GROUP, TAG, DRY_RUN=1. This checkout must be pushed and clean: the job runs its HEAD.
 # Captions are judged afterwards with gpt-4o-2024-08-06 from the saved predictions (the stage-1
@@ -89,7 +91,7 @@ RESUME_DIR=${RESUME_DIR-/weka/oe-training-default/jasonr/eval-resume/qwenvl-$SHO
 RESUME_ENV=(); [[ -n $RESUME_DIR ]] && RESUME_ENV=(--env "OLMO_EVAL_RESUME_DIR=$RESUME_DIR")
 (cd "$ROOT" && PYTHONPATH=$ROOT/src "$OLMO_EVAL_PY" -c "from olmo_eval.cli import main; main()" \
   beaker launch -n "qwenvl-$SHORT${THINKING:+-think$THINKING}${REASONING_EFFORT:+-effort$REASONING_EFFORT}${THINK_TOKENS:+-tt$THINK_TOKENS}${TAG:+-$TAG}" -m "$MODEL" "${TASK_ARGS[@]}" \
-  --harness default -o provider.kind=olmo_core_vlm -o provider.num_instances="$GPUS" "${PROV[@]}" \
+  --harness default ${CHUNK:+-o batching.chunk_size=$CHUNK} -o provider.kind=olmo_core_vlm -o provider.num_instances="$GPUS" "${PROV[@]}" \
   -o "provider.package=https://github.com/allenai/OLMo-core.git@$OLMO_CORE_SHA" \
   -o "provider.dependencies=$DEPS" \
   -c "$CLUSTER" --gpus "$GPUS" -p "$PRIORITY" "${PREEMPT[@]}" -T "$TIMEOUT" \

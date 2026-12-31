@@ -156,6 +156,45 @@ def test_a_request_that_fails_to_decode_does_not_fail_its_batch():
     ]
 
 
+def test_thinking_tiers_redecode_only_the_answers_that_used_up_a_tier():
+    provider, model = _provider(batch_size=2, max_length=1000)
+    provider.thinking_on = True
+    provider.thinking_tokens = 100
+    provider.thinking_tiers = (2, 10)
+    provider.think_close_id = None
+    provider.think_open_id = None
+    provider.think_prefilled = False
+
+    def decode(prompts, *, max_new_tokens, eos_token_ids):
+        del eos_token_ids
+        lens = [int(ids.shape[1]) for ids, _, _ in prompts]
+        model.calls.append((lens, list(max_new_tokens)))
+        # A prompt of n tokens "wants" n output tokens (token 1), cut at its budget.
+        return [[1] * min(n, budget) for n, budget in zip(lens, max_new_tokens, strict=True)]
+
+    model.generate_batch = decode  # type: ignore[method-assign]
+    # max_tokens 1: tier budgets are 3, 11 and 101 tokens.
+    wants = (2, 50, 1, 7, 200)
+    requests = [LMRequest(request_type=RequestType.COMPLETION, prompt="x" * n) for n in wants]
+    out = provider.generate(requests, SamplingParams(max_tokens=1))
+    # Each answer is what one pass with the full budget gives.
+    assert [o[0].metadata["completion_tokens"] for o in out] == [2, 50, 1, 7, 101]
+    assert all("_truncated_at_tier" not in o[0].metadata for o in out)
+    assert model.calls == [
+        ([2, 50], [3, 3]),
+        ([1, 7], [3, 3]),
+        ([200], [3]),
+        ([50, 7], [11, 11]),
+        ([200], [11]),
+        ([50, 200], [101, 101]),
+    ]
+    # No tiers, or thinking off: one pass.
+    model.calls.clear()
+    provider.thinking_tiers = ()
+    provider.generate(requests[:2], SamplingParams(max_tokens=1))
+    assert model.calls == [([2, 50], [101, 101])]
+
+
 def _patch_gemma_loader(monkeypatch):
     import sys
     import types

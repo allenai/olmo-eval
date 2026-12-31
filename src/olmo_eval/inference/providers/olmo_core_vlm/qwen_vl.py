@@ -74,6 +74,7 @@ import gc
 import json
 import logging
 import threading
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -239,6 +240,10 @@ def _to_rgb(image: Any) -> Any:
     return image.convert("RGB")
 
 
+#: Private marker on an answer that used up a reasoning tier below the full budget.
+_TRUNCATED_KEY = "_truncated_at_tier"
+
+
 class QwenVLProvider(InferenceProvider):
     """Provider for HF Qwen3.5-family VL checkpoints, run on OLMo-core's native model.
 
@@ -248,6 +253,11 @@ class QwenVLProvider(InferenceProvider):
         thinking on for Qwen3.5; ``True`` / ``False`` set ``enable_thinking``.
     :param thinking_tokens: Tokens added to a task's ``max_tokens`` when thinking is on, so the
         reasoning does not use up the answer's budget.
+    :param thinking_tiers: Reasoning budgets tried before ``thinking_tokens``. A call first decodes
+        every request with the smallest budget; only the requests that used it up are decoded
+        again (from the start, so the greedy output is the one a single pass gives) with the
+        next one, and so on up to ``thinking_tokens``. A batch runs until its longest answer
+        ends, so this keeps the few long reasoners from holding up every batch. Empty: one pass.
     :param max_model_len: Prompt + generation limit in tokens.
     :param batch_size: Requests decoded together. Each prompt is prefilled alone, then all of
         them decode one token per step (``Qwen3_5VL.generate_batch``); greedy outputs match
@@ -284,6 +294,7 @@ class QwenVLProvider(InferenceProvider):
         dtype: str = "bfloat16",
         thinking: bool | None = None,
         thinking_tokens: int = 8192,
+        thinking_tiers: Sequence[int] = (1024, 4096, 16384),
         max_model_len: int | None = 32768,
         batch_size: int = 32,
         image_tokens: int | None = None,
@@ -411,6 +422,7 @@ class QwenVLProvider(InferenceProvider):
                     f"got {reasoning_effort!r}"
                 )
         self.thinking_tokens = thinking_tokens
+        self.thinking_tiers = tuple(sorted(int(t) for t in thinking_tiers))
         self.max_length = max_model_len or 32768
         if batch_size < 1:
             raise ValueError(f"QwenVLProvider batch_size must be >= 1, got {batch_size}")
@@ -564,12 +576,23 @@ class QwenVLProvider(InferenceProvider):
 
     # --------------------------------------------------------------- generation
 
-    def _budget(self, params: SamplingParams, prompt_len: int) -> int:
+    def _budget(
+        self, params: SamplingParams, prompt_len: int, thinking_tokens: int | None = None
+    ) -> int:
         room = self.max_length - prompt_len
         if params.max_tokens is None:
             return room
-        wanted = params.max_tokens + (self.thinking_tokens if self.thinking_on else 0)
+        if thinking_tokens is None:
+            thinking_tokens = self.thinking_tokens
+        wanted = params.max_tokens + (thinking_tokens if self.thinking_on else 0)
         return min(wanted, room)
+
+    def _tiers(self, params: SamplingParams) -> list[int]:
+        """Reasoning budgets to try in order; the last is the full ``thinking_tokens``."""
+        if not self.thinking_on or params.max_tokens is None:
+            return [self.thinking_tokens]
+        tiers = getattr(self, "thinking_tiers", ())
+        return [t for t in tiers if 0 < t < self.thinking_tokens] + [self.thinking_tokens]
 
     @staticmethod
     def _metadata(generated: list[int], finished_thinking: bool) -> dict[str, Any]:
@@ -654,13 +677,21 @@ class QwenVLProvider(InferenceProvider):
             metadata=self._metadata(generated, finished),
         )
 
-    def _generate_chunk(self, requests: list[LMRequest], params: SamplingParams) -> list[LMOutput]:
+    def _generate_chunk(
+        self,
+        requests: list[LMRequest],
+        params: SamplingParams,
+        thinking_tokens: int | None = None,
+    ) -> list[LMOutput]:
+        """Decode one batch. With ``thinking_tokens`` below the full budget, an answer that used
+        up its budget is marked ``_TRUNCATED_KEY`` so the caller can decode it again with more."""
         import torch
 
         dtype = next(self.model.parameters()).dtype
         outputs: list[LMOutput | None] = [None] * len(requests)
         prompts: list[Any] = []
         budgets: list[int] = []
+        fulls: list[int] = []
         rows: list[int] = []
         for index, request in enumerate(requests):
             try:
@@ -695,7 +726,9 @@ class QwenVLProvider(InferenceProvider):
                 # MiniCPM-V's crops are described by ``target_sizes`` (one patch grid per crop).
                 grid = inputs.get("target_sizes" if self.minicpm else "image_grid_thw")
                 prompts.append((input_ids, pixel_values, grid))
-            budgets.append(self._budget(params, prompt_len))
+            budget = self._budget(params, prompt_len, thinking_tokens)
+            budgets.append(budget)
+            fulls.append(self._budget(params, prompt_len))
             rows.append(index)
         if prompts:
             try:
@@ -729,10 +762,12 @@ class QwenVLProvider(InferenceProvider):
                         logger.exception("QwenVLProvider request failed on its own")
                         torch.cuda.empty_cache()
                         generated.append(error)
-            for index, tokens in zip(rows, generated, strict=True):
+            for index, tokens, budget, full in zip(rows, generated, budgets, fulls, strict=True):
                 if isinstance(tokens, Exception):
                     message = f"{type(tokens).__name__}: {tokens}"
                     outputs[index] = LMOutput(text="", metadata={REQUEST_ERROR_KEY: message})
+                elif budget < full and len(tokens) >= budget:
+                    outputs[index] = LMOutput(text="", metadata={_TRUNCATED_KEY: True})
                 else:
                     outputs[index] = self._finalize(tokens, params)
         return [output for output in outputs if output is not None]
@@ -747,15 +782,32 @@ class QwenVLProvider(InferenceProvider):
             raise ValueError("QwenVLProvider supports greedy decoding only (temperature 0)")
         if params.max_tokens is not None and params.max_tokens <= 0:
             raise ValueError("QwenVLProvider requires sampling max_tokens > 0 when set")
-        results: list[list[LMOutput]] = []
-        for start in range(0, len(requests), self.batch_size):
-            chunk = requests[start : start + self.batch_size]
-            # Greedy samples are identical; repeat rather than re-decode.
-            results.extend(
-                [output] * max(params.num_samples, 1)
-                for output in self._generate_chunk(chunk, params)
-            )
-        return results
+        outputs: list[LMOutput | None] = [None] * len(requests)
+        pending = list(range(len(requests)))
+        tiers = self._tiers(params)
+        for tier, thinking_tokens in enumerate(tiers):
+            unfinished: list[int] = []
+            for start in range(0, len(pending), self.batch_size):
+                rows = pending[start : start + self.batch_size]
+                chunk = self._generate_chunk([requests[i] for i in rows], params, thinking_tokens)
+                for row, output in zip(rows, chunk, strict=True):
+                    if (output.metadata or {}).get(_TRUNCATED_KEY):
+                        unfinished.append(row)
+                    else:
+                        outputs[row] = output
+            if unfinished and tier + 1 < len(tiers):
+                logger.info(
+                    "QwenVLProvider: %d of %d answers used up %d reasoning tokens; "
+                    "decoding them again with %d",
+                    len(unfinished),
+                    len(pending),
+                    thinking_tokens,
+                    tiers[tier + 1],
+                )
+            pending = unfinished
+        assert not pending and all(output is not None for output in outputs)
+        # Greedy samples are identical; repeat rather than re-decode.
+        return [[output] * max(params.num_samples, 1) for output in outputs]
 
     def logprobs(
         self,
