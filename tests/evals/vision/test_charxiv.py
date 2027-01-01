@@ -278,6 +278,24 @@ class TestJudgeCall:
         assert score == -1 and ext == "Failed to parse response"
         assert len(client.calls) == 10
 
+    def test_reasoning_accepts_the_key_the_prompt_asks_for(self, monkeypatch, tmp_path) -> None:
+        # the official instructions say "keys [extract_answer, score]"; the examples show extracted_answer
+        client = _FakeClient([json.dumps({"extract_answer": "9", "score": 0})])
+        _patch_client(monkeypatch, client)
+        ext, score = asyncio.run(charxiv_judge.grade_reasoning("p4", cache_dir=str(tmp_path)))
+        assert (ext, score) == ("9", 0) and len(client.calls) == 1
+        # the cached grade carries the key the rest of the code reads
+        ext2, score2 = asyncio.run(charxiv_judge.grade_reasoning("p4", cache_dir=str(tmp_path)))
+        assert (ext2, score2) == ("9", 0) and len(client.calls) == 1
+
+    def test_reasoning_reply_without_an_answer_key_still_retries(self, monkeypatch, tmp_path) -> None:
+        good = json.dumps({"extracted_answer": "x", "score": 1})
+        client = _FakeClient([json.dumps({"score": 1}), good])
+        _patch_client(monkeypatch, client)
+        monkeypatch.setattr(charxiv_judge, "_retry_delay", lambda attempt: 0.0)
+        ext, score = asyncio.run(charxiv_judge.grade_reasoning("p5", cache_dir=str(tmp_path)))
+        assert (ext, score) == ("x", 1) and len(client.calls) == 2
+
     def test_invalid_scores_retry(self, monkeypatch, tmp_path) -> None:
         bad = json.dumps({"extract_answer_T1": "x", "score_T1": 2})
         good = json.dumps({"extract_answer_T1": "x", "score_T1": 0})

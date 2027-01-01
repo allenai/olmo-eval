@@ -548,8 +548,15 @@ async def grade_reasoning(
     """Grade one reasoning query (official ``get_reasoning_result_gpt``)."""
 
     def _validate(content: dict) -> None:
-        # official accesses these keys directly; a KeyError triggers a retry
-        content["extracted_answer"]
+        # official accesses these keys directly; a KeyError triggers a retry.
+        # The official prompt names the answer key two ways: its instructions ask for
+        # "keys [extract_answer, score]" and its examples show "extracted_answer".
+        # gpt-4o-2024-08-06 (the judge since the official gpt-4o-2024-05-13 was retired)
+        # follows the instructions on a share of the questions. Those replies are the
+        # same grade under the other name; rejecting them repeats the identical call ten
+        # times (temperature 0, fixed seed) and then counts the answer as wrong.
+        if "extracted_answer" not in content:
+            content["extracted_answer"] = content.pop("extract_answer")
         content["score"]
 
     content = await _charxiv_chat_json(
