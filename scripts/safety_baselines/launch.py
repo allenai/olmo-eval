@@ -12,13 +12,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-HF_HOME = "/weka/oe-training-default/jasonr/hf-home"
+#: Weka cache the jobs download checkpoints into; override for another workspace.
+HF_HOME = os.environ.get("SAFETY_BASELINES_HF_HOME", "/weka/oe-training-default/jasonr/hf-home")
 
 #: Tasks per job. The judge calls and results of one group do not depend on another.
 GROUPS = {
