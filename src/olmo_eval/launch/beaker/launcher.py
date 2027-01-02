@@ -492,6 +492,7 @@ def resolve_clusters(cluster: str | list[str]) -> list[str]:
     - Aliases: "h100", "a100", "aus", "goog", "80g", etc.
     - Full names: "ai2/jupiter", "ai2/saturn", etc.
     - Legacy names: "ai2/jupiter-cirrascale-2" -> "ai2/jupiter"
+    - Several of these separated by commas: "ai2/jupiter,ai2/ceres"
 
     Args:
         cluster: Single cluster or list of clusters/aliases.
@@ -499,7 +500,8 @@ def resolve_clusters(cluster: str | list[str]) -> list[str]:
     Returns:
         List of resolved cluster names.
     """
-    clusters = [cluster] if isinstance(cluster, str) else list(cluster)
+    entries = [cluster] if isinstance(cluster, str) else list(cluster)
+    clusters = [name.strip() for entry in entries for name in entry.split(",") if name.strip()]
     resolved: list[str] = []
 
     for c in clusters:

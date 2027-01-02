@@ -219,3 +219,57 @@ def test_masking_kwargs_shim_matches_the_installed_signature():
     assert calls["causal"] == {"inputs_embeds": "x", "position_ids": "p"}
     # ... while create_masks_for_generate still takes **kwargs, so it keeps it.
     assert calls["generate"] == {"inputs_embeds": "y", "cache_position": 3}
+
+
+def _build_with_rope_registry(registry, **kwargs):
+    """Construct a multimodal provider against a given ``ROPE_INIT_FUNCTIONS`` dict."""
+    from olmo_eval.inference.providers.huggingface import HuggingFaceProvider
+
+    processor = MagicMock()
+    model = MagicMock()
+    model.named_modules.return_value = []
+    with patch.dict(
+        "sys.modules",
+        {
+            "transformers": _fake_multimodal_transformers(processor, model),
+            "transformers.modeling_rope_utils": SimpleNamespace(ROPE_INIT_FUNCTIONS=registry),
+            "torch": _fake_torch(),
+        },
+    ):
+        HuggingFaceProvider("allenai/Molmo3-4B", multimodal=True, **kwargs)
+
+
+def test_native_model_leaves_default_rope_unregistered():
+    # transformers >= 5.17 lets a registered "default" override the RoPE a native
+    # model defines for itself, so only remote code may get the shim.
+    registry: dict = {}
+    _build_with_rope_registry(registry, dtype="bfloat16")
+    assert "default" not in registry
+
+
+def test_remote_code_registers_default_rope():
+    registry: dict = {}
+    _build_with_rope_registry(registry, trust_remote_code=True)
+    assert "default" in registry
+
+
+def test_default_rope_reads_rope_parameters():
+    import pytest
+
+    torch = pytest.importorskip("torch")
+    from olmo_eval.inference.providers.huggingface import _ensure_default_rope_registered
+
+    registry: dict = {}
+    with patch.dict(
+        "sys.modules",
+        {"transformers.modeling_rope_utils": SimpleNamespace(ROPE_INIT_FUNCTIONS=registry)},
+    ):
+        _ensure_default_rope_registered()
+    config = SimpleNamespace(
+        rope_parameters={"rope_type": "default", "rope_theta": 5_000_000.0},
+        head_dim=128,
+    )
+    inv_freq, scaling = registry["default"](config)
+    expected = 1.0 / (5_000_000.0 ** (torch.arange(0, 128, 2, dtype=torch.float) / 128))
+    assert scaling == 1.0
+    assert torch.allclose(inv_freq, expected)
