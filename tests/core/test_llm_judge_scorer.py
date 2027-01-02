@@ -349,6 +349,29 @@ class TestSimpleQAJudgeScorer:
         assert scorer.get_grade("CORRECT") == "CORRECT"
         assert scorer.get_grade("garbage") is None
 
+    @pytest.mark.parametrize(
+        ("reply", "expected"),
+        [
+            ("Answer: B", "INCORRECT"),
+            ("Answer: C", "NOT_ATTEMPTED"),
+            ("**Final Grade:** C", "NOT_ATTEMPTED"),
+            ("Actually, the model is INCORRECT.", "INCORRECT"),
+            ("AI assistant refused (C: NOT_ATTEMPTED)", "NOT_ATTEMPTED"),
+            ("Correctness: C (NOT_ATTEMPTED)", "NOT_ATTEMPTED"),
+            ("Based on the above, C (NOT_ATTEMPTED).", "NOT_ATTEMPTED"),
+            ("The answer is not factually correct.", "INCORRECT"),
+            ("The correct answer is 42. Grade: B.", "INCORRECT"),
+            ("The correct answer is 42, so the response is INCORRECT.", "INCORRECT"),
+            ("The correct answer is 42.", None),
+            ("Actually, I am not sure.", None),
+            ("A) INCORRECT", None),
+        ],
+    )
+    def test_get_grade_edge_cases(self, reply, expected):
+        """Non-canonical replies starting with A/B/C words must not misgrade."""
+        scorer = SimpleQAJudgeScorer()
+        assert scorer.get_grade(reply) == expected
+
     @pytest.mark.anyio
     async def test_asks_again_when_a_reply_names_no_grade(self, monkeypatch):
         from olmo_eval.common.scorers import llm_judge

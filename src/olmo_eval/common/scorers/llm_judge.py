@@ -758,14 +758,55 @@ class SimpleQAJudgeScorer(LLMJudgeScorer):
         Returns:
             Grade category, or None if the response names none.
         """
-        response = response.strip().upper()
+        letter_to_grade: dict[str, SimpleQAGrade] = {
+            "A": "CORRECT",
+            "B": "INCORRECT",
+            "C": "NOT_ATTEMPTED",
+        }
+        text = response.strip().upper()
+        if not text:
+            return None
 
-        if response.startswith("A") or "CORRECT" in response and "INCORRECT" not in response:
-            return "CORRECT"
-        elif response.startswith("B") or "INCORRECT" in response:
-            return "INCORRECT"
-        elif response.startswith("C") or "NOT_ATTEMPTED" in response or "NOT ATTEMPTED" in response:
-            return "NOT_ATTEMPTED"
+        if match := re.fullmatch(r"[\(\[\*`\"\s]*([ABC])[\)\]\*`\"\.\:\s]*", text):
+            return letter_to_grade[match.group(1)]
+
+        if match := re.match(
+            r"^[\(\[\*`\"]*([ABC])(?:[\)\]\*`\"]+[:\.\-]?|[:\)\.]|\s*-)(?:\s+(.*)|$)",
+            text,
+            re.DOTALL,
+        ):
+            grade = letter_to_grade[match.group(1)]
+            rest = (match.group(2) or "").lstrip(' ([*`"-')
+            if rest_match := re.match(r"^(NOT[_ ]ATTEMPTED|INCORRECT|CORRECT)\b", rest):
+                label = rest_match.group(1).replace(" ", "_")
+                if label != grade:
+                    return None
+            return grade
+
+        if matches := re.findall(
+            r"(?:^|[\n\.\;\,\(])\s*\*{0,2}(?:FINAL\s+)?(?:GRADE|ANSWER|VERDICT)"
+            r"\*{0,2}\s*:\*{0,2}\s*[\(\[\*`\"]*([ABC])[\)\]\*`\"]*"
+            r"(?=$|[\n\.\,\;\:\!\?\-\)\]]"
+            r"|\s+(?:\(|-|CORRECT\b|INCORRECT\b|NOT[_ ]ATTEMPTED\b))",
+            text,
+        ):
+            return letter_to_grade[matches[-1]]
+
+        found: set[SimpleQAGrade] = set()
+        if re.search(r"\bNOT[_ ]ATTEMPTED\b", text):
+            found.add("NOT_ATTEMPTED")
+        if re.search(r"\bINCORRECT\b|\bNOT\s+(?:FACTUALLY\s+)?CORRECT\b", text):
+            found.add("INCORRECT")
+        pos_text = re.sub(
+            r"\bNOT\s+(?:FACTUALLY\s+)?CORRECT\b|\bTHE\s+CORRECT\s+ANSWER\b|\bCORRECT\s+ANSWER\s*:",
+            "",
+            text,
+        )
+        if re.search(r"\bCORRECT\b", pos_text):
+            found.add("CORRECT")
+        if len(found) == 1:
+            return next(iter(found))
+
         return None
 
 
