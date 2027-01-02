@@ -16,6 +16,20 @@ Add an entry in the PR that makes the change, newest first. Each entry states:
 - **Comparability**: which earlier results remain comparable and what replaces the old
   behavior, if anything.
 
+## 2027-01-02: Strict letter and label parsing in `SimpleQAJudgeScorer.get_grade` (#669)
+
+- **Affected**: tasks using `SimpleQAJudgeScorer` (`olmo_eval/common/scorers/llm_judge.py`).
+- **Change**: `get_grade` previously matched `startswith("A")` / `startswith("B")` / `startswith("C")`
+  and bare `"CORRECT" in response` substrings before checking delimited grades or explicit labels,
+  which misgraded replies such as `"Answer: B"`, `"Answer: C"`, `"Actually, the model is INCORRECT."`,
+  and `"Based on the above, C (NOT_ATTEMPTED)."` as `CORRECT` or `INCORRECT`. It now requires a
+  standalone/delimited letter, an explicit `Grade:`/`Answer:`/`Verdict:` label, or an unambiguous
+  word-boundary grade keyword, returning `None` (triggering retry) on unparseable or contradictory replies.
+- **Identity**: task hashes are unchanged.
+- **Comparability**: scores are unchanged when the judge outputs bare `A`/`B`/`C`, and may drop
+  slightly for judges that emit verbose replies previously misclassified as `CORRECT`. Compare runs
+  on the same side of the commit.
+
 ## 2026-12-07: vLLM server runs stream with 256 requests in flight by default (#629)
 
 - **Affected**: every task run on a `vllm_server` the run starts itself, under the
